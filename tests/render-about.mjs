@@ -397,5 +397,27 @@ if (!PER || !(PER.usage || []).length) {
   if ((PER.summary || {}).model_dir && !fp.includes(PER.summary.model_dir)) B("facts-percept omits the weights directory");
 }
 
+// --- is this tab older than the files behind it? -------------------------------------------------------
+// serve/webui.py stamps the page's <html> with a fingerprint of the assets it served, and /api/status reports the
+// fingerprint of the files on disk right now. The page compares them, because no HTTP header can tell a tab that
+// already loaded monitor.js that the file changed. Driven both ways: matching stamps say nothing at all, a
+// mismatch says reload and names BOTH stamps, and a serve that reports no fingerprint leaves the bar hidden
+// instead of claiming "up to date".
+if ((S.assets || {}).fingerprint) {
+  const fp = S.assets.fingerprint;
+  vm.runInContext(`document.documentElement.dataset.assets = ${JSON.stringify(fp)}`, ctx);
+  if (vm.runInContext(`assetsStale(${JSON.stringify(fp)})`, ctx) !== false || !$("assets-stale").hidden)
+    B("matching fingerprints still raised the reload notice");
+  vm.runInContext(`document.documentElement.dataset.assets = "aaaaaaaaaaaa"`, ctx);
+  if (vm.runInContext(`assetsStale(${JSON.stringify(fp)})`, ctx) !== true || $("assets-stale").hidden)
+    B("a tab older than the files does not get the reload notice");
+  if (!/aaaaaaaaaaaa/.test(t("assets-stale")) || !t("assets-stale").includes(fp))
+    B(`the notice does not name both stamps: ${t("assets-stale").slice(0, 100)}`);
+  vm.runInContext(`document.documentElement.dataset.assets = ""; assetsStale(null)`, ctx);
+  if (!$("assets-stale").hidden) B("a serve that reports no fingerprint leaves the notice showing");
+} else {
+  console.log("NOTE  this payload carries no assets.fingerprint: the serve behind it predates the pairing");
+}
+
 console.log(bad ? `\nBADs: ${bad}` : "\nrender: ok");
 process.exitCode = bad ? 1 : 0;

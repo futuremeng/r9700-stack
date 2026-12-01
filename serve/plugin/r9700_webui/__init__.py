@@ -166,14 +166,21 @@ class WebMonitor:
 
         rt = APIRouter()
 
-        def send(path):
-            return Response(path.read_bytes(), media_type=W.KIND.get(path.suffix, "application/octet-stream"),
-                            headers={"Cache-Control": "no-cache"})
+        def send(path, request=None):
+            """Same asset logic as the sidecar (`W.asset_response`): content ETag, 304 on If-None-Match, and
+            immutable caching only for a ?v= that still matches the file. Two implementations of freshness -- one
+            per port -- is how "is this page new?" starts depending on which port you typed."""
+            if not path.is_file():
+                return JSONResponse({"error": {"message": f"{path.name} not found"}}, status_code=404)
+            asked = request.query_params.get("v") if request is not None else None
+            body, etag, cache = W.asset_response(path, asked)
+            if request is not None and (request.headers.get("if-none-match") or "").strip() == etag:
+                return Response(status_code=304, headers={"ETag": etag, "Cache-Control": cache})
+            return Response(body, media_type=W.KIND.get(path.suffix, "application/octet-stream"),
+                            headers={"ETag": etag, "Cache-Control": cache})
 
-        def page(name):
-            p = W.WEB / name
-            return send(p) if p.is_file() else JSONResponse({"error": {"message": f"{name} not found"}},
-                                                             status_code=404)
+        def page(name, request=None):
+            return send(W.WEB / name, request)
 
         def gated(request):
             """The serve's --api-key guards /api/*, exactly as --key guards the sidecar's: the HTML holds
@@ -187,25 +194,28 @@ class WebMonitor:
                 {"error": {"message": "this monitor needs the serve's API key", "type": "auth"}}, status_code=401)
 
         @rt.get("/")
-        def root():                                   # attach_endpoint_plugins puts a plugin route ahead
-            return page("monitor.html")               # of the operation it replaces (interface.py:95ff)
+        def root(request: Request):                   # attach_endpoint_plugins puts a plugin route ahead
+            return page("monitor.html", request)      # of the operation it replaces (interface.py:95ff)
 
         @rt.get("/monitor")
-        def monitor():
-            return page("monitor.html")
+        def monitor(request: Request):
+            return page("monitor.html", request)
 
         @rt.get("/about")
-        def about():
-            return page("about.html")
+        def about(request: Request):
+            return page("about.html", request)
 
         @rt.get("/favicon.svg")
-        def favicon():
-            return page("favicon.svg")
+        def favicon(request: Request):
+            return page("favicon.svg", request)
 
         @rt.get("/web/{rel:path}")
-        def asset(rel: str):
-            p = W.web_asset(W.WEB, rel)               # component check, not prefix: see webui.web_asset
-            return send(p) if p else JSONResponse({"error": {"message": f"{rel} not found"}}, status_code=404)
+        def asset(rel: str, request: Request):
+            # the component check, not a prefix one: serve/webui.py starts with "serve/web", so a prefix check
+            # would hand the sidecar's own source to anyone who asks (see webui.web_asset)
+            p = W.web_asset(W.WEB, rel)
+            return send(p, request) if p else JSONResponse({"error": {"message": f"{rel} not found"}},
+                                                            status_code=404)
 
         @rt.get("/api/status")
         def status(request: Request):

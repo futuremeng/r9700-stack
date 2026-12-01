@@ -1929,6 +1929,72 @@ for js, html in (("monitor.js", "monitor.html"), ("about.js", "about.html")):
     ck(f"{js} only touches ids {html} has", not (used - have), f"missing: {sorted(used - have)}")
     ck(f"{html} links assets that exist", all((WEB / a).is_file() for a in
        re.findall(r'(?:href|src)="/web/([^"]+)"', page)), str(re.findall(r'(?:href|src)="/web/([^"]+)"', page)))
+
+# --- is the page you are looking at the one on disk? -------------------------------------------------
+# There is no build step here, so "did the change land?" used to be answered with a reload and a hunch. Three
+# answers now, and each is checked against a live serve rather than against this file's own hopes: a content ETag
+# (a page load that changed nothing costs a 304, not 139 KB of monitor.js), a fingerprint on every /web/ reference
+# (a changed asset is a different URL, so it cannot come back from cache), and the pairing between the stamp the
+# page was loaded with and the files the serve holds right now (a tab older than the files says so out loud).
+_A = f"http://127.0.0.1:{port3}/web/monitor.js"
+with urllib.request.urlopen(_A, timeout=5) as r:
+    _etag, _cc, _n = r.headers.get("ETag"), r.headers.get("Cache-Control"), len(r.read())
+ck("an asset carries a content ETag and a must-revalidate cache",
+   bool(_etag) and _cc == "no-cache" and _n > 1000, f"etag={_etag!r} cache={_cc!r} bytes={_n}")
+_req = urllib.request.Request(_A, headers={"If-None-Match": _etag or ""})
+try:
+    urllib.request.urlopen(_req, timeout=5)
+    _304 = 200
+except urllib.error.HTTPError as e:
+    _304 = e.code
+ck("and If-None-Match gets a 304 (a validator that exists but is not honoured buys nothing)", _304 == 304, str(_304))
+with urllib.request.urlopen(f"http://127.0.0.1:{port3}/monitor", timeout=5) as r:
+    _html = r.read().decode()
+_refs = re.findall(r'(?:href|src)="(/web/[^"]+)"', _html)
+ck("every /web/ reference the page was served carries the fingerprint of the bytes it names",
+   _refs and all("?v=" in u for u in _refs), str(_refs)[:200])
+_ver = re.search(r"/web/monitor\.js\?v=([0-9a-f]{12})", _html)
+with urllib.request.urlopen(f"{_A}?v={_ver.group(1) if _ver else 'x'}", timeout=5) as r:
+    _cc2 = r.headers.get("Cache-Control")
+ck("a versioned URL may be cached forever, because the URL changes the moment the bytes do",
+   "immutable" in (_cc2 or ""), str(_cc2))
+with urllib.request.urlopen(f"{_A}?v=deadbeefcafe", timeout=5) as r:
+    _cc3 = r.headers.get("Cache-Control")
+ck("a ?v= that does not match the file is not believed (the version is checked, not trusted)",
+   _cc3 == "no-cache", str(_cc3))
+_head = urllib.request.Request(f"http://127.0.0.1:{port3}/about", method="HEAD")
+with urllib.request.urlopen(_head, timeout=5) as r:
+    _cl, _body = r.headers.get("Content-Length"), r.read()
+ck("HEAD answers on the page routes -- curl -I is how an operator asks whether an asset is fresh, and a 501 "
+   "there answers nothing", _cl and int(_cl) > 1000 and _body == b"", f"len={_cl!r} body={len(_body)}")
+# /api/* is keyed on this sidecar (see the Bearer rule in serve/webui.py's want_key), the pages and assets are not
+_st = urllib.request.Request(f"http://127.0.0.1:{port3}/api/status", headers={"Authorization": "Bearer sekret"})
+with urllib.request.urlopen(_st, timeout=5) as r:
+    _fp = (json.load(r).get("assets") or {}).get("fingerprint")
+_stamp = re.search(r'data-assets="([0-9a-f]+)"', _html)
+ck("the page is stamped with the fingerprint it loaded with, and /api/status reports the one on disk right now",
+   bool(_fp) and bool(_stamp) and _fp == _stamp.group(1), f"page={(_stamp and _stamp.group(1))!r} serve={_fp!r}")
+ck("and both pages actually compare them (a stamp nobody reads is a stamp that lies silently)",
+   "assetsStale((s.assets || {}).fingerprint)" in (WEB / "monitor.js").read_text()
+   and "assetsStale((s.assets || {}).fingerprint)" in (WEB / "about.js").read_text()
+   and "function assetsStale" in (WEB / "common.js").read_text())
+# The helpers, off the network: a missing file stays unversioned (the 404 after it is the honest signal, not a
+# hash of nothing), and the fingerprint follows the BYTES rather than the name.
+import tempfile as _tfw
+with _tfw.TemporaryDirectory() as _wd:
+    _wdir = Path(_wd)
+    (_wdir / "a.js").write_text("const x = 1;")
+    _h0 = W.version_assets(b'<html><head><script src="/web/a.js"></script>'
+                           b'<script src="/web/gone.js"></script></head></html>', web=_wdir).decode()
+    ck("a reference to a file that is not there is left unversioned, so the 404 that follows says what is missing",
+       re.search(r'src="/web/a\.js\?v=[0-9a-f]{12}"', _h0) is not None
+       and 'src="/web/gone.js"' in _h0, _h0[:180])
+    _v0, _fp0 = re.search(r'/web/a\.js\?v=([0-9a-f]{12})', _h0).group(1), W.assets_fingerprint(_wdir)
+    (_wdir / "a.js").write_text("const x = 2;")      # same byte COUNT, different content: the fingerprint is of
+    _h1 = W.version_assets(b'<html><head><script src="/web/a.js"></script></head></html>', web=_wdir).decode()
+    _v1 = re.search(r'/web/a\.js\?v=([0-9a-f]{12})', _h1).group(1)
+    ck("and the version is a fingerprint of the BYTES: editing an asset changes the URL a page asks for (same size, "
+       "different content)", _v0 != _v1 and W.assets_fingerprint(_wdir) != _fp0, f"{_v0} vs {_v1}")
 # The pages poll themselves, and how they poll is load-bearing: a fetch that never returns used to leave the
 # tab showing its last render forever (the loop was `await refresh(); setTimeout(poll, 1000)`, so the tick that
 # stalled was the last tick there ever was), and a background tab throttled to one tick a minute looked exactly

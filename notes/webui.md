@@ -2253,3 +2253,54 @@ Box state at write time: the change is in the tree, NOT deployed -- enabling it 
 not touched. `R9K_CAPTURE_URL` matters on its own: with it unset the sidecar never asks the door for a capture,
 so even a captured request shows the page only timings -- which is the sentence every row on this box carried
 until the merge existed.
+
+## "Is the page I am looking at the new one?" is now answered by the page (2026-12-01)
+
+Asked out loud -- 页面更新了吗? -- after the About page gained the perception call blocks. Answering it the first
+time took four reads on the box: md5 the bytes the port serves against the files on disk, compare the sidecar
+process's start time against the mtimes of the Python files (loaded at import) and of the assets (read per
+request), then say "the server is current; a tab you had open before is not". Every part of that was answerable,
+none of it was on screen.
+
+One wrong conclusion along the way, worth keeping as a note about method: `curl -I` on an asset printed no
+`Cache-Control`, and I wrote it down as "the routes send no cache header". They did send one -- `no-cache` has
+been on every page and asset response all along. `serve/webui.py` implements no `do_HEAD`, so `curl -I` got a
+501 and the grep found nothing in the error response. A missing method and a missing header look identical to a
+grep. `do_HEAD` now exists (static routes: same headers, body suppressed), which is what an operator reaches for
+first when asking this question.
+
+What the change adds is a content fingerprint, not a build step -- there is no bundler here and none is wanted:
+
+- `asset_stamp(path)` is sha256 over the bytes, cached by `(mtime_ns, size)`; `assets_fingerprint()` folds every
+  file under `serve/web/` into one value; `version_assets(html)` rewrites each `src|href="/web/..."` to carry
+  `?v=<that file's stamp>` and stamps `<html data-assets=...>` with the set fingerprint. A reference to a file
+  that is not there is left unversioned on purpose: the 404 that follows names what is missing, and a hash of
+  nothing would hide it.
+- `page()` now sends an `ETag` and honours `If-None-Match` -> 304. Unversioned requests stay `no-cache`; a
+  `?v=` request gets `immutable` **only when the version still matches that file** (checked, not believed),
+  because that is the one case where the URL cannot outlive the bytes it names. A page load that changed nothing
+  now costs a 304 instead of re-sending `monitor.js` 139 KB + `about.js` 40 KB + the three CSS files.
+- The pairing that answers the actual question: `/api/status` carries `assets.fingerprint` for the files on disk
+  **right now** (read in `Hub.api`, so it stays true when the engine is unreachable), and `assetsStale()` in
+  `serve/web/common.js` compares it with the stamp the tab was loaded with. Mismatch -> a footer line naming both
+  stamps and asking for the reload; match -> silence; a serve that reports no fingerprint -> silence, because
+  "cannot tell" is not "up to date". No HTTP header can do this part: the tab already executed the old script.
+- `asset_response()` is one function used by BOTH page servers -- `serve/webui.py` and the in-serve plugin
+  `serve/plugin/r9700_webui` (its `send()`/page routes now pass `?v=` and `If-None-Match` through). Two
+  freshness rules, one per port, is how "is this page new?" would start depending on which port you typed.
+
+Checks: `tests/test_webui.py` grows nine against the live sidecar it already starts -- ETag present with
+`no-cache`; `If-None-Match` -> 304; every `/web/` reference in the served HTML carries `?v=`; a matching `?v=`
+is `immutable` while `?v=deadbeefcafe` is not; HEAD returns headers and no body; the HTML's `data-assets` equals
+the fingerprint `/api/status` reports (via the Bearer-header path, since `/api/*` is keyed while the pages are
+not); both pages call `assetsStale`; plus two off-network checks that a missing asset stays unversioned and that
+the stamp follows the bytes (same byte count, different content -> different URL). Both render harnesses drive the
+pairing itself: matching stamps raise nothing, a mismatch names both stamps, and a fingerprint-less payload leaves
+the bar hidden.
+
+Box state at write time: **live on the sidecar** (`:8181` serves ETag'd, versioned assets; `/api/status` reports
+`assets.fingerprint`), and **not live on the engine's own port** (`:8180`) -- merged mode's page code lives in the
+running vLLM process, and restarting the engine was never on the table for a page change. So right now
+`:8180/monitor` answers with `cache-control: no-cache` and no ETag, its HTML carries no `?v=`, and its payload
+carries no fingerprint: the page on that port cannot tell whether it is stale, which is exactly what its silence
+means. It lands with the next engine launch.

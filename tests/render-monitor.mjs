@@ -1384,6 +1384,29 @@ const bar = t("error");
   }
 }
 
+// --- is this tab older than the files behind it? -------------------------------------------------------
+// serve/webui.py stamps the page's <html> with a fingerprint of the assets it served, and /api/status reports the
+// fingerprint of the files on disk right now. The page compares them, because no HTTP header can tell a tab that
+// already loaded monitor.js that the file changed. Driven both ways: matching stamps say nothing at all, a
+// mismatch says reload and names BOTH stamps, and a serve that reports no fingerprint leaves the bar hidden
+// instead of claiming "up to date".
+const LAST_FP = ((typeof LAST_STATUS !== "undefined" && LAST_STATUS.assets) || {}).fingerprint || null;
+if (LAST_FP) {
+  const fp = LAST_FP;
+  vm.runInContext(`document.documentElement.dataset.assets = ${JSON.stringify(fp)}`, ctx);
+  if (vm.runInContext(`assetsStale(${JSON.stringify(fp)})`, ctx) !== false || !(byId.get("assets-stale") || new El()).hidden)
+    B("matching fingerprints still raised the reload notice");
+  vm.runInContext(`document.documentElement.dataset.assets = "aaaaaaaaaaaa"`, ctx);
+  if (vm.runInContext(`assetsStale(${JSON.stringify(fp)})`, ctx) !== true || (byId.get("assets-stale") || new El()).hidden)
+    B("a tab older than the files does not get the reload notice");
+  if (!/aaaaaaaaaaaa/.test(t("assets-stale")) || !t("assets-stale").includes(fp))
+    B(`the notice does not name both stamps: ${t("assets-stale").slice(0, 100)}`);
+  vm.runInContext(`document.documentElement.dataset.assets = ""; assetsStale(null)`, ctx);
+  if (!(byId.get("assets-stale") || new El()).hidden) B("a serve that reports no fingerprint leaves the notice showing");
+} else {
+  console.log("NOTE  this payload carries no assets.fingerprint: the serve behind it predates the pairing");
+}
+
 if (bar) { console.log("\nPAGE NOTICE:", bar); process.exitCode = 1; }
 if (!rows.length) { console.log("\nno request rows rendered"); process.exitCode = 1; }
 console.log(`\ncards the page wrote a value into: ${shown.sort().join(" ")}`);

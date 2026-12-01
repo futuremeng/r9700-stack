@@ -1,5 +1,42 @@
 # Changelog
 
+## the pages can now answer "am I the new one?", and the first answer I gave was wrong in a checkable way
+
+Asked whether the About page had picked up the perception blocks, the honest answer took four reads on the box:
+md5 the bytes the port serves against the files on disk, compare the process start against the mtimes of the
+Python (import-time) and asset (per-request) files, then add "the server is current; a tab you had open before
+is not". None of it was on screen. Answering it also produced a wrong claim: `curl -I` on an asset printed no
+`Cache-Control`, which I recorded as "the routes send no cache header". They had been sending `no-cache` all
+along -- `serve/webui.py` has no `do_HEAD`, so `curl -I` got a 501 and the grep read an error response as an
+answer. A missing method and a missing header look identical to a grep.
+
+No build step was added, because there is no bundler here and none is wanted. What was added is a content
+fingerprint:
+
+- every `/web/` reference in a served page carries `?v=<sha256 of those bytes>`, so a changed asset is a
+  different URL and cannot come back from cache; a reference to a file that is not there stays unversioned, so
+  the 404 that follows says what is missing instead of hiding behind a hash of nothing.
+- `page()` sends an `ETag` and honours `If-None-Match` -> 304. `immutable` is granted only to a `?v=` that still
+  matches the file (checked, not believed). A page load that changed nothing now costs a 304 instead of re-sending
+  139 KB of `monitor.js`, 40 KB of `about.js` and three stylesheets.
+- the pairing that answers the question itself: `/api/status` reports the fingerprint of the files on disk right
+  now, the page carries the fingerprint it was loaded with (`<html data-assets>`), and `assetsStale()` puts a
+  footer line naming both stamps when they differ. Match: silence. No fingerprint from the serve: silence,
+  because "cannot tell" is not "up to date". No HTTP header can do this part -- the tab already ran the old script.
+- `asset_response()` is shared with the in-serve plugin, so freshness is not one rule per port; `do_HEAD` exists
+  now for the static routes, because `curl -I` is what an operator reaches for first.
+
+`tests/test_webui.py` gains nine checks against the sidecar it starts (ETag + `no-cache`; 304 on `If-None-Match`;
+every `/web/` reference versioned; matching `?v=` immutable and `?v=deadbeefcafe` not; HEAD headers with no body;
+the HTML stamp equal to what `/api/status` reports -- over the keyed `/api/*` path, since the pages are open and
+the API is not; both pages calling the comparator; and two unit checks that a missing asset is left unversioned
+and that the stamp follows the bytes rather than the name). `tests/render-about.mjs` and `tests/render-monitor.mjs`
+drive the pairing both ways. Live: the sidecar on `:8181` serves ETag\'d, versioned assets and reports the
+fingerprint; the engine\'s own port (`:8180`, merged mode) does not yet, because that page code lives inside the
+running vLLM process and restarting the engine was never on the table for a page change -- the full account,
+including what that silence means, is in notes/webui.md.
+
+
 ## the About page finally says how to call the models that take no request
 
 The About page answers "how do I call this box" for the engine, the embedder and the reranker — three curl blocks,

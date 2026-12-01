@@ -534,6 +534,8 @@ async function load() {
                                                  // answering everything else.
                                                  api("/api/notify").catch(() => null)]);
     notifyPay = nt;
+    assetsStale((s.assets || {}).fingerprint);   // the same pairing the Monitor reports: this tab's assets vs the
+                                                 // files the serve is handing out now
     // /api/sidecars exists only behind the gateway; a 404 is "this page is on the engine's own port", not an
     // error, so it is swallowed here rather than routed to notice().
     status = {...s, host, sidecars: (sc && sc.sidecars) || []};

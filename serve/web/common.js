@@ -415,3 +415,21 @@ document.addEventListener("click", (e) => {
   if (!payload) { answer("Nothing yet", "is-empty"); return; }
   navigator.clipboard.writeText(payload).then(() => answer("Copied", "is-copied")).catch(() => {});
 });
+
+// -- is the page you are looking at the one on disk? -------------------------------------------------------
+// `serve/webui.py` stamps every /web/ reference with a fingerprint of its bytes and puts the fingerprint of the
+// whole set into <html data-assets=...>; /api/status reports the fingerprint of the files it is serving right now.
+// Different means the script running in THIS tab predates the files behind it. No HTTP header can fix that -- the
+// tab already loaded it -- so the honest move is to say it, in words, and ask for the reload. Silent when the
+// serve reports no fingerprint at all (an older build), because "cannot tell" is not "up to date".
+function assetsStale(fp) {
+  const el = $("assets-stale");
+  if (!el) return null;
+  const mine = (document.documentElement.dataset || {}).assets || null;
+  if (!fp || !mine) { el.hidden = true; return null; }
+  if (fp === mine) { el.hidden = true; return false; }
+  el.hidden = false;
+  el.textContent = `this tab loaded assets ${mine}; this serve now has ${fp} — the page you are reading is older `
+    + `than the files behind it. Reload.`;
+  return true;
+}

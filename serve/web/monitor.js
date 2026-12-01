@@ -1749,6 +1749,7 @@ async function refresh() {
   try {
     const [s, h] = await Promise.all([api("/api/status"), api("/api/requests")]);
     status = s; records = h.requests;
+    assetsStale((s.assets || {}).fingerprint);   // "is this the new page?" answered by the page, not by a reload hunch
     brandStack(s);
     if (selected && !records.some((r) => rid(r) === selected)) {
       selected = detail = null;

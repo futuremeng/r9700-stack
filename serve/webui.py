@@ -26,6 +26,7 @@ env:   R9K_WEB_PORT R9K_WEB_UPSTREAM R9K_WEB_PROXY R9K_WEB_KEY R9K_WEB_BIND R9K_
        R9K_WEB_META R9K_WEB_GPUS  (flags win; serve/webui.sh is the usual entry point)
 """
 import argparse
+import hashlib
 import hmac
 import http.client
 import json
@@ -48,6 +49,83 @@ WEB = Path(__file__).resolve().parent / "web"
 KIND = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
         ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".json": "application/json",
         ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8", ".png": "image/png"}
+
+# --- how fresh is the page you are looking at? -------------------------------------------------------------
+# The pages and their assets are read from disk on every request, so the SERVER is never stale. The browser can
+# be: a tab opened before an update keeps running the script it loaded, and nothing on screen says so. Two answers,
+# both content-derived, no build step:
+#   * every /web/ reference in a page carries ?v=<fingerprint of those bytes>, so a changed asset is a different
+#     URL and cannot come back from cache; and a versioned URL may then be cached forever, because the URL changes
+#     the moment the bytes do.
+#   * the page's own <html> tag carries the fingerprint it was loaded with, and /api/status carries the fingerprint
+#     of the files on disk right now. When those differ, the page says "reload" instead of letting the operator
+#     wonder -- which is the question "is the live page the new one?" actually asks.
+_ASSET_STAMP = {}
+
+
+def asset_stamp(path):
+    """sha256 of one asset's bytes, keyed by (mtime_ns, size) so an unchanged file is not re-hashed per request.
+    '-' when the file cannot be read: an unversioned URL is then emitted, and the request 404s honestly rather
+    than being stamped with a hash of nothing."""
+    p = Path(path)
+    try:
+        st = p.stat()
+    except OSError:
+        return "-"
+    hit = _ASSET_STAMP.get(str(p))
+    if hit and hit[0] == (st.st_mtime_ns, st.st_size):
+        return hit[1]
+    try:
+        h = hashlib.sha256(p.read_bytes()).hexdigest()[:12]
+    except OSError:
+        return "-"
+    _ASSET_STAMP[str(p)] = ((st.st_mtime_ns, st.st_size), h)
+    return h
+
+
+def assets_fingerprint(web=None):
+    """One value over every file the pages load, so a page can be TOLD that the files behind it changed while it
+    was open rather than having it guessed."""
+    root = Path(web or WEB)
+    parts = [f"{q.relative_to(root)}:{asset_stamp(q)}" for q in sorted(root.rglob("*")) if q.is_file()]
+    return hashlib.sha256(" ".join(parts).encode()).hexdigest()[:12]
+
+
+_ASSET_REF = re.compile(r'(src|href)="(/web/[A-Za-z0-9._/-]+)"')
+
+
+def version_assets(html_bytes, web=None):
+    """Stamp a page's /web/ references and its <html> tag. Only exact-attribute references are touched, and a
+    file that is not there is left unversioned -- the 404 that follows is the honest signal, not a hash of nothing."""
+    root = Path(web or WEB)
+    fp = assets_fingerprint(root)
+
+    def sub(m):
+        rel, p = m.group(2)[5:], root / m.group(2)[5:]
+        st = asset_stamp(p)
+        return f'{m.group(1)}="{m.group(2)}{"?v=" + st if st != "-" else ""}"'
+
+    text = _ASSET_REF.sub(sub, html_bytes.decode("utf-8"))
+    text = re.sub(r"<html\b", f'<html data-assets="{fp}"', text, count=1)
+    return text.encode("utf-8")
+
+
+def asset_response(path, asked_v=None, html=True):
+    """(body, etag, cache_control) for one static file. One function because the sidecar (`serve/webui.py`) and
+    the in-serve plugin (`serve/plugin/r9700_webui`) serve the SAME files, and a page that is content-versioned on
+    one port and not on the other is a page whose freshness depends on which port you typed."""
+    p = Path(path)
+    body = p.read_bytes()
+    if html and p.suffix == ".html":
+        body = version_assets(body)
+    etag = '"' + hashlib.sha256(body).hexdigest()[:20] + '"'
+    # immutable only for a versioned URL whose version still matches THIS file: that is the only case where the
+    # URL cannot outlive the bytes it names. Hand-typed URLs, favons and fonts inside CSS stay revalidating.
+    if p.suffix in (".js", ".css") and asked_v and asked_v == asset_stamp(p):
+        cache = "public, max-age=31536000, immutable"
+    else:
+        cache = "no-cache"
+    return body, etag, cache
 # 256 KiB of retained input/output per request, like Strata's monitor: the API response is never
 # shortened, only our copy of it, and the page says so when it happened.
 CAP = 256 * 1024
@@ -3339,7 +3417,10 @@ class Hub:
     def api(self, path):
         if path == "/api/status":
             with self.lock:
-                return dict(self.status, requests_kept=self.kept())
+                # the fingerprint of the assets on disk RIGHT NOW, so the page can compare it against the stamp it
+                # was loaded with. A fact about this serve's own files, read here rather than in the poll loop:
+                # it stays true when the engine is unreachable, and the page can then still say "reload me".
+                return dict(self.status, requests_kept=self.kept(), assets={"fingerprint": assets_fingerprint()})
         if path == "/api/requests":
             return {"requests": self.rows(),
                     "kept": self.cfg["keep"], "mode": self.cfg["mode"],
@@ -3380,13 +3461,24 @@ class H(BaseHTTPRequestHandler):
         ctype = KIND.get(p.suffix)
         if ctype is None or not p.is_file():
             return self.json(404, {"error": {"message": f"{name} not found"}})
-        body = p.read_bytes()
+        asked_v = (urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("v") or [""])[0]
+        body, etag, cache = asset_response(p, asked_v)
+        if (self.headers.get("If-None-Match") or "").strip() == etag:
+            # 304, not a re-send: the browser already holds monitor.js (139 KB) and about.js (40 KB), and a page
+            # load that refetches all of them because nothing was ever validated is the cost being paid here.
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache)
+            self.end_headers()
+            return
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache)
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def want_key(self):
         """Our own key (--key) guards the API and the relay, not the pages: the HTML has no secrets
@@ -3446,6 +3538,14 @@ class H(BaseHTTPRequestHandler):
             return self.json(200, {"ok": True, "upstream_reachable": st.get("reachable"),
                                    "mode": self.hub.cfg["mode"], "records": len(self.hub.rec.items)})
         return self.forward("GET")
+
+    def do_HEAD(self):
+        """Static routes answer HEAD (same headers, no body), because "is this asset fresh?" is a question an
+        operator reaches for with `curl -I`, and a 501 there answers nothing. Everything else is relayed."""
+        path = urllib.parse.urlsplit(self.path).path
+        if path in ("/", "/monitor", "/about") or path.startswith("/web/") or path == "/favicon.svg":
+            return self.do_GET()
+        return self.forward("HEAD")
 
     def do_POST(self):
         path = urllib.parse.urlsplit(self.path).path
