@@ -4349,10 +4349,33 @@ ck("its four cards read only fields /api/status already carries (no new endpoint
    all(f'text("{i}"' in _mjs2 or f'slot("{i}"' in _mjs2 for i in
        ("percept-rt", "percept-tasks", "percept-engines", "percept-vad", "percept-langs", "percept-fail")),
    "the ledger split is a layout of data the page already had")
+# A class the JS emits and the stylesheet never defines is not a colour: the element keeps the base rule and the
+# page quietly paints something nobody chose. This is not hypothetical -- `dot--warn` shipped for the ledger state
+# with no rule anywhere, and the "amber" measured rgb(142,151,159): .dot's neutral grey. One check for every dot on
+# both pages, from the emitted class names to the token behind them.
+_dot_srcs = [_mjs2, _wh,
+             open(os.path.join(ROOT, "serve/web/about.js")).read(),
+             open(os.path.join(ROOT, "serve/web/about.html")).read()]
+_dot_used = set()
+for _src in _dot_srcs:
+    _dot_used |= set(re.findall(r"dot--([a-z]+)", _src))
+_webcss = open(os.path.join(ROOT, "serve/web/web.css")).read()
+_dot_defined = set(re.findall(r"\.dot--([a-z]+)\{", _webcss + _mcss
+                              + open(os.path.join(ROOT, "serve/web/about.css")).read()))
+ck("every dot class the pages emit has a rule in the stylesheet (an undefined one is not a colour, it is the base "
+   "dot someone never chose)",
+   _dot_used <= _dot_defined, f"emitted but undefined: {sorted(_dot_used - _dot_defined)}")
+ck("and the four ledger states map onto defined paint: off/danger, live/accent, warn/warn, idle gets NO modifier "
+   "(the plain dot IS 'nothing to report')",
+   'st === "off" ? " dot--off"' in _mjs2 and 'st === "warn" ? " dot--warn"' in _mjs2
+   and '.dot--warn{background:var(--st-warn)' in _webcss,
+   [l for l in _webcss.splitlines() if "dot--" in l][:5])
+
 ck("the perception dot is the LEDGER's state (computed once in serve/lib/percept-stats.py), not a rule the page"
    " invents -- 'something failed 7 h ago' must not be the same red as 'the last run failed'",
-   "const st = per.state ||" in _mjs2 and 'st === "off" ? "dot--off"' in _mjs2
-   and '"dot--warn"' in _mjs2 and 'percept-dot").title = `ledger state:' in _mjs2,
+   "const st = per.state ||" in _mjs2 and 'st === "off" ? " dot--off"' in _mjs2
+   and 'st === "warn" ? " dot--warn"' in _mjs2 and 'st === "live" ? " dot--live"' in _mjs2
+   and 'percept-dot").title = `ledger state:' in _mjs2,
    [l for l in _mjs2.splitlines() if "per.state" in l][:2])
 ck("and a payload that predates `state` says so instead of asserting a state it never reported (the engine's own"
    " port imported the stats module hours before the change landed: same ledger, two import times)",

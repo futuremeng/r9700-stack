@@ -56,6 +56,12 @@ main{max-width:1560px;padding:28px var(--st-s-8) 56px;margin:auto}
 .dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--st-ink-muted);margin-right:9px;vertical-align:2px}
 .dot--live{background:var(--st-accent);box-shadow:0 0 0 4px var(--st-accent-tint)}
 .dot--busy{background:var(--st-warn);box-shadow:0 0 0 4px var(--st-warn-tint)}
+/* warn is its OWN class rather than a reuse of --busy, because the two mean different things: --busy is "this is
+   working, and there is attention on it" (requests in flight, a gate holding), while --warn is "nothing is wrong
+   right now, and the record says something went wrong earlier". It was missing when the ledger state landed: the
+   page emitted dot--warn, the stylesheet had no such rule, and the dot fell back to .dot's neutral grey -- an
+   amber that was never amber. tests/test_webui.py now requires every dot--<name> the JS emits to exist here. */
+.dot--warn{background:var(--st-warn);box-shadow:0 0 0 4px var(--st-warn-tint)}
 .dot--off{background:var(--st-danger)}
 /* A standing hardware alert: the danger colour like --off, plus a ring. The gap between the two is the gap
    between 'this thing is down' and 'this card keeps hurting whatever runs on it'. */

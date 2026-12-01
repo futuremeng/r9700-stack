@@ -1424,7 +1424,12 @@ function paintPerception(per) {
   // or nothing ran. An older webui.py carries no `state`: fall back to the old reading rather than lighting green.
   const stKnown = !!per.state;
   const st = per.state || (per.fail_24h ? "off" : (!per.runs_24h ? "idle" : "live"));
-  $("percept-dot").className = "dot " + (st === "off" ? "dot--off" : st === "live" ? "dot--live" : "dot--warn");
+  // One more honest gap found while writing this: `dot--warn` had no rule in web.css, so the warn state rendered as
+  // .dot's neutral grey -- "amber" only in the source. The class is defined now, and `idle` deliberately gets NO
+  // modifier: the plain grey dot is the stylesheet's "nothing to report", which is exactly what an on-demand layer
+  // with no runs in 24 h is.
+  $("percept-dot").className = "dot" + (st === "off" ? " dot--off" : st === "live" ? " dot--live"
+                                : st === "warn" ? " dot--warn" : "");
   // A port whose payload predates `state` gets the CONSERVATIVE reading (any failure in the window = red), and the
   // title says so instead of asserting a state this payload never reported. Measured on this box right after the
   // change: the page sidecar carried `state: warn` (amber) while the engine's own port -- whose plugin imported the
