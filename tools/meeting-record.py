@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""tools/meeting-record.py -- turn one meeting wav into the thing the perception layer exists to produce:
+a record with a speaker label and a timestamp on every line, built the way the layer actually runs.
+
+The pipeline is the point, so this file does not reimplement any of it: it calls `serve/percept.sh` for the
+diarization and again per segment for the recognition, and reads the launcher's own artifacts. That matters
+for what the numbers mean -- the segmentation the ASR sees is the segmentation the diarizer chose, and the
+recognition runs with the launcher's current VAD policy (short segment -> no second voice-activity pass),
+which is exactly the shape a real meeting goes through.
+
+  python3 tools/meeting-record.py --wav meeting.16k.wav --diar /tmp/meeting.diar.txt \
+      --asr-engine sensevoice [--min-segment 1.0] [--out-prefix /tmp/record]
+
+Writes <out-prefix>.record.jsonl (start, end, speaker, text, seconds) and <out-prefix>.record.txt (the same
+thing a human reads), and prints the wall cost of each stage.
+"""
+import argparse
+import json
+import os
+import shutil
+import pathlib
+import subprocess
+import sys
+import time
+import wave
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+
+
+def parse_diar(path):
+    rows = []
+    for line in pathlib.Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            rng, sp = line.split(" speaker_", 1)
+            a, b = rng.split("--")
+            rows.append((float(a), float(b), "speaker_" + sp.split()[0]))
+        except ValueError:
+            continue
+    return sorted(rows)
+
+
+def slice_wav(wav, lo, hi, dst, rate):
+    w = wave.open(str(wav))
+    w.setpos(int(lo * rate))
+    frames = w.readframes(int((hi - lo) * rate))
+    w.close()
+    o = wave.open(str(dst), "wb")
+    o.setnchannels(1)
+    o.setsampwidth(2)
+    o.setframerate(rate)
+    o.writeframes(frames)
+    o.close()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--wav", required=True)
+    ap.add_argument("--diar", required=True)
+    ap.add_argument("--asr-engine", default="sensevoice")
+    ap.add_argument("--min-segment", type=float, default=1.0)
+    ap.add_argument("--out-prefix", default=None)
+    ap.add_argument("--log-dir", default=str(pathlib.Path.home() / "logs" / "meeting-e2e"))
+    args = ap.parse_args()
+
+    wav = pathlib.Path(args.wav)
+    pre = pathlib.Path(args.out_prefix or (str(wav.with_suffix("")) ))
+    logs = pathlib.Path(args.log_dir)
+    logs.mkdir(parents=True, exist_ok=True)
+    seg_dir = logs / ("slices-%d" % int(time.time()))
+    seg_dir.mkdir(parents=True, exist_ok=True)
+
+    w = wave.open(str(wav))
+    rate = w.getframerate()
+    w.close()
+    rows = parse_diar(args.diar)
+    kept = [r for r in rows if r[1] - r[0] >= args.min_segment]
+    print("segments: %d answered by the diarizer, %d kept (>= %.1f s), %.1f s of audio"
+          % (len(rows), len(kept), args.min_segment, sum(b - a for a, b, _ in kept)))
+
+    rec, asr_wall, empty = [], 0.0, 0
+    for i, (a, b, spk) in enumerate(kept):
+        p = seg_dir / ("%04d-%s.wav" % (i, spk))
+        slice_wav(wav, a, b, p, rate)
+        art = p.with_suffix(".asr.txt")
+        t0 = time.time()
+        subprocess.run(["bash", str(REPO / "serve" / "percept.sh")],
+                       env={**os.environ, "TASK": "asr", "ASR_ENGINE": args.asr_engine,
+                            "INPUT": str(p), "OUT_TXT": str(art), "PUNCT": "0",
+                            "LOG": str(logs / ("asr-%s.log" % args.asr_engine)),
+                            "JOURNAL": str(logs / "journal.jsonl")},
+                       capture_output=True, text=True, timeout=600)
+        dt = time.time() - t0
+        asr_wall += dt
+        text = ""
+        if art.exists():
+            text = " ".join(l.split(": ", 1)[1] if ": " in l else l
+                            for l in art.read_text(encoding="utf-8").splitlines()).strip()
+        if not text:
+            empty += 1
+        rec.append({"start": round(a, 3), "end": round(b, 3), "speaker": spk, "seconds": round(b - a, 2),
+                    "text": text})
+        if (i + 1) % 25 == 0:
+            print("  %d/%d segments, %.0f s of asr so far" % (i + 1, len(kept), asr_wall))
+
+    (pathlib.Path(str(pre) + ".record.jsonl")).write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in rec) + "\n", encoding="utf-8")
+    (pathlib.Path(str(pre) + ".record.txt")).write_text(
+        "\n".join("[%6.1f-%6.1f] %-12s %s" % (r["start"], r["end"], r["speaker"], r["text"]) for r in rec) + "\n",
+        encoding="utf-8")
+    print("asr: %d segments in %.1f s (%.1f x), %d produced nothing, %d chars of text"
+          % (len(kept), asr_wall, sum(r["seconds"] for r in rec) / max(asr_wall, 1e-9), empty,
+             sum(len(r["text"]) for r in rec)))
+    if os.environ.get("KEEP_SLICES") == "1":
+        print("record: %s.record.jsonl and .record.txt (slices kept in %s)" % (pre, seg_dir))
+    else:
+        shutil.rmtree(seg_dir, ignore_errors=True)
+        print("record: %s.record.jsonl and .record.txt (the slices are 74 MB of the same audio the record "
+              "summarises; KEEP_SLICES=1 keeps them)" % pre)
+
+
+if __name__ == "__main__":
+    main()

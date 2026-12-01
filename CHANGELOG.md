@@ -1,5 +1,45 @@
 # Changelog
 
+## the whole layer on one meeting, judged on the promise it makes: find the sentence, get the voice
+
+The perception layer's claim has always been "searchable record", not "publishable transcript" — and until now no
+measurement tested that claim. `bench/meeting-e2e.sh` runs the pipeline exactly as a caller would (diarize the
+39-minute AISHELL-4 meeting with `cluster-threshold=0.9`, cut the diarizer's own segments, recognize each through
+`serve/percept.sh` with the current VAD policy, index the result), and `bench/retrieval-score.py` scores it against
+**40 probes taken from the corpus's own annotation, never from the transcript being scored**:
+
+| profile | verbatim findable | found within ±5 s | ±2 s | MRR | right voice | ASR wall |
+|---|---:|---:|---:|---:|---:|---:|
+| `sensevoice` | 3/40 = 7.5 % | 31/40 = **77.5 %** | 28/40 = 70.0 % | 0.823 | 26/31 = 83.9 % | 355 s (6.6×) |
+| `aed` | 8/40 = 20.0 % | 32/40 = **80.0 %** | — | 0.853 | 29/32 = 90.6 % | 1542 s (1.5×) |
+
+Diarization takes 228 s of the total, so the default profile turns a 39-minute meeting into a speaker-attributed,
+searchable record in ~10 minutes of one pinned core range (`aed`: ~30), with `pswpout` unmoved. Three findings that
+change how the layer should be used:
+
+* **Ctrl-F is not the interface.** The exact sentence appears verbatim 7.5 % of the time (20 % for `aed`); fuzzy
+  matching finds it 77.5 %. A UI over this must rank by similarity — a find bar fails on nine of ten realistic asks.
+* **The ranking is right, the score is not.** Median best-match Dice 0.28 while the winning line is the correct one,
+  because Dice punishes length and the diarizer's segments are not sentences (one 81-second line contains a
+  10-character probe plus everything else said). The scorer now prints a length-insensitive containment score beside
+  it (median 0.60 / 0.80) — better as a confidence, slightly worse as a ranking (70.0 % vs 77.5 %), so both are shown
+  and neither is called the answer.
+* **The misses are short segments, not long ones**: winning lines under 8 s found 17/25, 8-30 s 11/11, over 30 s 4/4 —
+  and the last row is partly an artifact of a window metric, which is why ±2 s is printed beside ±5 s. And here the
+  accuracy profile is much closer to breaking even than per-sentence CER suggested: +2.5 points of reach, +4 points of
+  right-voice, double the verbatim rate, no empty lines, for 4.3× the CPU — search tolerates wrong characters.
+
+New tooling: `tools/meeting-record.py` (diar artifact + wav → `record.jsonl`/`record.txt`, calling the launcher for
+every stage rather than reimplementing it), `bench/retrieval-score.py`, `bench/meeting-e2e.sh`, plus tests that hold
+the scorer's arithmetic (`tests/test_retrieval.py`) and the artifact parsing. Bugs the tests caught before any number
+was believed: `rr, top_scores = [], 0.0` silently swapped two accumulators; an MRR computed as
+`1 + count(scores > best)` is always rank 1, so it now finds the first line that actually lands in the reference
+window; the probe builder passed `sys.argv[2]` where the TextGrid was `sys.argv[1]` (with `python3 - a b c`, argv[0]
+is `-`) and built a probe tuple in an order that did not match its own format string. One process lesson repeated
+itself and is now worth stating in the file: a run killed with `pkill` did not clean up (the `EXIT` trap does not fire
+on SIGTERM), and its leftover step wrote a stale `FileNotFoundError` into a log shared with the next run — kill
+cleanly, and give concurrent runs separate output paths.
+
 ## a real meeting says the VAD stage, not the model, was the wall — and the fix is one line of policy
 
 The corpus work last entry made one question answerable: can this layer transcribe a **meeting**? Sliced by

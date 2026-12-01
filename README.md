@@ -579,6 +579,12 @@ throwing it away. `VAD` is `auto` now — under 30 s is treated as already segme
 back), longer inputs keep the VAD, and the choice is printed and journaled. Naive 8-mic averaging was tried and is much
 worse (86 %): unaligned delays cancel speech. Averaged over real audio, the layer's ceiling is stated plainly: meeting
 ASR is a search aid at 13.6 % character error, not a publishable transcript.
+Then the whole layer ran as one pipeline on that 39-minute meeting (diarize → cut its segments → recognize → index), judged
+on the promise it actually makes — *find the sentence you remember, get the timestamp and the voice*: 40 probes taken from
+the corpus's own annotation come back **findable 77.5 % of the time (70 % at a ±2 s tolerance), with the right voice on
+84 % of the winning lines, in about 10 minutes of CPU**; the accuracy profile reaches 80 %/91 % for 4.3× the compute. What
+fails is the browser find bar: **the exact sentence appears verbatim 7.5 % of the time**, so the interface has to be a
+similarity search, not Ctrl-F.
 Forced alignment stays parked and says why: sherpa's aligner is GMM/MFA with lexicons that do not cover
 Chinese, and the model that would do it has no CPU runtime here yet.
 

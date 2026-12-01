@@ -254,6 +254,44 @@ The honest shape of "searchable meeting record" on this box, then: diarization n
 section), and ASR on meeting audio is a search aid at 13.6 % (aed) or 25.6 % (sensevoice) character error once the VAD
 stops eating the audio — not a publishable transcript, and no CPU profile in this family changes that.
 
+### The layer run as one pipeline on a 39-minute meeting, judged on search (`bench/meeting-e2e.sh`)
+
+Everything above is per-stage. The claim the layer actually makes is a whole-pipeline one: **you remember
+something was said in a meeting, you type part of it, you get the timestamp and the voice.** So run the pipeline
+the way a caller would — diarize the meeting, cut its segments, recognize each one, index the result — and score
+the result with 40 probes taken from the corpus's own annotation (never from the transcript being scored):
+
+| profile | verbatim findable | found within ±5 s | ±2 s | MRR | right voice | ASR wall for the meeting |
+|---|---:|---:|---:|---:|---:|---:|
+| `sensevoice` (default) | 3/40 = 7.5 % | **31/40 = 77.5 %** | 28/40 = 70.0 % | 0.823 | 26/31 = 83.9 % | 355 s (6.6×) |
+| `aed` | 8/40 = 20.0 % | **32/40 = 80.0 %** | — | 0.853 | 29/32 = 90.6 % | 1542 s (1.5×) |
+
+Diarization of the same meeting takes 228 s (10.3×), so the default profile turns a 39-minute meeting into a
+speaker-attributed, searchable record in **about 10 minutes of one pinned core range**, and the accuracy profile
+in about 30. `pswpout` did not move during the whole run, and the record is 269 lines / ~8000 characters.
+
+What the numbers say, in order of surprise:
+
+* **Ctrl-F is not the interface.** The exact sentence appears verbatim in the record 7.5 % of the time (20 % with
+  `aed`). Fuzzy, length-aware matching finds it 77.5 % of the time. Anyone building a UI on top of this must search
+  by similarity; a browser find bar would fail on nine of ten things a person would look for.
+* **The ranking is roughly right, and the scores are not.** Median best-match score 0.28 (Dice) while the winning
+  line is the right line. Dice punishes length, and the diarizer's segments are not sentences — one 81-second
+  segment contains a 10-character probe plus everything else said in it. `bench/retrieval-score.py` therefore prints
+  a length-insensitive containment score beside it (median 0.60 for `sensevoice`, 0.80 for `aed`) — containment reads
+  better as a confidence and ranks slightly worse (70.0 % vs 77.5 %), which is why both are shown and neither is
+  called the answer.
+* **The misses are short segments, not long ones.** Winning lines under 8 s: 17/25 found. 8-30 s: 11/11. Over 30 s:
+  4/4 — and that last row is partly an artifact of a window-based metric (a long line overlaps almost any nearby
+  window), which is why ±2 s is printed next to ±5 s. Where the diarizer cuts a 2-3 second fragment of far-field
+  speech, the recognizer has nothing to work with.
+* **`aed` buys 2.5 points of reach, 4 points of right-voice, and doubles verbatim findability — for 4.3× the CPU.**
+  On the pipeline the accuracy profile is much closer to breaking even than the per-sentence comparison suggested,
+  because search tolerates wrong characters and rewards fewer empty lines (`aed` produced no empty lines; the
+  default produced 3).
+* Nothing about this makes the record publishable: 7845 characters of `sensevoice` text at ~26 % character error is
+  a way to *find* what was said, not to quote it.
+
 ### Diarization: the shipped clustering default is wrong for long recordings
 
 Same meeting, `bash bench/diarize-real.sh`. Reference: 209,470 frames of speech (10 ms grid). The only thing

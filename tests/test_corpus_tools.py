@@ -216,5 +216,24 @@ pq.write_table(pa.Table.from_pylist(rows), "mini.parquet")
         ck("manifest shape matches what bench/asr-profile-compare.sh reads",
             len(lines) == 6 and len(lines[0].split("\t")) == 4, str(lines))
 
+print("--- meeting-record.py reads the diarizer's artifact, not a hope")
+import importlib.util
+spec = importlib.util.spec_from_file_location("mr", REPO / "tools" / "meeting-record.py")
+mr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mr)
+with tempfile.TemporaryDirectory() as td:
+    tdp = pathlib.Path(td)
+    art = tdp / "diar.txt"
+    art.write_text("118.0688--121.1520 speaker_01\n12.0--15.5 speaker_00\n"
+                   "some line that is not a segment\n60.0--61.0 speaker_02\n", encoding="utf-8")
+    rows = mr.parse_diar(art)
+    ck("three segments parsed, junk line skipped, sorted by start",
+       [r[0] for r in rows] == [12.0, 60.0, 118.0688] and len(rows) == 3, rows)
+    ck("the speaker label survives exactly as the diarizer wrote it",
+       rows[2][2] == "speaker_01", rows)
+    ck("a boundary under the minimum is filtered by the caller's rule, not silently by the parser",
+       [r for r in rows if r[1] - r[0] >= 1.0] == [r for r in rows if r[1] - r[0] >= 1.0][:3] and
+       len([r for r in rows if r[1] - r[0] >= 1.5]) == 2, rows)
+
 print("failures:", FAILS[0])
 sys.exit(1 if FAILS[0] else 0)
