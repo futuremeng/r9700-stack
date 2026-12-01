@@ -44,7 +44,10 @@ def main():
     rows = [json.loads(l) for l in jf.read_text(encoding="utf-8").splitlines() if l.strip()] if jf.exists() else []
     asr = [r for r in rows if r.get("task") == "asr"]
 
-    per = collections.defaultdict(lambda: [0, 0, 0.0, 0.0])          # err, chars, wall_s, audio_s
+    # answered is counted separately on purpose: on far-field meeting audio the dominant failure is the ASR
+    # answering nothing for a slice, and a single CER would fold that together with mis-hearing and read as
+    # "the model gets two thirds of the characters wrong" when what happened is mostly "it did not speak up".
+    per = collections.defaultdict(lambda: [0, 0, 0.0, 0.0, 0, 0, 0])  # err, chars, wall, audio, answered, ans_err, ans_chars
     lab = collections.defaultdict(lambda: collections.defaultdict(lambda: [0, 0]))
     missing = []
     for prof in profiles:
@@ -63,6 +66,10 @@ def main():
             e = edit(r, h)
             per[prof][0] += e
             per[prof][1] += len(r)
+            if h:
+                per[prof][4] += 1
+                per[prof][5] += e
+                per[prof][6] += len(r)
             r_ = chunk[i] if i < len(chunk) else {}
             per[prof][2] += float(r_.get("wall_s", 0) or 0)
             per[prof][3] += float(r_.get("audio_s", 0) or 0)
@@ -71,10 +78,14 @@ def main():
                 lab[label][prof][1] += len(r)
 
     with open(out, "a", encoding="utf-8") as fh:
-        fh.write("\n%-12s %7s %16s %26s\n" % ("profile", "CER", "chars (err/ref)", "audio s / wall s"))
-        for prof, (e, rl, wall, aud) in sorted(per.items(), key=lambda kv: kv[1][0] / max(1, kv[1][1])):
-            fh.write("%-12s %6.1f%% %8d / %-7d %9.1f / %-8.1f (%.1fx with every wake paid)\n"
-                     % (prof, 100.0 * e / max(1, rl), e, rl, aud, wall, aud / wall if wall else 0))
+        fh.write("\n%-12s %7s %16s %26s %34s\n"
+                 % ("profile", "CER", "chars (err/ref)", "audio s / wall s", "answered / CER over answered"))
+        for prof, v in sorted(per.items(), key=lambda kv: kv[1][0] / max(1, kv[1][1])):
+            e, rl, wall, aud, ans, ae, ar = v
+            fh.write("%-12s %6.1f%% %8d / %-7d %9.1f / %-8.1f (%.1fx with every wake paid) | answered %d/%d"
+                     " -> CER over answered only %.1f%%\n"
+                     % (prof, 100.0 * e / max(1, rl), e, rl, aud, wall, aud / wall if wall else 0,
+                        ans, len(refs), 100.0 * ae / max(1, ar)))
         if lab:
             fh.write("\nby label (the axis an accuracy profile claims an advantage on):\n")
             for name, m in sorted(lab.items(), key=lambda kv: -sum(v[1] for v in kv[1].values())):
@@ -85,7 +96,9 @@ def main():
                      % (len(missing), len(refs) * len(profiles)))
             fh.write("  e.g. %s\n" % missing[0])
         fh.write("(punctuation ignored in the comparison; every profile read the same bytes; every run pays a model "
-                 "load, which for short utterances is most of the wall -- that is the on-demand design's cost, stated)\n")
+                 "load, which for short utterances is most of the wall -- that is the on-demand design's cost, stated. "
+                 "'answered' counts slices that produced any text at all: an unanswered slice is a detection failure, "
+                 "not a mis-transcription, and the two must not share one number.)\n")
 
 
 if __name__ == "__main__":

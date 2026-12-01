@@ -572,6 +572,13 @@ another of my own claims: sherpa's default `cluster-threshold=0.5` answers **70 
 the speech frames** on a 39-minute far-field file (54.0 % frame error), where 0.9 answers 8 clusters at 21.3 % and finds
 98.2 % of the speech frames -- but 0.9 merges two of the four voices in the 26-second control file, so the launcher prints
 both numbers instead of picking one for the caller (`DIAR_EXTRA`).
+The same meeting then caught a bigger mistake: sliced by its own ground-truth turn boundaries, ASR answered
+**65.4 % CER with 35 of 62 slices returning nothing** through the VAD stage, and **25.6 % CER with all 62 answered**
+with the VAD skipped (`aed`: 60.4 % → 13.6 %). The recognizer hears far-field speech; the voice-activity stage was
+throwing it away. `VAD` is `auto` now — under 30 s is treated as already segmented (which is what diarization hands
+back), longer inputs keep the VAD, and the choice is printed and journaled. Naive 8-mic averaging was tried and is much
+worse (86 %): unaligned delays cancel speech. Averaged over real audio, the layer's ceiling is stated plainly: meeting
+ASR is a search aid at 13.6 % character error, not a publishable transcript.
 Forced alignment stays parked and says why: sherpa's aligner is GMM/MFA with lexicons that do not cover
 Chinese, and the model that would do it has no CPU runtime here yet.
 

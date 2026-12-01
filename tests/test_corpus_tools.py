@@ -66,7 +66,7 @@ item []:
             xmax = 5
             text = "插入"
         intervals [2]:
-            xmin = 13
+            xmin = 16
             xmax = 19
             text = "另一句"
 '''
@@ -135,6 +135,8 @@ with tempfile.TemporaryDirectory() as td:
        len(tiers[0][1]) == 2 and len(tiers[1][1]) == 2, str(tiers))
     ck("the second tier's text did not get swallowed by the first tier",
        tiers[0][1][0][2] == "第一段话" and tiers[1][1][0][2] == "插入", str(tiers))
+    ck("the first tier's 2-6 s window does contain the other tier's 4-5 s speech (cross-talk)",
+       tiers[0][1][0][:2] == (2.0, 6.0) and tiers[1][1][0][:2] == (4.0, 5.0), str(tiers))
     ck("<sil> inside a segment is stripped from the reference text",
        "<sil>" not in tiers[0][1][0][2], tiers[0][1][0][2])
     ck("times are floats", tiers[0][1][1] == (12.0, 14.0, "第二段"), str(tiers[0][1]))
@@ -170,6 +172,14 @@ with tempfile.TemporaryDirectory() as td:
     ck("every slice named in the manifest exists", all(pathlib.Path(l.split("\t")[0]).exists() for l in lines),
        str(lines))
     ck("the length window is respected", all(1.2 <= float(l.split("\t")[3]) <= 15.0 for l in lines), str(lines))
+    # LONG: A-M 2-6 s holds B-F's 4-5 s speech inside it, so that slice is cross-talk; A-M 12-14 and B-F 16-19
+    # are alone in their windows. B-F 4-5 is below the 1.2 s floor and is not a slice at all.
+    solo_path = tdp / "out" / "manifest.solo.tsv"
+    solo = solo_path.read_text(encoding="utf-8").splitlines() if solo_path.exists() else []
+    ck("cross-talk is counted out loud, per slice",
+       "cross-talk: 1 of 3 slices (33.3 %)" in r.stdout, r.stdout)
+    ck("the clean subset is written separately, and it excludes the overlapped slice",
+       len(solo) == 2 and all("第一段话" not in l for l in solo), str(solo))
 
 print("--- speech-sample.py (needs pyarrow + soundfile; skipped when they are absent)")
 venv = pathlib.Path.home() / "venv-r9700" / "bin" / "python3"

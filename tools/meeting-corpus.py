@@ -116,6 +116,10 @@ def main():
     ap.add_argument("--textgrid", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--min-seconds", type=float, default=1.2)
+    ap.add_argument("--channel", default="0",
+                    help="which mic of the array to keep, or 'mean' to average them (a conference device's "
+                         "channels are the same room at different delays and levels; picking one is a front-end "
+                         "decision that costs accuracy, and measuring it is cheaper than buying a bigger model)")
     ap.add_argument("--max-seconds", type=float, default=15.0)
     args = ap.parse_args()
     if sf is None:
@@ -125,11 +129,17 @@ def main():
     out = pathlib.Path(args.out)
     (out / "slices").mkdir(parents=True, exist_ok=True)
 
-    data, rate = sf.read(args.flac, dtype="int16")
+    data, rate = sf.read(args.flac, dtype="float32")
     ch = 1
     if getattr(data, "ndim", 1) > 1:
         ch = data.shape[1]
-        data = data[:, 0]
+        if args.channel == "mean":
+            data = data.mean(axis=1)
+        else:
+            data = data[:, int(args.channel)]
+    # int16 by scaling rather than dtype= so 'mean' does not clip halfway through
+    data = (data * 32767.0)
+    data = data.astype("int16")
     mono = resample(data, rate)
     wav = out / "meeting.16k.wav"
     w = wave.open(str(wav), "wb")
@@ -139,8 +149,8 @@ def main():
     w.writeframes(mono.tobytes())
     w.close()
     dur = len(mono) / 16000.0
-    print("meeting: %s  %.1f s  (source %d Hz, %d channel(s), channel 0 kept)"
-          % (wav.name, dur, rate, ch))
+    print("meeting: %s  %.1f s  (source %d Hz, %d channel(s), %s kept)"
+          % (wav.name, dur, rate, ch, "channel mean" if args.channel == "mean" else "channel " + args.channel))
 
     tiers = parse_textgrid(args.textgrid)
     speakers = [t for t, segs in tiers if segs]
@@ -159,7 +169,43 @@ def main():
     print("reference: %d speech segments, %.1f s of speech (%.1f %% of the room), %.1f %% of that overlapped"
           % (len(all_segs), speech * step, 100.0 * speech / len(cnt), 100.0 * overlapped / max(1, speech)))
 
-    man = []
+    # Cross-talk, measured per slice rather than assumed: a TextGrid interval is one speaker's turn, and in a
+    # real meeting another speaker is inside that window a meaningful fraction of the time. An ASR scored on
+    # those slices is being asked to transcribe one voice out of two, so the corpus tool has to say how many
+    # slices are like that and hand over the clean subset separately -- otherwise a 60 % CER gets read as a
+    # model property when part of it is the slice definition.
+    speech_by_tier = {tier: [(a, b) for (a, b, _x) in segs] for tier, segs in tiers}
+
+    def cross_talk(tier, a, b, tol=0.15):
+        for other, ivs in speech_by_tier.items():
+            if other == tier:
+                continue
+            for (oa, ob) in ivs:
+                if min(b, ob) - max(a, oa) > tol:
+                    return True
+        return False
+
+    # Per-speaker level: the cheapest explanation for a speaker whose CER is ~95 % is that they are far from
+    # this particular mic, and the corpus says so in its own numbers if you ask.
+    import numpy as np
+    levels = {}
+    for tier, segs in tiers:
+        means, peaks = [], []
+        for (a, b, _x) in segs:
+            lo, hi = int(a * 16000), int(b * 16000)
+            if hi <= lo:
+                continue
+            w = np.abs(np.frombuffer(mono[lo:hi], dtype=np.int16)) if hasattr(mono, "tobytes") else np.abs(mono[lo:hi])
+            if w.size:
+                means.append(float(w.mean()))
+                peaks.append(float(w.max()))
+        if means:
+            levels[tier] = (sum(means) / len(means), sum(peaks) / len(peaks))
+    print("level per speaker, mean/peak of |sample| as %% of full scale: %s"
+          % ", ".join("%s %.2f / %.1f" % (t, 100.0 * m / 32767.0, 100.0 * p_ / 32767.0)
+                      for t, (m, p_) in sorted(levels.items())))
+
+    man, man_solo, talked = [], [], 0
     for i, (spk, a, b, text) in enumerate(sorted(all_segs, key=lambda r: (r[1], r[2]))):
         if not (args.min_seconds <= b - a <= args.max_seconds):
             continue
@@ -174,11 +220,20 @@ def main():
         sw.setframerate(16000)
         sw.writeframes(mono[lo:hi].tobytes())
         sw.close()
-        man.append("%s\t%s\t%s\t%.2f" % (p, clean, spk, (hi - lo) / 16000.0))
+        row = "%s\t%s\t%s\t%.2f" % (p, clean, spk, (hi - lo) / 16000.0)
+        man.append(row)
+        if cross_talk(spk, a, b):
+            talked += 1
+        else:
+            man_solo.append(row)
     (out / "manifest.tsv").write_text("\n".join(man) + "\n", encoding="utf-8")
+    (out / "manifest.solo.tsv").write_text(("\n".join(man_solo) + "\n") if man_solo else "", encoding="utf-8")
     tot = sum(float(l.split("\t")[3]) for l in man)
     print("wrote %d slices (%.1f s of speech, longest segment kept <= %.1f s) -> %s"
           % (len(man), tot, args.max_seconds, out / "manifest.tsv"))
+    print("cross-talk: %d of %d slices (%.1f %%) have another speaker inside their own window; "
+          "the %d clean ones are in %s -- score both and say which number you are quoting"
+          % (talked, len(man), 100.0 * talked / max(1, len(man)), len(man_solo), out / "manifest.solo.tsv"))
 
 
 if __name__ == "__main__":

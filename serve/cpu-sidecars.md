@@ -101,7 +101,7 @@ port map now, so the `/diarize` card is there without an env edit: `/v1/embeddin
 |---|---|---|
 | embed / rerank | shipped (`serve/embed.sh`) | — |
 | diarize | **shipped, measured, and the shipped clustering default is wrong for long audio** (`TASK=diarize`) | sherpa-onnx v2.0.3 shared install, `SHERPA_HOME` in the machine-local file; segmentation-3.0 + CAM++ under `~/models/percept/` (checklist below). Flags are the v2.0.3 spellings — `--segmentation.pyannote-model`, `--embedding.model`, per-stage `--*-num-threads`; the older `--segmentation-model` form parses as an unknown option and a diarize run then reads as a broken pipeline rather than a typo |
-| asr | **shipped and measured** (`TASK=asr`) | SenseVoice-Small **int8** through that same binary (`--sense-voice-model` + silero VAD). Chosen over a GGUF runtime on purpose: sherpa-onnx is already required for diarization, so the ASR path adds no second runtime, and the same executable already speaks FireRedASR2 and Qwen3-ASR if the zh accuracy bar moves. `ASR_ENGINE=firered` is that second profile (FireRedASR2-CTC int8, fetched) — measured below, and on clean Mandarin it did **not** earn its cost; it stays for dialect and noisy audio, which nothing on this box can currently measure. `PUNCT_MODEL` adds the punctuation SenseVoice does not emit; `PUNCT=0` declines it. `ASR_ENGINE=aed` is the third profile and the one that wins on real audio — see "Real audio" below |
+| asr | **shipped and measured; the VAD stage is auto now** (`TASK=asr`) | SenseVoice-Small **int8** through that same binary (`--sense-voice-model` + silero VAD). Chosen over a GGUF runtime on purpose: sherpa-onnx is already required for diarization, so the ASR path adds no second runtime, and the same executable already speaks FireRedASR2 and Qwen3-ASR if the zh accuracy bar moves. `ASR_ENGINE=firered` is that second profile (FireRedASR2-CTC int8, fetched) — measured below, and on clean Mandarin it did **not** earn its cost; it stays for dialect and noisy audio, which nothing on this box can currently measure. `PUNCT_MODEL` adds the punctuation SenseVoice does not emit; `PUNCT=0` declines it. `ASR_ENGINE=aed` is the third profile and the one that wins on real audio — see "Real audio" below |
 | tts | **shipped and measured** (`TASK=tts`) | Matcha zh-baker + vocos vocoder. Chosen over Kokoro on measured cost (the RTF note below). It carries a license caveat the model's own README states — the data-baker corpus is **non-commercial** — which is fine for this box and not fine for shipping a product voice |
 | align | **parked, on purpose** | Three things decided it: sherpa's own `--fa` aligner is GMM/MFA whose lexicons do not cover Chinese; Qwen3-ForcedAligner-0.6B has no CPU runtime here and running it through the venv would be a large anon commit, which is the 2026-11-01 red line; and it pairs with whichever ASR is chosen, so deciding it before the accuracy bar is set would be a guess. `ALIGN_CMD` is what a decision looks like |
 
@@ -173,11 +173,18 @@ the ASR profiles disagreed with each other, so two corpora with reference text c
 
 `MANIFEST=… bash bench/asr-profile-compare.sh`, all three profiles reading the same bytes:
 
+Measured through the VAD stage, which is what the layer did at the time:
+
 | profile | CER (real, 1166 chars) | wall for 432.3 s of audio | rt |
 |---|---:|---:|---:|
 | `sensevoice` (default, 233 MB) | 19.3 % | 84.8 s | 5.1× |
 | `firered` (CTC int8, 742 MiB) | 15.4 % | 187.3 s | 2.3× |
 | `aed` (AED int8, encoder 817 MB + decoder 417 MB) | **11.9 %** | 340.2 s | 1.3× |
+
+Re-measured after the VAD finding below (short inputs decode directly — see "Far-field meetings"), same 80
+utterances: **`aed` 7.4 %, `sensevoice` 15.1 %, answered 80/80 both**. The stage change is worth about four points
+on clean mobile speech and forty on far-field meeting speech, which is why it is the default and not a knob people
+have to discover. (`firered` was not re-run under the new default; it is the row nobody recommends.)
 
 The per-accent split is the whole story, and it is exactly where the heavy models claim their advantage
 (CER per group, sensevoice / firered / aed):
@@ -194,6 +201,9 @@ The per-accent split is the whole story, and it is exactly where the heavy model
 | Ji-Lu | 135 | 7.4 % | 6.7 % | **0.7 %** |
 | Beijing | 125 | **7.2 %** | **7.2 %** | 8.0 % |
 
+(sensevoice/firered/aed columns above are the VAD-path run; under the current default the same groups read
+sensevoice 3.0 / 1.6 / 6.6-34.4 and aed 1.5 / 2.4 / 0.0-26.6 — the ordering story is unchanged, the levels improve.)
+
 So the earlier sentence in this file — "the accuracy profile does not earn its cost" — was right about the **CTC**
 row and wrong about the family. On clean short audio the light model is fine (2.2 % on the Mandarin group, and it
 is 4× cheaper than the AED row on everything). On accented, spontaneous mobile-app speech the AED row buys 7.4
@@ -204,6 +214,45 @@ The synthetic mode is kept, with its variance stated: re-running it with all thr
 sentences gave sensevoice 7.0 % where the previous run gave 4.4 % — **the box's own TTS is generative, so the
 clips are not identical between runs**, and a 114-character sample moves by whole percentage points on its own.
 That is a reason to treat the corpus numbers as primary and the synthetic ones as a smoke test.
+
+### Far-field meetings: the wall was the VAD, not the model
+
+One meeting, sliced by its own ground-truth turn boundaries (`tools/meeting-corpus.py`) and scored with
+`MANIFEST=… bash bench/asr-profile-compare.sh`. 62 slices, 351.7 s of speech, cross-talk excluded:
+
+| front end | stage | `sensevoice` CER | answered | `aed` CER | answered |
+|---|---|---:|---:|---:|---:|
+| mic 0 | VAD on (what the layer used to do) | 65.4 % | 35/62 | 60.4 % | 36/62 |
+| mic 0 | **VAD off** | **25.6 %** | 62/62 | **13.6 %** | 62/62 |
+| mean of all 8 mics | VAD on | 86.2 % | 23/62 | 84.1 % | 23/62 |
+
+Read the middle row against the top one: **the recognizer hears far-field meeting speech fine; the voice-activity
+stage was throwing it away.** Nearly half the slices came back as nothing at all, and the rest were scored against a
+transcript the caller never got. Four-tenths of a CER, for a stage that costs nothing.
+
+That is why `VAD` defaults to `auto` now: an input under 30 s is treated as already segmented — which is exactly what
+diarization hands back — and decoded directly; longer inputs keep the VAD, because nobody decodes a 39-minute file as
+one segment; an input that cannot be measured keeps the VAD, the safer of the two. The choice is printed on every run
+(`vad: 0 (auto: <=30 s means already segmented)`) and recorded in the journal, because the gap between the two settings
+is bigger than the gap between the models.
+
+What the corpus says about itself, before any model gets blamed:
+
+* **41.4 % of turn windows contain another speaker** (174 of 420), even though only 7.2 % of frames are multi-speaker —
+  a TextGrid turn *contains* shorter interjections. An ASR scored on those slices is being asked to transcribe one
+  voice out of two, so the tool writes the cross-talk-free subset (`manifest.solo.tsv`) separately and the table above
+  uses it.
+* Per speaker the spread is enormous: 17-21 % for one woman, 93-97 % for one man. Neither level (mean |sample|
+  0.54-0.93 % of full scale for every speaker) nor disfluency density (0-4.2 % filler characters) explains it. The
+  cheapest thing that did explain something is the model's own tag: SenseVoice marks that speaker `<|yue|>` —
+  Cantonese — and then decodes his Mandarin at 4 % error. Tags are kept in the journal (`langs`) for this reason.
+* Averaging the conference device's 8 mics — the cheap version of a beamformer — makes it **much worse** (86 % CER,
+  and the VAD answers for even fewer slices): unaligned delays cancel the speech. A real beamformer is a different
+  layer; this one is not it.
+
+The honest shape of "searchable meeting record" on this box, then: diarization needs a clustering threshold (next
+section), and ASR on meeting audio is a search aid at 13.6 % (aed) or 25.6 % (sensevoice) character error once the VAD
+stops eating the audio — not a publishable transcript, and no CPU profile in this family changes that.
 
 ### Diarization: the shipped clustering default is wrong for long recordings
 
@@ -233,6 +282,17 @@ Three things this says, none of them comfortable:
 `presence-only` is printed beside `frame error` on purpose: the layer reports one speaker per frame, so on a file
 with 7.2 % overlap the speaker-set metric has a floor above zero and quoting it alone would blame the model for
 the interface.
+
+Two measurement hazards this session actually paid for, now guarded against:
+
+* **Never edit a script a running harness execs once per item.** Bash reads the file at exec time, so a half-written
+  launcher answered `syntax error near unexpected token ;;'` for one slice of a comparison, and editing
+  `bench/asr-profile-compare.sh` *while it was running* killed that bench before its scorer ever ran (the numbers in
+  the table above were re-run after that). The bench now records the launcher's mtime at both ends and appends a
+  WARNING naming the risk when it moved.
+* **A CER alone hides the failure it is mostly made of.** `bench/asr-score.py` prints `answered n/m` and the CER over
+  answered slices separately: an unanswered slice is a detection failure, not a mis-transcription, and folding the two
+  together is how a 42 %-silence problem read as a bad model for most of an afternoon.
 
 ## Model checklist (fetch targets for the perception layer)
 

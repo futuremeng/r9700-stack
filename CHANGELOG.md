@@ -1,5 +1,38 @@
 # Changelog
 
+## a real meeting says the VAD stage, not the model, was the wall — and the fix is one line of policy
+
+The corpus work last entry made one question answerable: can this layer transcribe a **meeting**? Sliced by
+AISHELL-4's own ground-truth turn boundaries (62 slices, 351.7 s, cross-talk excluded), `TASK=asr` answered **65.4 %
+CER with 35 of 62 slices returning nothing at all**, and with the voice-activity stage skipped: **25.6 % CER, 62/62
+answered**. For the accuracy profile: 60.4 % → **13.6 %**. The recognizer hears far-field conference speech; the silero
+VAD in front of it was discarding it. `VAD` is therefore `auto`: an input under 30 s is treated as already segmented —
+which is what diarization hands back — and decoded directly, longer inputs keep the VAD, an unmeasurable input keeps the
+VAD, and every run prints and journals the choice. Re-measured on the KeSpeech sample under the new default: `aed`
+11.9 % → **7.4 %**, `sensevoice` 19.3 % → **15.1 %**, all 80 answered.
+
+Things the same corpus ruled out, at the cost of running them: averaging the conference device's 8 mics — the cheap
+beamformer — is much worse (86 % CER, 23/62 answered), because unaligned delays cancel the speech. Per-speaker error
+spreads from 17 % to 97 % and neither input level (0.54-0.93 % of full scale for every speaker) nor filler density
+(0-4.2 % of reference characters) explains it; the cheapest signal that did is the model's own language tag —
+SenseVoice marks the 97 % speaker `<|yue|>` (Cantonese) and then decodes his Mandarin at 4 %. Tags go into the journal
+(`langs`) so that diagnosis is one grep away, and the no-VAD path's metadata object is now normalized into transcript
+text instead of landing in the artifact (`_asr_normalize`), because a caller asking for a transcript must not be handed
+`{"lang": …}`.
+
+Corpus properties worth knowing before blaming a model: **41.4 % of the meeting's turn windows contain another
+speaker** even though only 7.2 % of frames are multi-speaker — so `tools/meeting-corpus.py` writes a cross-talk-free
+`manifest.solo.tsv` and says how many slices are which; and `bench/asr-score.py` now prints `answered n/m` next to CER,
+because an unanswered slice is a detection failure, not a mis-transcription, and folding them together is how a
+42 %-silence problem spent most of an afternoon looking like a bad model.
+
+Two process lessons, both paid for: a DRY line hardcoded a binary name and once printed the VAD wrapper for a `VAD=0`
+run (it names the resolved candidate now), and **editing a script a running harness execs once per item corrupts the run**
+— a half-written launcher cost one slice of a comparison, and editing the bench itself while it ran killed it before its
+scorer ran. `bench/asr-profile-compare.sh` snapshots the launcher's mtime at both ends and appends a WARNING if it moved.
+New tests hold the auto rule (short → no VAD, long → VAD, unmeasurable → VAD, explicit override wins), the metadata
+normalization, the journal's `vad`/`langs` keys, and the scorer's answered split.
+
 ## real audio arrives, and two of this file's own conclusions do not survive it
 
 The perception layer had been measured on audio it made itself. That stopped being defensible the day the ASR profiles

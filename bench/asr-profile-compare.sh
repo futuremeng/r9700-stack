@@ -21,6 +21,12 @@ OUT=${COMPARE_OUT:-$HOME/logs/asr-profile-compare.txt}; : > "$OUT"
 PROFILES=${PROFILES:-"sensevoice firered"}
 MANIFEST=${MANIFEST:-}
 
+# A long bench invokes the launcher once per utterance, and bash reads a script when it execs it: editing
+# serve/percept.sh mid-run once produced "syntax error near unexpected token `;;'" from a half-written file and
+# silently cost one slice of a comparison. Record the launcher's mtime at both ends and say so if it moved.
+LAUNCHER=$PWD/serve/percept.sh
+MT0=$(stat -c%Y "$LAUNCHER" 2>/dev/null || echo 0)
+
 # The synthesized sentences contain the things that separate Chinese ASR systems: numbers, a date, homophones,
 # and a long clause chain.
 TEXTS=(
@@ -70,6 +76,10 @@ for prof in $PROFILES; do
   done < "$TMP/refs.tsv"
 done
 
+MT1=$(stat -c%Y "$LAUNCHER" 2>/dev/null || echo 0)
+if [ "$MT0" != "$MT1" ]; then
+  echo "WARNING: $LAUNCHER changed during this run (mtime $MT0 -> $MT1): some utterances ran the old launcher and"        "some the new one, and a slice may have died on a half-written file. Re-run before quoting the numbers." >> "$OUT"
+fi
 "$PYTHON" bench/asr-score.py "$TMP" "$OUT" "$PROFILES"
 echo "--- $OUT"
 grep -E "%|by label|^  " "$OUT" | tail -30

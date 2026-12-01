@@ -66,9 +66,18 @@ if [ -n "$out" ]; then
   python3 -c 'import sys,wave; w=wave.open(sys.argv[1],"wb"); w.setnchannels(1); w.setsampwidth(2); \\
 w.setframerate(22050); w.writeframes(b"\\x00\\x00"*22050); w.close()' "$out"
 fi
-echo "0.100 -- 2.000: 第一个片段"
-echo "2.100 -- 4.000: 第二个片段"
-echo "fake result line"
+# the plain recognizer (the VAD=0 path) answers with a metadata object; every other binary answers with lines
+case "$0" in
+  */sherpa-onnx-offline)
+    echo '{"lang": "<|yue|>", "emotion": "<|NEUTRAL|>", "event": "<|Speech|>", "text": "第一个片段第二个片段"}'
+    exit 0 ;;
+esac
+if [ "$vad" = 1 ] || true; then
+  # the VAD path prints one timestamped line per chunk it found
+  echo "0.100 -- 2.000: 第一个片段"
+  echo "2.100 -- 4.000: 第二个片段"
+  echo "fake result line"
+fi
 """
 
 # the punctuation binary, same install: it "adds punctuation" by marking the text it was handed, so the
@@ -79,7 +88,7 @@ printf '%s。\n' "$last"
 """
 
 CANDIDATES = ("sherpa-onnx-offline-speaker-diarization", "sherpa-onnx-vad-with-offline-asr",
-              "sherpa-onnx-offline-tts")
+              "sherpa-onnx-offline", "sherpa-onnx-offline-tts")
 
 
 def wav_at(path, rate, seconds=0.4):
@@ -169,6 +178,41 @@ with tempfile.TemporaryDirectory() as td:
     ck("and the VAD flags are dropped for a binary that owns no VAD",
        "--silero-vad-model=" not in forced, forced.replace("\n", " ")[-200:])
 
+    print("--- VAD is auto: a short input is treated as already segmented, a long one is not")
+    auto_short = td / "auto-short.wav"
+    wav_at(auto_short, 16000, 1.0)
+    short = run("asr", extra=["INPUT=" + str(auto_short)]).stdout
+    ck("a short input defaults to no VAD and to the recognizer itself",
+       "vad: 0 (auto" in short and "sherpa-onnx-offline " in short and "vad-with-offline-asr" not in short,
+       short.replace("\n", " | "))
+    ck("an input that cannot be measured stays on the VAD path (the safer of the two)",
+       "vad: 1 (auto" in run("asr", extra=["INPUT=" + str(td / "absent.wav")]).stdout,
+       run("asr", extra=["INPUT=" + str(td / "absent.wav")]).stdout.replace("\n", " | ")[-200:])
+    long_wav = td / "long-input.wav"
+    wav_at(long_wav, 16000, 31.0)
+    lg = run("asr", extra=["INPUT=" + str(long_wav)]).stdout
+    ck("a >30 s input defaults to the VAD path", "vad: 1 (auto" in lg and "--silero-vad-model=" in lg, lg[-260:])
+    ck("and an explicit VAD=1 on a short input still wins over the auto rule",
+       "vad: 1" in run("asr", env={"VAD": "1"}).stdout, run("asr", env={"VAD": "1"}).stdout[-200:])
+
+    print("--- VAD=0: a caller that already has boundaries should not pay a second segmentation pass")
+    novad = run("asr", env={"VAD": "0"}).stdout
+    ck("VAD=0 picks the recognizer directly, not the VAD wrapper",
+       "sherpa-onnx-offline " in novad and "vad-with-offline-asr" not in novad, novad[-240:])
+    ck("and it names no VAD model", "--silero-vad-model" not in novad, novad[-240:])
+    ck("the DRY line says vad: 0", "vad: 0" in novad, novad[-240:])
+    v16 = td / "vad-off-input.wav"
+    wav_at(v16, 16000, 1.0)
+    r = run("asr", extra=["INPUT=" + str(v16), "VAD=0"], dry=False)
+    art = v16.with_suffix(".asr.txt")
+    body = art.read_text(encoding="utf-8") if art.exists() else ""
+    ck("the metadata object is normalized into transcript text",
+       body.strip() == "第一个片段第二个片段", repr(body))
+    ck("no JSON reaches the artifact a caller reads", "{\"lang\"" not in body, repr(body))
+    last = [json.loads(l) for l in journal.read_text().splitlines() if l.strip()][-1]
+    ck("the language tag is kept in the journal, where a wrong one is a diagnosis",
+       last.get("langs") == "yue" and last.get("vad") == "0", str(last))
+
     print("--- the clustering knob is reachable from the launcher (defaults are not always right)")
     plain = run("diarize").stdout
     tuned = run("diarize", env={"DIAR_EXTRA": "--clustering.cluster-threshold=0.7"}).stdout
@@ -213,7 +257,9 @@ with tempfile.TemporaryDirectory() as td:
     ck("a missing accuracy model is printed, not skipped", "missing:" in gone and "nope.onnx" in gone, gone[-200:])
 
     print("--- punctuation: per segment, timestamps preserved, declinable")
-    p = run("asr", extra=["INPUT=" + str(a16)], dry=False)
+    # VAD=1 pins these checks to the VAD path, whose artifacts are timestamped per segment; auto (the default)
+    # now takes the no-VAD path for a short input and answers with one line for the whole file
+    p = run("asr", extra=["INPUT=" + str(a16), "VAD=1"], dry=False)
     punct_art = a16.with_suffix(".asr.punct.txt")
     ck("the punctuated artifact is written beside the transcript", punct_art.exists(), p.stdout[-200:])
     body = punct_art.read_text().splitlines() if punct_art.exists() else []
@@ -227,17 +273,17 @@ with tempfile.TemporaryDirectory() as td:
        body[-1] == src_lines[-1], str([body[-1], src_lines[-1]]))
     ck("the done line reports the pass (segments and ms)",
        "punct" in p.stdout and "segments in" in p.stdout, p.stdout[-220:])
-    p = run("asr", extra=["INPUT=" + str(a16), "PUNCT=0"], dry=False)
+    p = run("asr", extra=["INPUT=" + str(a16), "PUNCT=0", "VAD=1"], dry=False)
     ck("PUNCT=0 declines the pass", "punctuated" not in p.stdout, p.stdout[-160:])
     last = [json.loads(l) for l in journal.read_text().splitlines() if l.strip()][-1]
     ck("the journal records the engine and the punctuation pass",
        last.get("engine") == "sensevoice" and "punct" in last and "punct_ms" in last, str(last))
 
-    print("--- VAD is picked up when it is there, and only then")
-    vad_on = run("asr").stdout
+    print("--- VAD is picked up when it is there, and only then (VAD=1 forces the question past the auto rule)")
+    vad_on = run("asr", env={"VAD": "1"}).stdout
     ck("asr passes --silero-vad-model when VAD_MODEL exists", "--silero-vad-model=" in vad_on, vad_on[-200:])
     ck("asr caps the VAD's threads too", "--vad-num-threads=" in vad_on)
-    no_vad = run("asr", env={"VAD_MODEL": str(td / "absent.onnx")}).stdout
+    no_vad = run("asr", env={"VAD": "1", "VAD_MODEL": str(td / "absent.onnx")}).stdout
     ck("asr omits the VAD flag when it does not", "--silero-vad-model=" not in no_vad)
     ck("asr still names the SenseVoice model and tokens",
        "--sense-voice-model=" in no_vad and "--tokens=" in no_vad)
@@ -252,7 +298,7 @@ with tempfile.TemporaryDirectory() as td:
     (md / "campplus.onnx").write_bytes(b"stub")
 
     print("--- 16 kHz: the models ask for it, the launcher gives it, and says how")
-    p = run("asr", extra=["INPUT=" + str(a22)], dry=False)
+    p = run("asr", extra=["INPUT=" + str(a22), "VAD=1"], dry=False)
     body = p.stdout + p.stderr
     ck("asr resamples a 22050 input and prints the route it took", "resampled 22050 Hz -> 16000 Hz" in body,
        body.replace("\n", " | ")[:260])

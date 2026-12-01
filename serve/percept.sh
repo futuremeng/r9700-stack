@@ -98,7 +98,33 @@ case "$TASK" in
     # transformer adds 64 MB int8 and one extra pass per segment; PUNCT=0 declines it.
     PUNCT_MODEL=${PUNCT_MODEL:-$MODEL_DIR/punct-ct-transformer-zh-en-vocab272727-int8/model.int8.onnx}
     PUNCT=${PUNCT:-1}
-    BIN_CANDIDATES=(sherpa-onnx-vad-with-offline-asr sherpa-onnx-offline)
+    # VAD=0 skips the voice-activity stage and decodes the file as given. That is not a micro-optimisation:
+    # scored against a real meeting's own turn boundaries, the VAD answered nothing for 42 % of the slices the
+    # recognizer does produce text for (serve/cpu-sidecars.md, "far-field meetings"), so a caller that already
+    # knows the boundaries -- which is exactly what diarization hands back -- should not pay a second
+    # segmentation pass that disagrees with the first.
+    # auto, and the auto rule is measured rather than assumed: against a real far-field meeting's own turn
+    # boundaries, silero VAD answered nothing for 42 % of the slices the recognizer decodes fine, and the same
+    # slices scored 65.4 % CER through the VAD against 25.6 % without it (aed: 60.4 % -> 13.6 %). A short input
+    # is therefore treated as already-segmented -- which is what diarization hands back -- and a long one still
+    # gets the VAD, because nobody decodes a 39-minute file as one segment.
+    VAD=${VAD:-auto}
+    VAD_AUTO=0
+    if [ "$VAD" = auto ]; then
+      VAD_AUTO=1
+      if python3 -c "
+import sys, wave
+try:
+    w = wave.open(sys.argv[1]); sys.exit(0 if w.getnframes() / float(w.getframerate()) <= 30 else 1)
+except Exception:
+    sys.exit(1)
+" "$INPUT" 2>/dev/null; then VAD=0; else VAD=1; fi
+    fi
+    if [ "$VAD" = 0 ]; then
+      BIN_CANDIDATES=(sherpa-onnx-offline)
+    else
+      BIN_CANDIDATES=(sherpa-onnx-vad-with-offline-asr sherpa-onnx-offline)
+    fi
     PAT='sherpa-onnx-(vad-with-offline-asr|offline)'
     RUNTIME=pinned
     DEF_CORES=64-79
@@ -206,7 +232,7 @@ case "$TASK" in
     # A real recording is longer than one utterance, so silero VAD cuts it into speech chunks first and the
     # same process decodes each. Without the VAD file the direct path still answers for short clips, and
     # the DRY line says which of the two binaries is in play.
-    if [ -f "$VAD_MODEL" ] && printf '%s' "$BIN" | grep -q 'vad-with-offline-asr'; then
+    if [ "$VAD" != 0 ] && [ -f "$VAD_MODEL" ] && printf '%s' "$BIN" | grep -q 'vad-with-offline-asr'; then
       ARGS=(--silero-vad-model="$VAD_MODEL" --vad-num-threads="$THREADS" "${ARGS[@]}")
     fi
     EXT=asr ;;
@@ -224,8 +250,10 @@ if [ "${DRY:-0}" = 1 ]; then
   case "$TASK" in
     align) echo "would run: taskset -c $CORES ${ALIGN_CMD:-<ALIGN_CMD unset>} --audio \${INPUT} --text \${TEXT}" ;;
     tts)   echo "would run: taskset -c $CORES ${BIN:-sherpa-onnx-offline-tts} ${ARGS[*]} \"\${TEXT}\"" ;;
-    asr)   echo "would run: taskset -c $CORES ${BIN:-sherpa-onnx-vad-with-offline-asr} ${ARGS[*]} \"\${INPUT}\""
-           echo "  engine: $ASR_ENGINE; punctuation: $([ -f "$PUNCT_MODEL" ] && echo "on ($PUNCT_MODEL)" || echo "off (no model -- SenseVoice emits none)")" ;;
+    # the fallback names the binary the resolution prefers: a hardcoded one here once printed
+    # sherpa-onnx-vad-with-offline-asr for a VAD=0 run, which is a lie about what a run would exec
+    asr)   echo "would run: taskset -c $CORES ${BIN:-${BIN_CANDIDATES[0]:-<sherpa binary>}} ${ARGS[*]} \"\${INPUT}\""
+           echo "  engine: $ASR_ENGINE; vad: $VAD$([ "$VAD_AUTO" = 1 ] && echo " (auto: <=30 s means already segmented)"); punctuation: $([ -f "$PUNCT_MODEL" ] && echo "on ($PUNCT_MODEL)" || echo "off (no model -- SenseVoice emits none)")" ;;
     *)     echo "would run: taskset -c $CORES ${BIN:-<sherpa binary>} ${ARGS[*]} \${INPUT}" ;;
   esac
   for f in "${NEED[@]}"; do [ -f "$f" ] || echo "  missing: $f -- the fetch targets are in serve/cpu-sidecars.md"; done
@@ -261,6 +289,42 @@ except Exception:
     print("unknown")
 PY
 }
+# Turn the recognizer's stdout into transcript lines: JSON metadata objects (the no-VAD SenseVoice path)
+# collapse to their text field, everything else passes through untouched.
+_asr_normalize() {
+  python3 - "$1" <<'PY' 2>/dev/null
+import json, sys
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    line = line.rstrip("\n")
+    if not line:
+        continue
+    try:
+        d = json.loads(line)
+        if isinstance(d, dict) and "text" in d:
+            print(d["text"].strip())
+            continue
+    except ValueError:
+        pass
+    print(line)
+PY
+}
+
+# The language tags SenseVoice emits, collected for the journal.
+_asr_tags() {
+  python3 - "$1" <<'PY' 2>/dev/null
+import json, sys
+out = []
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    try:
+        d = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(d, dict) and d.get("lang"):
+        out.append(str(d["lang"]).strip("<|>"))
+print(",".join(sorted(set(out))))
+PY
+}
+
 wav_len() {
   python3 - "$1" <<'PY' 2>/dev/null
 import sys, wave
@@ -335,10 +399,17 @@ else
   raw=$(dirname "$LOG")/percept-out-$$.txt
   "${PINNED[@]}" "$BIN" "${ARGS[@]}" "$SRC" >"$raw" 2>>"$LOG"; rc=$?
   ART="${OUT_TXT:-${INPUT%.*}.$EXT.txt}"
+  langs=""
+  [ "$TASK" = asr ] && langs=$(_asr_tags "$raw")
   # diarize answers on stdout AND prints its config there (the asr binary sends that to stderr), so the
   # artifact keeps the segment lines only; the log keeps everything, config included.
   case "$TASK" in
     diarize) body=$(grep -E '^[0-9]+([.][0-9]+)? -- ' "$raw" || true) ;;
+    asr)     # SenseVoice prints a metadata object in the no-VAD path -- {"lang": "<|yue|>", "text": "..."} --
+             # and a caller that asked for a transcript must not be handed the metadata, nor should a scorer
+             # score it as if it were the words. The language tag survives, in the journal, because a wrong tag
+             # is a diagnosis: the far-field speaker that transcribes at 4 % was tagged Cantonese.
+             body=$(_asr_normalize "$raw") ;;
     *)       body=$(cat "$raw") ;;
   esac
   { printf '%s\n' "$body" > "$ART"; } 2>/dev/null || { ART="$(dirname "$LOG")/$(basename "${INPUT%.*}").$EXT.txt"; printf '%s\n' "$body" > "$ART"; }
@@ -372,9 +443,9 @@ wall=$(awk -v m="$wall_ms" 'BEGIN { printf "%.2f", m / 1000 }')
 [ "$TASK" = tts ] && audio_s=$(wav_len "$ART") || audio_s=${audio_in:-null}
 rt=$(awk -v a="${audio_s}" -v w="$wall" 'BEGIN { if (a != "null" && w+0 > 0) printf "%.2f", a / w; else print "null" }')
 mkdir -p "$(dirname "$JOURNAL")" 2>/dev/null
-printf '{"ts": %s, "task": "%s", "audio_s": %s, "wall_s": %s, "rt": %s, "rc": %s, "threads": %s, "cores": "%s", "input": "%s", "out": "%s", "engine": "%s", "punct": "%s", "punct_ms": %s, "punct_segments": %s, "diar_extra": "%s"}\n' \
+printf '{"ts": %s, "task": "%s", "audio_s": %s, "wall_s": %s, "rt": %s, "rc": %s, "threads": %s, "cores": "%s", "input": "%s", "out": "%s", "engine": "%s", "punct": "%s", "punct_ms": %s, "punct_segments": %s, "diar_extra": "%s", "vad": "%s", "langs": "%s"}\n' \
   "$(date +%s)" "$TASK" "${audio_s:-null}" "$wall" "$rt" "$rc" "$THREADS" "$CORES" "$INPUT" "$ART" \
-  "${ASR_ENGINE:-$TASK}" "${PUNCT_ART:-}" "${pun_ms:-0}" "${np:-0}" "${DIAR_EXTRA:-}" >>"$JOURNAL" 2>/dev/null
+  "${ASR_ENGINE:-$TASK}" "${PUNCT_ART:-}" "${pun_ms:-0}" "${np:-0}" "${DIAR_EXTRA:-}" "${VAD:-1}" "${langs:-}" >>"$JOURNAL" 2>/dev/null
 if [ "$rc" = 0 ]; then
   case "$TASK" in
     tts)     echo "done: ${audio_s:-?} s of audio in ${wall}s (rt ${rt}x) -> $ART" ;;
