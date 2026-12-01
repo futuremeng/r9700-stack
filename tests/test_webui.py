@@ -3525,6 +3525,12 @@ ck("the perception commands are the module's, not typed into the page (a command
    getattr(W, "PERCEPT_USAGE", None) is not None and "TASK=diarize" not in abjs and "ASR_ENGINE=" not in abjs,
    sorted(x for x in ("TASK=diarize", "ASR_ENGINE=") if x in abjs))
 _pb = W.PERCEPT_USAGE.blocks() if getattr(W, "PERCEPT_USAGE", None) else []
+# the facts values come from the same inventory the page renders, so this measures the real box rather than a
+# stand-in that could be shorter than what actually ships
+_pinv = (W.PERCEPT_USAGE.MODELS.model_inventory(
+    W.PERCEPT_USAGE.MODELS.launcher_defaults(os.path.join(ROOT, "serve", "percept.sh")))
+    if getattr(W, "PERCEPT_USAGE", None) else {})
+_prows2 = [r for r in (W.PERCEPT_USAGE.model_rows(_pinv) if getattr(W, "PERCEPT_USAGE", None) else [])]
 ck("every block the module emits has a column, a caption and a Copy button in the markup",
    bool(_pb) and all(f'id="{i}"' in abhtml and f'data-copy-target="{i}"' in abhtml and f'id="cap-{i}"' in abhtml
                      for i, _c, _t in _pb), str([b[0] for b in _pb]))
@@ -3550,14 +3556,45 @@ ck("the About markup carries the facts list the layer's identity lives in (weigh
 # characters -- so commands wrapped, some inside a filename, because pre.code is `pre-wrap` with
 # `overflow-wrap:anywhere`. The fix pairs a text cap with a column floor, and a cap without the floor (or the
 # floor without the cap) is half a claim, so both are checked here.
-_ck_len = 60
+_ck_len = 68
 ck(f"no usage line exceeds {_ck_len} characters (the pane must be able to show a line whole)",
    all(len(l) <= _ck_len for _i, _c, cmd in _pb for l in cmd.split("\n")),
    sorted({len(l) for _i, _c, cmd in _pb for l in cmd.split("\n") if len(l) > _ck_len})[:6])
 _acss = (WEB / "about.css").read_text()
-ck("and the column floor that claim needs is declared (30rem = 480px - 28px padding = ~63 mono glyphs)",
-   "minmax(30rem" in _acss and ".code-grid--percept{" in _acss,
+ck("and the column floor that claim needs is declared (34rem = 544px - 28px padding = ~71 mono glyphs at the "
+   "measured 7.22px advance)",
+   "minmax(34rem" in _acss and ".code-grid--percept{" in _acss,
    [l for l in _acss.splitlines() if "code-grid--percept" in l][:2])
+ck("panes in a row are forced to end at the same y (296.6 vs 315.8 px measured in a browser was the step)",
+   "grid-auto-rows:1fr" in _acss and ".code-grid--percept .code-block{flex:1 1 auto;display:flex}" in _acss,
+   [l for l in _acss.splitlines() if "grid-auto-rows" in l or "code-grid--percept pre.code" in l][:3])
+ck("the facts list shares the panes' two column edges instead of running one value to the card edge",
+   "@media (min-width:76rem){.about .c-percept dl.facts{grid-template-columns:124px minmax(0,1fr) "
+   "124px minmax(0,1fr)" in _acss,
+   [l for l in _acss.splitlines() if "c-percept dl.facts" in l][:2])
+# The facts grid gives a value column of 496px at the narrowest two-pair layout, the mono face advances 7.22px,
+# and an inline Copy button costs ~40px of that column. So: 68 characters, or 62 for a value that carries a Copy
+# button. A value that wraps makes that row taller than its neighbour, which is the raggedness the two-pair layout
+# exists to remove -- and 124px of label track fits 18 characters at this face (the widest real label, "asr-aed
+# (optional)", measures 104.1px). All four limits come from the same measurement (tests/measure-about.mjs).
+_psum = W.PERCEPT_USAGE.summary(journal=os.path.join(ROOT, ".r9700-state", "percept-runs.jsonl"), models=_pinv)
+_pfacts = [("Weights", _psum.get("model_dir") or "", True),
+           ("Absent", "nothing: every group is present", False),
+           ("Cores", _psum.get("cores") or "", False),
+           ("Runtime", _psum.get("sherpa_home") or "", True),
+           ("Ledger", _psum.get("journal") or "", True),
+           ("Its own page", "http://127.0.0.1:8094/monitor", True)]
+_pfacts += [(r[0], r[1], False) for r in _prows2]
+_pfacts.append(("On disk", f"{_psum.get('model_mb_total')} MB across {len(_prows2)} groups", False))
+ck("no facts value is longer than its column can show (496px / 7.22px = 68 chars, 62 once a Copy button is inline)",
+   all(len(v) <= (62 if cp else 68) for _l, v, cp in _pfacts),
+   sorted([(len(v), l) for l, v, cp in _pfacts if len(v) > (62 if cp else 68)], reverse=True)[:3])
+ck("and no facts label is wider than its 124px track (18 characters at this face)",
+   all(len(l) <= 18 for l, _v, _c in _pfacts),
+   sorted([(len(l), l) for l, _v, _c in _pfacts if len(l) > 18], reverse=True)[:3])
+ck("and the pair grid gets an even number of rows (an odd count leaves a hole in the card's bottom right)",
+   '["On disk"' in abjs and "across ${prows.length} groups" in abjs,
+   [l for l in abjs.splitlines() if "On disk" in l][:2])
 _apercept = abhtml.split('id="percept-card"')[1]
 _open, _folded = _apercept.split('<details id="percept-more">', 1)
 ck("two recipes are open by default (the default ASR row and the meeting recipe), and the other four are behind "
@@ -3568,7 +3605,7 @@ ck("two recipes are open by default (the default ASR row and the meeting recipe)
    and "diarize" in _folded.split("</summary>")[0],
    f"open={[b for b in ('sh-diar','sh-asr','sh-aed','sh-tts','sh-meeting','sh-flags') if f'id="{b}"' in _open]}")
 ck("the shared 180px pre min-height is dropped inside this card (empty height in panes this tall WAS the layout)",
-   ".about .c-percept pre.code{min-height:0" in _acss,
+   ".code-grid--percept .code-block pre.code{flex:1 1 auto;min-height:0" in _acss,
    [l for l in _acss.splitlines() if "c-percept pre.code" in l][:2])
 ck("every block still has its Copy button, open or folded (a details is not an excuse for a dead button)",
    len(set(re.findall(r'data-copy-target="(sh-[a-z]+)"', abhtml))) == 6

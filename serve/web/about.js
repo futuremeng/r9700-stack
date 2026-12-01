@@ -390,16 +390,20 @@ function render() {
   document.querySelector("[data-copy-target=sh-flags]").dataset.copy = pcmd("sh-flags");
   text("cap-sh-flags", pcap("sh-flags"));
   const psm = (per && per.summary) || {};
+  // Ordered for the two-pairs-per-row grid, and an even count so the last row is not half empty: identity and
+  // runtime paths first (the three an operator copies), then one row per model group, then the total. Pairs fill
+  // left-to-right, so an odd row count leaves a hole in the bottom-right of the card.
+  const prows = (per && per.model_rows) || [];
   facts($("facts-percept"), [
     ["Weights", psm.model_dir || null, true],
-    ["Installed", psm.model_mb_total
-      ? `${psm.model_mb_total.toLocaleString("en-US")} MB in ${(per.model_rows || []).length} groups` : null],
     ["Absent", psm.missing && psm.missing.length ? psm.missing.join(", ") : "nothing: every group is present"],
     ["Cores", psm.cores || null],
     ["Runtime", psm.sherpa_home || null, true],
-  ].concat(((per && per.model_rows) || []).map((r) => [r.label, r.value])).concat([
     ["Ledger", ((per && per.journal) || psm.journal) || null, true],
     ["Its own page", (per && per.page) || null, true],
+  ].concat(prows.map((r) => [r.label, r.value])).concat([
+    ["On disk", psm.model_mb_total
+      ? `${psm.model_mb_total.toLocaleString("en-US")} MB across ${prows.length} groups` : null],
   ]));
   // LiteLLM in the two shapes people actually use it: a proxy config, and a direct call. The `openai/` prefix is
   // what makes it treat this as an OpenAI-compatible endpoint, and the key is never inlined, only named. Since

@@ -92,14 +92,47 @@ dl.facts{margin-top:16px}
    one column was the wasted height this page is trying to get rid of. 26rem keeps them two-up wide, one-up
    narrow. */
 .code-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(26rem,1fr));gap:18px;margin-top:20px}
-/* The perception row's floor is wider than the Connect row's, and it is a reading-width number rather than a
-   style preference: the usage text is hard-wrapped at 60 characters (serve/lib/percept-usage.py), so the floor
-   must leave at least that many mono glyphs, or a command breaks inside a filename. See the arithmetic on the
-   .c-percept rule above; tests/test_webui.py keeps the cap and the floor from drifting apart. */
-.code-grid--percept{grid-template-columns:repeat(auto-fit,minmax(30rem,1fr))}
-/* The shared pre.code min-height (180px) is right for the curl blocks, whose payloads are all about the same
-   size. A 9-line block does not need it, and empty height in a card this tall is the whole layout problem. */
-.about .c-percept pre.code{min-height:0;max-height:420px}
+/* The perception row's numbers were measured in a browser, not guessed. At a 1400px viewport this card is 1336px
+   wide, its inner width 1294, and two columns land at 638px each; pre.code is 12px/1.6 mono at a measured 7.22px
+   per glyph, so a line holds (638-28)/7.22 ~ 84 characters -- and a 60-character text left ~30% of every pane
+   empty, which is what read as untidy. The floor and the wrap cap are one claim:
+
+     floor 34rem = 544px -> (544-28)/7.22 ~ 71 characters
+     text cap 68 characters          -> fits at the floor, and in any wider column
+
+   auto-fit only seats two columns when each clears the 544px floor (2*544+18 = 1106 of the 1294 available here),
+   so "two columns" implies "capacity >= 71": a narrower column cannot expose the cap. tests/test_webui.py holds
+   the 68 and the 34rem together. */
+.code-grid--percept{grid-template-columns:repeat(auto-fit,minmax(34rem,1fr));grid-auto-rows:1fr}
+/* grid-auto-rows:1fr plus a flexed pane makes the panes in a row END at the same y. Measured before that:
+   296.6px against 315.8px -- a one-line step that reads as a broken grid even though every number is legal. */
+.code-grid--percept .code-col{display:flex;flex-direction:column}
+.code-grid--percept .code-cap{flex:0 0 auto}
+.code-grid--percept .code-block{flex:1 1 auto;display:flex}
+/* the pre is inside .code-block (the Copy button is positioned against it), so the wrapper has to be the flex
+   item that grows AND a flex container itself -- flex:1 on the pre alone does nothing. Measured with only the pre
+   flexed: 239.1px against 219.9px inside two columns that were both 291.7px. */
+.code-grid--percept .code-block pre.code{flex:1 1 auto;min-height:0;max-height:320px}
+/* The facts list gets the SAME two column edges as the panes: a 170px label column and a value column, twice. It
+   was one 170px/1106px pair, so values started at x=241 while the panes started at 53 and 709, and short values
+   left the whole right half of the card empty. Two pairs at the panes' x positions needs short values, which is
+   why LABELS names files and megabytes instead of explaining them. */
+/* Two pairs per row, at the panes' x positions: label 170 + value, gap 18, label 170 + value. At a 1400px viewport
+   the panes sit at x=53 and x=709 (638 wide each) and the pairs land on 53 and 709 too, right edges 691 and 1347
+   -- measured, not assumed. It used to be one 170px/1106px pair, so values started at x=241, three edges away from
+   anything else on the card, and short values left the right half empty.
+   124px is measured, not inherited: the widest label on this box is "asr-aed (optional)" at 104.1px, so 170px was
+   66px of slack pushed into the value column -- and the value that needed the room, the ledger path at 442.5px
+   plus its Copy button, wrapped to two lines and broke the row alignment the grid exists to get. At 124px the
+   value column is 496px and every value lands on one line (re-measured).
+
+   The 76rem floor is the same boundary the panes use, derived rather than picked: the card's inner width is
+   viewport-106, and two pane columns need 2*544+18 = 1106, i.e. viewport >= 1212 = 75.75rem. Below that the panes
+   go one column wide, so a second facts pair would align with nothing and the layout drops back to one pair.
+   It also needs short values -- which is why LABELS names files and megabytes instead of explaining them. */
+.about .c-percept dl.facts{grid-template-columns:124px minmax(0,1fr);gap:10px;align-items:start}
+@media (min-width:76rem){.about .c-percept dl.facts{grid-template-columns:124px minmax(0,1fr) 124px minmax(0,1fr);
+                                                     gap:10px 18px}}
 
 /* the corner Copy of a paste block: position here, size and colour from .st-btn--copy in web.css, so the
    button looks the same on a value and on a block */

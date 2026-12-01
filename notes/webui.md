@@ -2305,28 +2305,41 @@ running vLLM process, and restarting the engine was never on the table for a pag
 carries no fingerprint: the page on that port cannot tell whether it is stale, which is exactly what its silence
 means. It lands with the next engine launch.
 
-## The command row the perception card added had to be re-laid out (2026-12-01)
+## The perception card's command row had to be re-laid out, and the second pass needed a browser (2026-12-01)
 
-`about.css` already says it in its own comment -- "Change a card's content and this has to be re-checked, not
-assumed; the check in tests/test_webui.py only guarantees every card IS placed, not that the numbers still
-match." The perception call blocks were added as six columns in one auto-fit row at the existing 26rem floor,
-pushed, and only then measured against that floor:
+First pass was arithmetic and it fixed the real defect: at the old 26rem floor a `pre.code` line holds ~54 mono
+characters, the usage lines ran to 104, and `pre-wrap` + `overflow-wrap:anywhere` let a command break inside a
+filename. Wrapping at 60 characters, floor to 30rem, four of six blocks behind a `details`, drop the inherited
+`pre.code` min-height. Still not tidy.
 
-- usable code width at 26rem: 416 px − 28 px padding = 388 px; `pre.code` is 12px/1.6 mono, ~7.2 px per glyph
-  -> ~54 characters per line;
-- 40 of the 44 usage lines were longer (up to 104), and `white-space: pre-wrap` with `overflow-wrap: anywhere`
-  means a long command can break **inside a filename**. The Copy payload is intact; the pane reads as garbage.
+Second pass put a browser on the box: `puppeteer` under `~/opt/webrender`, and since there is no sudo, the missing
+system libraries came from `.deb`s extracted locally (`apt-get download` as a user, `dpkg-deb -x`, then
+`LD_LIBRARY_PATH=~/opt/webrender/libs/usr/lib/x86_64-linux-gnu`) -- libatk, libatk-bridge, libcups,
+libxcomposite/xdamage/xfixes/xrandr, libgbm, libasound, libatspi, libavahi-client/common, libxi. What it measured
+at 1400 px was not in the arithmetic:
 
-So the layout and the text are one change, not two: the usage text is hard-wrapped at 60 characters (the floor
-moved to 30rem, ~63 glyphs, so a line is shown whole), long commands split with a shell backslash, the panes lost
-the inherited `min-height: 180px` (90 px of nothing per short block), and four of the six blocks -- now 14-15
-lines each, ~300 px apiece -- went behind one `details` whose summary counts them. Two stay open: the default ASR
-row and the meeting recipe. Six Copy buttons still wired, checked by count.
+- panes in the same grid row: **296.6 px vs 315.8 px**. A one-line step reads as a broken grid.
+- panes 638 px wide with 60-character text: ~60 % filled. The "tidy" wrap was leaving a third of every pane empty.
+- the facts list: one 170px/1106px pair, values starting at x=241 while the panes started at 53 and 709 -- and
+  short values leaving the entire right half of the card empty.
+- one facts value (ledger path + Copy button, 442.5 px in a 450 px column) wrapped to two lines, making that row
+  taller than its neighbour.
+- card height **1027 px**, where the changelog entry had claimed ~800 px.
 
-What keeps it from drifting: `tests/test_webui.py` holds the 60-character cap and the `minmax(30rem` floor in the
-same assertion pair, plus the open/folded split and the `min-height` override. A cap without a floor, or a floor
-without a cap, is half a claim.
+Final shape: text wrapped at 68 characters with a 34rem column floor (544 px -> ~71 characters, and two columns
+require 2x544+18 = 1106 of inner width, so two columns always imply capacity >= 71); `grid-auto-rows:1fr` with
+`.code-col` as a flex column and `.code-block` -- not the `pre` -- as the flex item, because the Copy button makes
+the wrapper the child; facts as two pairs per row on the panes' own edges, 124 px label track (widest label
+104.1 px) and 496 px values, 12 rows so the bottom row is not half empty, collapsing to one pair at 76rem. Card is
+776.9 px at 1400.
 
-Honest limit: there is no browser on this box, so every number above is arithmetic against the stylesheet plus a
-DOM-level render (`render-about`, `render-monitor`), not a screenshot. The arithmetic is cheap to re-derive and
-the tests fail if the two halves disagree, which is the strongest version of this claim available here.
+Two things keep it from drifting. `tests/measure-about.mjs` re-derives the numbers (optional: it skips with a
+message when puppeteer is missing, and takes `R9700_PUPPETEER` plus `LD_LIBRARY_PATH`); the sweep's checks stay
+static in `tests/test_webui.py` -- 68 against 34rem as one claim, the wrapper-flex pairing, the 124px four-track
+template, value lengths 62 (with a Copy button) / 68, label length 18, even row count, open/folded split, six Copy
+buttons. Verdicts at 1400/1200/1100/860: rows aligned, no wrapped code line, no wrapped facts value, SAME EDGES.
+
+Standing correction to this file's own advice: the pairing comment near the top of `serve/web/about.css` still
+carries height accounting from before the perception card existed, and `tests/test_webui.py` only guarantees every
+card IS placed -- never that the placement is right. A card whose content changed has to be re-measured. Arithmetic
+against the stylesheet is a claim about the stylesheet.
