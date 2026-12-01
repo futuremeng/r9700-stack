@@ -336,34 +336,44 @@ What the numbers say, in order of surprise:
 * Nothing about this makes the record publishable: 7845 characters of `sensevoice` text at ~26 % character error is
   a way to *find* what was said, not to quote it.
 
-### Segment granularity: the cuts barely fire on far-field audio unless you let them
+### Segment granularity: the cuts needed looser bars to fire on far-field audio, and both profiles then measured the same trade
 
 The diarizer's segments are turns, not sentences — at `cluster-threshold=0.9` the longest was **81 seconds** and 15 of
-270 lines were over 30 s. That costs the record twice: one recognition over 81 s of far-field audio answered nothing
-(3 of 269 segments), and a retrieval hit inside an 81-second line pins a listener to a minute-wide window instead of a
-sentence. `tools/meeting-record.py` therefore cuts long segments at their own silence (20 ms frames; silence must be
-≥ 0.35 s, at least 25 dB under the segment's loudest frame **and** under −40 dBFS; no cut may create a stub under half
-the cap). Measured on the same meeting, same diarization, same 40 probes:
+270 record lines were over 30 s. That costs the record twice: one recognition over 81 s of far-field audio answered
+nothing (3 of 269 segments), and a retrieval hit inside an 81-second line pins a listener to a minute-wide window
+instead of a sentence. `tools/meeting-record.py` therefore cuts long segments at their own silence (20 ms frames;
+silence must be ≥ 0.35 s, at least *N* dB under the segment's loudest frame **and** under an absolute floor; no cut may
+create a stub shorter than half the cap). Same meeting, same diarization, same 40 probes, both profiles:
 
-| cut policy | lines | longest line | reach ±5 s | reach ±2 s | MRR ±2 s | boundary error (median / worst) | ASR wall |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| no cuts | 269 | 81.0 s | 77.5 % | 70.0 % | 0.761 | 0.5 / 8.5 s | 354.7 s |
-| shipped bars (−25 dB, −40 dBFS) | 270 | **81.0 s** | 77.5 % | — | 0.823 | 0.5 / 8.5 s | 321.6 s |
-| `SPLIT_DROP_DB=15 SPLIT_FLOOR_DB=-30` | 308 | **25.2 s** | 80.0 % | **72.5 %** | **0.779** | **0.2 / 4.5 s** | 354.3 s |
+| profile / cut policy | lines | longest line | reach ±5 s | reach ±2 s | MRR ±2 s | boundary error (median / worst) | verbatim | ASR wall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `sensevoice`, no cuts | 269 | 81.0 s | 77.5 % | 70.0 % | 0.761 | 0.4 / 8.5 s | 7.5 % | 354.7 s |
+| `sensevoice`, strict bars (25 dB / −40 dBFS) | 270 | 81.0 s | 77.5 % | — | — | 0.5 / 8.5 s | 7.5 % | 321.6 s |
+| `sensevoice`, shipped bars (15 / −30) | 308 | 25.2 s | **80.0 %** | **72.5 %** | **0.779** | **0.2 / 4.5 s** | 7.5 % | 354.3 s |
+| `aed`, no cuts | 269 | 81.0 s | 80.0 % | 75.0 % | 0.808 | 0.4 / 12.3 s | 20.0 % | 1542.3 s |
+| `aed`, strict bars | 270 | 81.0 s | 82.5 % | 77.5 % | 0.820 | 0.3 / 12.3 s | 22.5 % | 1550.8 s |
+| `aed`, shipped bars | 308 | 25.2 s | **82.5 %** | **77.5 %** | **0.826** | **0.3 / 4.5 s** | **25.0 %** | 1728.7 s |
 
-Read the middle row first: **the shipped thresholds find one cut in the 24 segments over 20 s.** A 39-minute far-field
-meeting does not go quiet — 0.35 s of silence below both bars is rare in it — so the conservative default is nearly a
-no-op, and the ±1-probe differences in its column are inside the noise of a 40-probe sample and are reported as
-unresolved, not as gain.
+Three readings, in the order the evidence supports them:
 
-What is *not* noise is the last row's timestamp precision: the longest line drops from 81 s to 25 s, and the boundary
-error of a found sentence halves (median 0.5 → 0.2 s, worst 8.5 → 4.5 s), with reach at the strict ±2 s tolerance up
-70.0 → 72.5 % and no metric worse than before, for ~10 % more wake cost (308 decodes instead of 269) and 11 % more text
-recovered. Loosening the bars is exactly the knob `--split-drop-db` / `--split-floor-db` (or `SPLIT_DROP_DB` /
-`SPLIT_FLOOR_DB`) exist for; the sensitivity is measured too — on this meeting the shipped pair finds 1 cut, −20 dB /
-−34 dBFS finds 15 cuts in 10 segments, −15 dB / −30 dBFS finds 39 cuts in 21, −10 dB / −26 dBFS finds 41 in all 24.
-It stays off by default because a looser bar is a bar that can cut a word, and one meeting is one meeting; the claim
-this file makes is the measured one, not the plausible one.
+* **The strict bars are nearly a no-op on far-field audio.** They find **1 cut in the 24 segments over 20 s** — a
+  39-minute meeting does not go quiet. The ±1-probe differences in the strict rows are therefore inside the noise of a
+  40-probe sample and are reported as unresolved, not as gain.
+* **What the cuts change is not the headline reach but the tail.** For `aed` the reach is identical at both tolerances
+  (82.5 % / 77.5 %) whether segments are 81 s or 25 s long, while the **worst** timestamp error collapses from 12.3 s
+  to 4.5 s — which follows mechanically from the longest line, and is the number that decides whether "jump to it" is
+  usable. For `sensevoice` the strict-tolerance reach does move (70.0 → 72.5 %) along with the same tail effect
+  (8.5 → 4.5 s).
+* **Nothing measured worse, and one thing got better for free:** verbatim findability on `aed` went 20.0 → 25.0 %, the
+  opposite of what cutting words would do, and 11 % more text came out of the same audio. Cost: +11 % wake
+  (308 decodes instead of 269) — 1728.7 s instead of 1542.3 s for a 39-minute meeting.
+
+So the shipped pair is now 15 dB / −30 dBFS, and the strict pair is one flag away
+(`--split-drop-db 25 --split-floor-db -40`, or `SPLIT_DROP_DB` / `SPLIT_FLOOR_DB`) — reach for it if a corpus ever shows
+word-chopping, because that is what it refuses. Sensitivity is measured rather than guessed: on this meeting
+25/−40 finds 1 cut in 24 segments, 20/−34 finds 15 cuts in 10, 15/−30 finds 39 cuts in 21, 10/−26 finds 41 in all 24.
+One meeting is still one meeting; the claim this file makes is that both profiles measured the same direction and
+neither regressed, not that the effect generalises.
 
 ### Diarization: the shipped clustering default is wrong for long recordings
 

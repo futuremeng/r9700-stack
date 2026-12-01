@@ -280,14 +280,18 @@ with tempfile.TemporaryDirectory() as td:
     # into noise -- the first attempt asked for whichever bar was higher (max) and did exactly that.
     noisy = tdp / "noisy.wav"
     tone_wav(noisy, 60.0, gaps, noise=900)
-    # drop_db 8 is a deliberately loose relative bar: it alone would call this noise "silence", which is what
-    # the absolute floor is there to refuse.
-    ck("a room with a noise floor is not chopped into noise (silence needs the absolute floor too)",
-       mr.split_points(noisy, 0.0, 60.0, rate, 12.0, drop_db=8.0) == [],
-       mr.split_points(noisy, 0.0, 60.0, rate, 12.0, drop_db=8.0))
-    ck("and the same file cuts once the absolute floor is lifted above that noise",
-       len(mr.split_points(noisy, 0.0, 60.0, rate, 12.0, drop_db=8.0, floor_db=-18.0)) >= 2,
-       mr.split_points(noisy, 0.0, 60.0, rate, 12.0, drop_db=8.0, floor_db=-18.0))
+    # a noise floor around -31 dBFS. The strict pair refuses it (the floor line sits at -40 dBFS), which is what
+    # the absolute floor is for; the shipped pair accepts it, which is the trade the shipped default makes on
+    # measured real audio (nothing regressed, worst-case timestamp error 12.3 s -> 4.5 s).
+    strict = mr.split_points(noisy, 0.0, 60.0, rate, 12.0, drop_db=25.0, floor_db=-40.0)
+    ck("the strict pair will not chop a room's noise floor into pieces",
+       strict == [], strict)
+    ck("silence needs both bars, so a loose relative bar alone still cannot chop it under the strict pair",
+       mr.split_points(noisy, 0.0, 60.0, rate, 12.0, drop_db=8.0, floor_db=-40.0) == [],
+       mr.split_points(noisy, 0.0, 60.0, rate, 12.0, drop_db=8.0, floor_db=-40.0))
+    ck("the shipped pair does cut the same file (its floor line is -30 dBFS): stated, not hidden",
+       len(mr.split_points(noisy, 0.0, 60.0, rate, 12.0)) >= 2,
+       mr.split_points(noisy, 0.0, 60.0, rate, 12.0))
 
 print("--- meeting-record.py reads the diarizer's artifact, not a hope")
 import importlib.util

@@ -1,5 +1,36 @@
 # Changelog
 
+## the cut bars go from nearly-no-op to the default, because both ASR profiles measured the same direction and neither regressed
+
+The previous entry introduced the silence cuts with strict bars and reported honestly that they barely fired: on a
+39-minute far-field meeting, 25 dB relative / −40 dBFS absolute finds **1 cut in the 24 segments over 20 s**, so the
+measured effect of that default was one segment. Loosening to 15 dB / −30 dBFS finds 39 cuts in 21 of them, and the
+whole pipeline was then re-run on both profiles — same meeting, same diarization at `cluster-threshold=0.9`, same 40
+probes taken from the corpus's own annotation:
+
+| profile / cut policy | lines | longest line | reach ±5 s | reach ±2 s | MRR ±2 s | boundary (median / worst) | verbatim | ASR wall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `sensevoice`, no cuts | 269 | 81.0 s | 77.5 % | 70.0 % | 0.761 | 0.4 / 8.5 s | 7.5 % | 354.7 s |
+| `sensevoice`, strict bars | 270 | 81.0 s | 77.5 % | — | — | 0.5 / 8.5 s | 7.5 % | 321.6 s |
+| `sensevoice`, shipped bars | 308 | 25.2 s | **80.0 %** | **72.5 %** | **0.779** | **0.2 / 4.5 s** | 7.5 % | 354.3 s |
+| `aed`, no cuts | 269 | 81.0 s | 80.0 % | 75.0 % | 0.808 | 0.4 / 12.3 s | 20.0 % | 1542.3 s |
+| `aed`, strict bars | 270 | 81.0 s | 82.5 % | 77.5 % | 0.820 | 0.3 / 12.3 s | 22.5 % | 1550.8 s |
+| `aed`, shipped bars | 308 | 25.2 s | **82.5 %** | **77.5 %** | **0.826** | **0.3 / 4.5 s** | **25.0 %** | 1728.7 s |
+
+What that says is uncomfortable for a headline metric and good for a user: **the cuts do not move reach** (`aed` is
+82.5 % / 77.5 % either way — those +1-probe steps are inside the noise of a 40-probe sample and are reported as
+unresolved) **—they move the tail.** The worst-case timestamp error drops 12.3 → 4.5 s, which follows mechanically from
+the longest line going 81.0 → 25.2 s, and it is the number that decides whether "jump to it" is usable. Verbatim
+findability on `aed` rose 20.0 → 25.0 %, the opposite of what chopping words would do, and 11 % more text came out of
+the same audio, for +11 % wake (1728.7 s against 1542.3 s on a 39-minute meeting).
+
+So 15 dB / −30 dBFS is now the shipped pair (`--split-drop-db` / `--split-floor-db`, `SPLIT_DROP_DB` / `SPLIT_FLOOR_DB`
+still override; the sensitivity curve is in `serve/cpu-sidecars.md`: 1 cut in 24 segments at 25/−40, 15 in 10 at
+20/−34, 39 in 21 at 15/−30, 41 in all 24 at 10/−26). The strict pair is one flag away, kept because it is exactly the
+thing to reach for if a corpus shows word-chopping — the test fixtures now state both behaviours instead of asserting
+the old default: the strict pair will not chop a room's noise floor into pieces, and the shipped pair does, "stated,
+not hidden".
+
 ## segment granularity, measured: the cuts exist, the shipped bars almost never fire, and letting them fire halves the timestamp error
 
 The diarizer's segments are turns, not sentences — at `cluster-threshold=0.9` the longest was 81 seconds and 15 of 270

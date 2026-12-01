@@ -593,10 +593,11 @@ Mandarin included) and 2/2 synthetic clips `yue`, so the rule fires on everythin
 `aed`, same 7.4 % CER). It stays as a diagnostic; the plan line, the journal and the recommendation all say so.
 Segment granularity got measured too, and the honest headline is that the fix barely fires: the diarizer's segments are turns, not
 sentences (longest 81 s), so `tools/meeting-record.py` cuts them at their own silence — but the shipped bars find **1 cut in
-the 24 segments over 20 s** on a far-field meeting, because such a room never goes quiet. Letting them fire
-(`SPLIT_DROP_DB=15 SPLIT_FLOOR_DB=-30`) drops the longest line to 25.2 s and halves the timestamp error (median 0.5 → 0.2 s,
-worst 8.5 → 4.5 s), reach at ±2 s 70.0 → 72.5 %, at ~10 % more wake; it is documented as a recipe rather than a default,
-because a looser bar is also a bar that can cut a word.
+the 24 segments over 20 s** on a far-field meeting, because such a room never goes quiet. Letting them fire (15 dB under the loudest frame and below −30 dBFS, now the shipped default) drops the longest line to
+25.2 s and the worst-case timestamp error from 8.5 s to 4.5 s — for `aed`, reach at ±2 s stays 77.5 % while that worst case
+falls from 12.3 s to 4.5 s and verbatim findability rises 20.0 → 25.0 %; for `sensevoice` reach at ±2 s goes 70.0 → 72.5 %.
+Nothing measured worse on either profile, for ~11 % more wake, and the strict pair stays one flag away
+(`--split-drop-db 25 --split-floor-db -40`) for any corpus that does show word-chopping.
 Forced alignment stays parked and says why: sherpa's aligner is GMM/MFA with lexicons that do not cover
 Chinese, and the model that would do it has no CPU runtime here yet.
 

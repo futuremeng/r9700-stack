@@ -39,7 +39,7 @@ def parse_diar(path):
     return sorted(rows)
 
 
-def split_points(wav, lo, hi, rate, max_seg, gap=0.35, floor_db=-40.0, drop_db=25.0):
+def split_points(wav, lo, hi, rate, max_seg, gap=0.35, floor_db=-30.0, drop_db=15.0):
     """Where to cut one diarizer segment, by silence, using nothing but the stdlib.
 
     The diarizer's segments are turn-level, not sentence-level: on a real meeting at the clustering threshold that
@@ -135,12 +135,16 @@ def main():
     ap.add_argument("--min-segment", type=float, default=1.0)
     ap.add_argument("--max-segment", type=float, default=20.0,
                     help="cut the diarizer's turn-length segments at their own silence (0 disables)")
-    # The silence bars are env-tunable because their sensitivity on real audio is the interesting number: the
-    # shipped pair is deliberately strict (it refuses to cut noise), and on a 39-minute far-field meeting it
-    # finds a cut in 1 of the 24 segments over 20 s. Loosening to -15 dB / -30 dBFS finds 39 cuts in 21 of 24.
-    ap.add_argument("--split-drop-db", type=float, default=float(os.environ.get("SPLIT_DROP_DB", 25.0)),
+    # The silence bars are env-tunable because their sensitivity on real audio is the interesting number, not a
+    # detail: on a 39-minute far-field meeting, 25 dB / -40 dBFS finds a cut in 1 of the 24 segments over 20 s
+    # (nearly a no-op), 15 / -30 finds 39 cuts in 21 of 24, 10 / -26 finds 41 in all 24.
+    # The default pair is the one measured on both ASR profiles of a real far-field meeting: nothing regressed
+    # and the tail of the timestamp error collapsed (worst 12.3 -> 4.5 s), for ~11 % more wake. The stricter pair
+    # (25 / -40) is still available and is the one to reach for if a corpus ever shows word-chopping -- on this
+    # meeting it found a cut in 1 of the 24 segments over 20 s, i.e. it was nearly a no-op.
+    ap.add_argument("--split-drop-db", type=float, default=float(os.environ.get("SPLIT_DROP_DB", 15.0)),
                     help="silence must sit this many dB under the segment's loudest frame (SPLIT_DROP_DB)")
-    ap.add_argument("--split-floor-db", type=float, default=float(os.environ.get("SPLIT_FLOOR_DB", -40.0)),
+    ap.add_argument("--split-floor-db", type=float, default=float(os.environ.get("SPLIT_FLOOR_DB", -30.0)),
                     help="and below this absolute level (SPLIT_FLOOR_DB)")
     ap.add_argument("--split-gap", type=float, default=float(os.environ.get("SPLIT_GAP_S", 0.35)),
                     help="and last this long in seconds (SPLIT_GAP_S)")
