@@ -1,4 +1,39 @@
 # Changelog
+## the perception layer grows asr and tts, the flag spellings get checked against the binary, and the L2 choice is made on measured cost
+
+`serve/percept.sh` now answers four tasks (`diarize`, `asr`, `tts`, `align`) and three of them run: fetched 304 MB of models and one
+sherpa-onnx v2.0.3 shared install, then measured on this box with the standing launch serving — 26 s of four-speaker audio diarized in
+1.94 s (13.5×), the same audio transcribed in 1.77 s (14.8×), 7.2 s of Chinese speech synthesized in 1.64 s (4.4×). The end-to-end check
+is the cheapest one there is and it earned its keep: TTS synthesizes a sentence, ASR reads it back — one character wrong in 27, and no
+punctuation, because SenseVoice emits none. **Nothing in the layer had ever been run before, and the first thing running found was a
+typo**: `percept.sh` built its diarize command as `--segmentation-model/--embedding-model/--num-threads`, which are not options in
+v2.0.3 (`--segmentation.pyannote-model`, `--embedding.model`, per-stage `--*-num-threads`), so the first real run would have died on an
+unknown option and read as a broken pipeline. The spellings now come from the shipped binary's own usage text and
+`tests/test_percept.py` holds them, together with the 16 kHz the models demand ("Expect sample rate 16000. Given: 22050" — and the TTS
+side answers at 22050, so the TTS→diarize loop stops at step two without it; the launcher resamples, says which route it took, and the
+test measures the sample rate *inside* the run because the launcher deletes its temp file on exit).
+
+The doc used to plan L2 around a second runtime ("SenseVoice GGUF runtime is single-binary with built-in FSMN-VAD"). It was wrong about
+the arithmetic: sherpa-onnx is already required for diarization, and the one install already speaks SenseVoice, FireRedASR2, Qwen3-ASR,
+Paraformer, Whisper, VAD, punctuation, diarization and TTS — so the ASR path costs no new binary at all, and the machine-local file now
+names `SHERPA_HOME` with each task taking its own executable from `$SHERPA_HOME/bin` (the launcher also puts `$SHERPA_HOME/lib` on
+`LD_LIBRARY_PATH`, because a shared build that cannot resolve libonnxruntime looks like a broken model). The TTS pick moved from Kokoro
+to Matcha zh-baker on measured cost rather than taste — sherpa's own RTF table has `matcha-icefall-zh-baker` at 0.391 against
+`kokoro-multi-lang-v1_0` at 3.191 on a Raspberry Pi 4, at 75 MB against 350 MB — and an L2 that holds nothing between files pays that
+gap on every wake, in the load window that is swap-I/O bound here. It carries a caveat the model's own README states and the docs now
+repeat: the data-baker corpus is non-commercial. Fetching it surfaced one more trap the docs warn about in prose and no directory
+listing shows: Matcha needs its vocoder downloaded separately (`vocoder-models/vocos-22khz-univ.onnx`).
+
+**align stays parked, and the page says so instead of faking it**: sherpa's own `--fa` aligner is GMM/MFA whose lexicons do not cover
+Chinese, and Qwen3-ForcedAligner-0.6B has no CPU runtime here — running it through the venv would be a large anon commit, which is the
+2026-11-01 red line this layer exists to respect. L2 is also deliberately *not* resident: nothing between recordings should hold memory,
+so `serve/sidecars.sh STATUS` grew on-demand rows (what each task stats, its core range, how fast it last ran) and
+`serve/percept-watch.py` stats all three tasks' file sets instead of the diarize pair only — which required unfolding the nested
+`$ASR_MODEL_DIR` in the page's `expand()`, because a page that stats a literal "$MODEL_DIR/..." reports an existing file as missing.
+Against the acceptance protocol, with `bench/soak-percept.sh` (new) holding diarize+asr+tts busy through the whole of `bench/probe32.sh`:
+−0.8 % at @32×300 and −0.5 % at @32×1200, `pswpout` 0 pages, MemAvailable bottoming at 30 GiB — and at @16 the delta sits inside that
+row's own run-to-run spread, so it is recorded as unresolved rather than quoted as a cost.
+
 ## the ports become a map, the CPU sidecars become a group, and the group becomes part of a launch
 
 Every socket in the stack used to carry its own number, and the NAMES disagreed worse than the numbers did: `PORT`

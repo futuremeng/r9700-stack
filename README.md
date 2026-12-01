@@ -519,7 +519,7 @@ typed, then the machine-local file, then the map's own default (the container ru
 | `MONITOR` | 8181 | the standalone Monitor page (`serve/webui.sh`) — derived: `ENGINE+1` |
 | `EMBED` / `EMBED_WATCH` | 8090 / 8091 | Qwen3-Embedding-0.6B (`serve/embed.sh`, cores 16-31) and its page |
 | `RERANK` / `RERANK_WATCH` | 8092 / 8093 | Qwen3-Reranker-0.6B (cores 32-47) and its page |
-| `PERCEPT_WATCH` | 8094 | the perception layer's page; the layer itself (diarize/align) is CLI-shaped and binds nothing |
+| `PERCEPT_WATCH` | 8094 | the perception layer's page; the layer itself (diarize / asr / tts) is CLI-shaped, on demand, and binds nothing |
 
 A derived default is derived when it is read, so moving `ENGINE` moves `MONITOR` with it; and a map that no
 longer fits is a refusal that names both sides and the file to fix, not a bind error in somebody's log
@@ -531,7 +531,7 @@ that 502s. `setup.py` runs it after a launch answers `/health` (`--no-sidecars` 
 in [serve/cpu-sidecars.md](serve/cpu-sidecars.md) says engine first, and a launcher that ends in
 `exec vllm serve` cannot be the one that starts what comes after. It evaluates its guards out loud —
 `MemAvailable` above `MEM_FLOOR`, one core range per serve, one port per name — and prints a row per
-component, including the reason for anything it will not start (no GGUF, no sherpa ONNX pair yet):
+component, including the reason for anything it will not start (no GGUF, a model file missing):
 
 ```
 bash serve/sidecars.sh            # bring the group up (this is what a launch does by default)
@@ -545,6 +545,19 @@ throughput, with the weights in the page cache and no anon for them
 ([notes/embed-sidecar-box-test.md](notes/embed-sidecar-box-test.md)). The cores and RAM it spends are the
 budget in [serve/cpu-sidecars.md](serve/cpu-sidecars.md); `tests/test_sidecars.py` holds the map, the
 allocation and the ordering rule.
+
+The perception layer is deliberately **not** in that group: it holds nothing between files.
+`TASK=diarize|asr|tts bash serve/percept.sh` pulls one sherpa-onnx binary per job onto cores 48-63 (diarize)
+and 64-79 (asr/tts), mmaps its models, resamples whatever it is given to the 16 kHz the models demand, and
+appends one row per run to the journal the :8094 page reads. Measured here on 2026-12-01: 26 s of
+four-speaker audio diarized in 1.94 s (13.5x), the same audio transcribed in 1.77 s (14.8x), 7.2 s of Chinese
+speech synthesized in 1.64 s (4.4x); TTS synthesizing a sentence and ASR reading it back is the end-to-end
+check, and it came back with one character wrong in 27. Holding diarize+asr+tts busy through the whole of
+`bench/probe32.sh` moved the saturated launch by -0.8 % (@32x300) and -0.5 % (@32x1200) with `pswpout` at 0;
+at @16 the delta sits inside that row's own spread, so it is reported as unresolved rather than as a cost.
+`serve/sidecars.sh STATUS` prints all three as on demand, with what each one stats and how fast it last ran.
+Forced alignment stays parked and says why: sherpa's aligner is GMM/MFA with lexicons that do not cover
+Chinese, and the model that would do it has no CPU runtime here yet.
 
 That pipe is also the only thing on the topology that ever holds a request *and* its answer, which is why the
 Monitor's per-request body capture hangs off it: `GATEWAY_CAPTURE=<bytes>` plus the request header

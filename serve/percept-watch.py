@@ -90,16 +90,57 @@ def expand(p, meta):
         return str(p)
     home = str(Path.home())
     md = str(meta.get("MODEL_DIR") or "") or str(Path.home() / "models/percept")
-    return str(p).replace("$MODEL_DIR", md.replace("$HOME", home)).replace("$HOME", home)
+    out = str(p).replace("$MODEL_DIR", md.replace("$HOME", home)).replace("$HOME", home)
+    # per-task model dirs (ASR_MODEL_DIR, TTS_MODEL_DIR): the launcher nests them, the page has to unfold
+    # them the same way or it would stat a literal "$ASR_MODEL_DIR/..." and report a file that exists as
+    # missing -- the exact class of lie this page exists to avoid.
+    for k in sorted([k for k in meta if k.endswith("_DIR")], key=len, reverse=True):
+        out = out.replace("$" + k, str(meta[k]))
+    # ... and unfold once more, because those values are themselves written as "$MODEL_DIR/...": without a
+    # second pass the page stats a literal "$MODEL_DIR/..." and reports a file that exists as missing.
+    for k in sorted([k for k in meta if k.endswith("_DIR")], key=len, reverse=True):
+        out = out.replace("$" + k, str(meta[k]))
+    out = out.replace("$MODEL_DIR", md).replace("$HOME", home)
+    return out if "$" not in out else out
+
+
+# Per task, the files serve/percept.sh's NEED= list refuses without. Kept here as data because the page
+# must not re-derive them from a shell at run time -- it parses the launcher instead -- and because the
+# L2 tasks (asr, tts) are exactly the ones a missing vocoder breaks silently.
+TASK_FILES = {
+    "diarize": (("SEG_MODEL", "segmentation-3.0.onnx"), ("SPK_MODEL", "campplus.onnx")),
+    "asr": (("ASR_MODEL", "sense-voice-zh-en-ja-ko-yue-int8/model.int8.onnx"),
+            ("ASR_TOKENS", "sense-voice-zh-en-ja-ko-yue-int8/tokens.txt")),
+    "tts": (("TTS_ACOUSTIC", "matcha-icefall-zh-baker/model-steps-3.onnx"),
+            ("TTS_VOCODER", "vocos-22khz-univ.onnx"),
+            ("TTS_TOKENS", "matcha-icefall-zh-baker/tokens.txt"),
+            ("TTS_LEXICON", "matcha-icefall-zh-baker/lexicon.txt")),
+}
+
+
+def _by_task(txt):
+    """`diarize 48-63 · asr 64-79 ...` back into a dict -- built once in main() from the launcher."""
+    out = {}
+    for part in (txt or "").split("·"):
+        k, _, v = part.strip().partition(" ")
+        if k and v:
+            out[k] = v
+    return out
 
 
 def inventory(meta):
-    """The same three checks serve/percept.sh refuses on, reported instead of enforced."""
+    """The same checks serve/percept.sh refuses on, per task, reported instead of enforced."""
     inv = {}
     bin_name = meta.get("SHERPA_BIN") or "sherpa-onnx-offline-speaker-diarization"
     # shutil.which covers both a bare name on PATH and an absolute path from native.env (it checks the
     # executable bit when the value contains a slash), which is what the launcher's own guard sees.
     inv["binary"] = shutil.which(expand(bin_name, meta))
+    # One install, one binary per task: the machine-local file names SHERPA_HOME and every task takes its
+    # own executable from $SHERPA_HOME/bin, so "is the binary there" is a per-task question.
+    home = expand(meta.get("SHERPA_HOME", ""), meta) if meta.get("SHERPA_HOME") else ""
+    inv["sherpa_home"] = home or None
+    if not inv["binary"] and home:
+        inv["binary"] = shutil.which(str(Path(home) / "bin" / bin_name))
     for key, var in (("SEG_MODEL", "segmentation"), ("SPK_MODEL", "embedding")):
         p = meta.get(key) or (Path(expand(meta.get("MODEL_DIR", ""), meta)) /
                              {"segmentation": "segmentation-3.0.onnx", "embedding": "campplus.onnx"}[var])
@@ -108,11 +149,27 @@ def inventory(meta):
             inv[var] = {"path": str(p), "mb": round(p.stat().st_size / 1e6, 1)}
         except OSError:
             inv[var] = {"path": str(p), "mb": None}
+    # per-task inventory: same defaults the launcher falls back to, resolved through expand() the same way
+    inv["tasks"] = {}
+    for task, specs in TASK_FILES.items():
+        rows, mb, miss = [], 0.0, 0
+        for var, default in specs:
+            p = Path(expand(meta.get(var) or (Path(expand(meta.get("MODEL_DIR", ""), meta)) / default), meta))
+            try:
+                sz = p.stat().st_size / 1e6
+                mb += sz
+                rows.append((p.name, round(sz, 1)))
+            except OSError:
+                miss += 1
+                rows.append((p.name, None))
+        inv["tasks"][task] = {"mb": round(mb, 1), "missing": miss, "files": rows}
     onl = set(online_cpus())
     pinned = list(cpus_in(meta.get("CORES", "48-63")))
     # None (rendered "-") where /sys has no online list -- a dev box -- rather than claiming every
     # pinned core is online; on the native box onl is populated and this is the guard's real number.
     inv["cores"] = {"range": meta.get("CORES", "48-63"),
+                    "by_task": _by_task(meta.get("CORES_BY_TASK", "")),
+                    "map": meta.get("CORES_BY_TASK", ""),
                     "online": len([c for c in pinned if c in onl]) if onl else None}
     h = read_host()
     floor = meta.get("MEM_FLOOR", "10")
@@ -130,7 +187,14 @@ def state_json():
     day = [r for r in runs if now - r.get("ts", 0) < 86400]
     ok = [r for r in day if r.get("rc") == 0]
     rts = [r["rt"] for r in ok if isinstance(r.get("rt"), (int, float)) and r["rt"]]
-    return {"runs_total": len(runs), "runs_24h": len(day), "fail_24h": len(day) - len(ok),
+    per_task = {}
+    for r in ok:
+        t = r.get("task") or "?"
+        e = per_task.setdefault(t, {"last_rt": None, "runs_24h": 0})
+        e["runs_24h"] += 1
+        if isinstance(r.get("rt"), (int, float)) and r["rt"]:
+            e["last_rt"] = r["rt"]          # the ledger is append-only, so the last one wins
+    return {"runs_total": len(runs), "runs_24h": len(day), "fail_24h": len(day) - len(ok), "per_task": per_task,
             "last": runs[-1] if runs else None,
             "rt_last": (runs[-1].get("rt") if runs else None),
             "rt_mean_24h": (sum(rts) / len(rts)) if rts else None,
@@ -161,13 +225,26 @@ def html():
                   "" if s["runs_24h"] else "y")
     # Precomputed so no backslash lands inside an f-string expression (PEP 701 is 3.12+; the box may run 3.10).
     refuse = '<b class="r">会拒跑</b>' if inv['guard']['would_refuse'] else '放行'
+    # One line per task: what its guard stats, and how fast it last actually ran. L2 holds nothing resident
+    # between files, so "齐备 + 最近 rt" IS the whole answer for asr/tts, and a missing count is the page's
+    # version of the launcher's printed skip.
+    per = s.get("per_task", {})
+    parts = []
+    for t, v in inv["tasks"].items():
+        cores_t = (inv["cores"].get("by_task") or {}).get(t)
+        bit = f"{t}：{f(v['mb'])} MB · 绑核 {cores_t or '-'} "
+        bit += f"<b class='r'>缺 {v['missing']} 件</b>" if v["missing"] else "齐备"
+        e = per.get(t)
+        bit += f" ｜ 最近 rt {f(e['last_rt'], 1)}×（24 h {e['runs_24h']} 次）" if e else " ｜ 本机未跑过"
+        parts.append(bit)
+    home = inv["sherpa_home"]
     inv_c = card("运行时与模型（launcher 守卫的现场版）",
-                 f"<p>binary <b>{inv['binary'] or '未在 PATH'}</b><br>"
-                 f"segmentation {inv['segmentation']['path']} ({f(inv['segmentation']['mb'])} MB)<br>"
-                 f"embedding {inv['embedding']['path']} ({f(inv['embedding']['mb'])} MB)<br>"
-                 f"绑核 {inv['cores']['range']}（在线 {f(inv['cores']['online'], 0)}）｜ MEM_FLOOR 现况 {refuse} "
+                 f"<p>binary <b>{inv['binary'] or '未找到'}</b>"
+                 f"{'' if not home else ' （SHERPA_HOME ' + home + '/bin，每个任务各取自己的可执行文件）'}<br>"
+                 + "<br>".join(parts) + "<br>"
+                 f"绑核（按任务）{inv['cores']['map'] or inv['cores']['range']}｜ MEM_FLOOR 现况 {refuse} "
                  f"{f(inv['guard']['mem_avail_gb'])} / {inv['guard']['floor_gb']} GiB</p>",
-                 "y" if inv['guard']['would_refuse'] else "")
+                 "y" if inv['guard']['would_refuse'] or any(v['missing'] for v in inv['tasks'].values()) else "")
     meta = STATE["meta"]
     # "-" where /proc has no meminfo (dev box) instead of a fake 0.0; the real box fills all of these.
     mem = h["mem_avail_kb"] / 1e6 if "mem_avail_kb" in h else None
@@ -236,6 +313,7 @@ def main():
     ap.add_argument("--sherpa-bin", default=None, help="what native.env says SHERPA_BIN is, if it says anything")
     ap.add_argument("--seg-model", default=None)
     ap.add_argument("--spk-model", default=None)
+    ap.add_argument("--sherpa-home", default=None, help="one sherpa install; each task takes its binary from $SHERPA_HOME/bin")
     a = ap.parse_args()
     Handler.KEY = a.key
     here = Path(__file__).resolve().parent
@@ -244,8 +322,10 @@ def main():
     try:
         meta = {}
         for k, v in re.findall(r"\$\{([A-Z_]+)(?::-|\?=)([^}]*)\}", src.read_text(errors="replace")):
-            if k in ("TASK", "CORES", "THREADS", "MEM_FLOOR", "MODEL_DIR", "SHERPA_BIN",
-                     "SEG_MODEL", "SPK_MODEL", "JOURNAL"):
+            if k in ("TASK", "CORES", "THREADS", "MEM_FLOOR", "MODEL_DIR", "SHERPA_BIN", "SHERPA_HOME",
+                     "SEG_MODEL", "SPK_MODEL", "JOURNAL", "ASR_MODEL_DIR", "ASR_MODEL", "ASR_TOKENS",
+                     "VAD_MODEL", "TTS_MODEL_DIR", "TTS_ACOUSTIC", "TTS_VOCODER", "TTS_TOKENS",
+                     "TTS_LEXICON", "SID", "OUT"):
                 v = v.strip().strip('"')
                 # THREADS defaults to the nested ${N_ONLINE:-8} form; the regex cannot finish it and the
                 # real number is the online-cpu guard, so render the intent instead of the truncated text.
@@ -255,12 +335,32 @@ def main():
         # resolved at startup from --journal/default and what the server actually tails; the $( ) form in
         # the source would render as an expanded-looking literal in the recipe card.
         meta["JOURNAL"] = STATE["journal"]
+        # CORES now defaults to $DEF_CORES, which the launcher sets per task inside its case block -- the
+        # page reads those too, because "绑核" for this layer is a per-task question (48-63 diarize,
+        # 64-79 asr/tts) and rendering the literal "$DEF_CORES" would be the page inventing a blank.
+        text = src.read_text(errors="replace")
+        by_task = {}
+        for task in ("diarize", "asr", "tts", "align"):
+            # plain search, not one greedy regex: the answer is the first DEF_CORES after THIS task's
+            # label, and a `.*` in between happily walks to the next task's range and reports it.
+            at = re.search(r"^\s+" + task + r"\)\s*$", text, re.M)
+            if not at:
+                continue
+            nxt = re.search(r"\bDEF_CORES=(\S+)", text[at.end():])
+            if nxt:
+                by_task[task] = nxt.group(1)
+        if by_task:
+            meta["CORES_BY_TASK"] = " · ".join(f"{k} {v}" for k, v in by_task.items())
+            meta.setdefault("CORES", by_task.get("diarize", "48-63"))
         STATE["meta"] = meta
     except OSError:
         pass
     # native.env values arrive through the wrapper, not through the regex: the file is the real-box home
     # of SHERPA_BIN/SEG_MODEL/SPK_MODEL, and the launcher would resolve them at run time.
-    for k, v in (("SHERPA_BIN", a.sherpa_bin), ("SEG_MODEL", a.seg_model), ("SPK_MODEL", a.spk_model)):
+    for k, v in (("SHERPA_BIN", a.sherpa_bin), ("SEG_MODEL", a.seg_model), ("SPK_MODEL", a.spk_model),
+                 ("SHERPA_HOME", a.sherpa_home)):
+        # (SHERPA_HOME and the L2 model vars come from the launcher source, which sources the machine-local
+        # file itself -- the regex reads the fallbacks, and native.env's values land via --*-model flags.)
         if v:
             STATE["meta"][k] = v
     srv = ThreadingHTTPServer((a.bind, a.port), Handler)

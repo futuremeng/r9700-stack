@@ -32,11 +32,11 @@
 #     32-47 reranker, 48-63 perception, 8-15 kept empty for the engine's burst). Those numbers live in the
 #     launchers; THIS file is the only place that can see all three at once, so it is the only place a
 #     collision can be caught before three processes are started on the same sixteen cores.
-# (3) AN HONEST SKIP. Two of these components cannot run on a box that has not fetched their weights (the
-#     perception layer has no sherpa binary and no ONNX pair until someone follows
-#     serve/cpu-sidecars.md's checklist). A default that silently does nothing is worse than no default: this
-#     file prints the missing fact and the command that fixes it, per component, and keeps a red row in
-#     .r9700-state/sidecars.json where the Monitor page can show it too.
+# (3) AN HONEST SKIP. A component that cannot run because its weights are not on the box says so, with the
+#     command that fixes it, and keeps a red row in .r9700-state/sidecars.json where the Monitor page can
+#     show it too -- a default that silently does nothing is worse than no default. The same rule covers the
+#     L2 tasks (asr/tts/diarize), which are deliberately NOT in the group: they hold nothing between files,
+#     so STATUS reports them as on demand with what each one stats and how fast it last ran.
 #
 # What it does NOT do: no kill patterns of its own (every stop goes through the launcher that owns the
 # pattern), no port literals (serve/lib/ports.sh owns those), no GPU process of any kind, no download unless
@@ -147,7 +147,7 @@ core_pairs() {
   [ "$bad" = 0 ]
 }
 core_msg=$(core_pairs) || core_bad=1
-say "cores: embed $(_range_of embed), rerank $(_range_of rerank), perception $(_range_of diarize)$([ -n "${core_bad:-}" ] && echo ' -- COLLISION')"; \
+say "cores: embed $(_range_of embed), rerank $(_range_of rerank), perception $(_range_of diarize), L2 asr/tts $(_range_of asr)$([ -n "${core_bad:-}" ] && echo ' -- COLLISION')"; \
   [ -n "${core_bad:-}" ] && echo "$core_msg" | sed 's/^/    /'
 
 # ---- the components ------------------------------------------------------------
@@ -269,6 +269,29 @@ if [ "$STATUS" = 1 ]; then
            "monitor:webui.py --port $(r9k_port MONITOR)"; do
     n=${w%%:*}; pat=${w#*:}
     line "$n" ":${pat##* }" "-" "$(count "$pat") instance(s)"
+  done
+  # The L2 tasks are on demand: nothing is resident between runs, so "is it up?" is the wrong question --
+  # the right one is "could it run, on which cores, and how fast did it last go". Their models are mmap'd
+  # per run and the budget row in serve/cpu-sidecars.md is paid only while a file is being processed, so
+  # they are deliberately NOT in the launch group -- and a STATUS answer that hides them would make the
+  # perception layer look unimplemented when it is simply idle.
+  echo "  on demand (serve/percept.sh, per file; nothing resident between runs):"
+  jr=$(cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/.." && pwd)/.r9700-state/percept-runs.jsonl
+  for t in diarize asr tts; do
+    dry=$(DRY=1 TASK="$t" bash serve/percept.sh 2>/dev/null)
+    cores=$(printf '%s' "$dry" | sed -n 's/.*cores: \([^ ]*\).*/\1/p' | head -1)
+    miss=$(printf '%s\n' "$dry" | grep -c '^  missing:' || true)
+    rt=$(python3 - "$jr" "$t" <<'PY' 2>/dev/null
+import json, sys
+try:
+    rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+except OSError:
+    rows = []
+ok = [r for r in rows if r.get("task") == sys.argv[2] and r.get("rc") == 0 and r.get("rt")]
+print(f"{ok[-1]['rt']}x over {len(ok)} run(s)" if ok else "never run here")
+PY
+)
+    line "$t" "-" "${cores:-?}" "$([ "$miss" = 0 ] && echo "models present" || echo "$miss model(s) missing -- cpu-sidecars.md has the fetch list"); last $rt"
   done
   # "dry": the STATUS path plans with DRY=1, so the names below are what the guards ALLOW, not what this
   # command started -- a reader of the record must be able to tell those two apart.

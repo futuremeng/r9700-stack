@@ -16,13 +16,25 @@
 #   refuses below MEM_FLOOR GiB of MemAvailable so a bring-up can never compete with the engine's
 #   checkpoint stream (that window is swap-I/O bound, notes/native-4xr9700.md C-sections).
 #
-#   TASK=diarize INPUT=meeting.wav bash serve/percept.sh       # diarized, timestamped transcript
+#   TASK=diarize INPUT=meeting.wav bash serve/percept.sh       # who spoke when (segments go to $LOG)
+#   TASK=asr     INPUT=meeting.wav bash serve/percept.sh       # what was said ($LOG and $INPUT.asr.txt)
+#   TASK=tts     TEXT="..."        bash serve/percept.sh       # text -> wav, the wav's path is printed
 #   TASK=align INPUT=clip.wav TEXT=... bash serve/percept.sh    # word/char timestamps (runtime: pending, DRY shows the plan)
 #   STOP=1 bash serve/percept.sh                                # kill any in-flight percept run
 #   DRY=1  bash serve/percept.sh TASK=diarize                   # print the pinned command, run nothing
 #
-# Knobs: TASK (diarize | align), INPUT (audio file), TEXT, MODEL_DIR, SHERPA_BIN, SEG_MODEL, SPK_MODEL,
-#        CORES (taskset range, default 48-63), THREADS, MEM_FLOOR (GiB, default 10), LOG.
+# The three live tasks answer three different questions, and none of them answers another's: diarize gives
+# the timeline plus speaker labels and no text; asr gives the text and no speaker (only per-VAD-chunk
+# bounds); align -- once a runtime is chosen -- gives per-word timestamps against a text you already have.
+# A searchable meeting record is all three. That is also why align stays parked rather than quietly wired:
+# sherpa's own --fa aligner is GMM/MFA with lexicons that do not cover Chinese.
+#
+# Knobs: TASK (diarize | asr | tts | align), INPUT (audio file), TEXT, MODEL_DIR, SHERPA_BIN,
+#        SEG_MODEL, SPK_MODEL, ASR_MODEL_DIR/ASR_MODEL/ASR_TOKENS/VAD_MODEL,
+#        TTS_MODEL_DIR/TTS_ACOUSTIC/TTS_VOCODER/TTS_TOKENS/TTS_LEXICON/SID/OUT,
+#        SHERPA_HOME (a sherpa-onnx install; each task takes its binary from $SHERPA_HOME/bin), CORES
+#        (taskset range: 48-63 diarize, 64-79 asr/tts/align -- the ranges serve/cpu-sidecars.md budgets),
+#        THREADS, MEM_FLOOR (GiB, default 10), LOG.
 
 . "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/lib/localenv.sh"
 TASK=${TASK:-diarize}
@@ -41,25 +53,68 @@ cpus_in() {                                # same range parser as embed.sh: keep
 case "$TASK" in
   diarize)
     # catalog #25 (pyannote segmentation-3.0) and #26 (CAM++) in one binary: sherpa-onnx's diarization path
-    # is segmentation + speaker-embedding + clustering, which is what those two rows are.
+    # is segmentation + speaker-embedding + clustering, which is what those two rows are. The flags are the
+    # v2.0.3 spellings (segmentation.pyannote-model / embedding.model / per-stage num-threads) -- verified
+    # against the shipped binary's own usage, because the older --segmentation-model form parses as an
+    # unknown option and a diarize run then reads as a broken pipeline instead of a typo.
     SEG_MODEL=${SEG_MODEL:-$MODEL_DIR/segmentation-3.0.onnx}
     SPK_MODEL=${SPK_MODEL:-$MODEL_DIR/campplus.onnx}
     BIN_CANDIDATES=(sherpa-onnx-offline-speaker-diarization)
     PAT='sherpa-onnx-offline-speaker-diarization'
     RUNTIME=pinned
+    DEF_CORES=48-63
+    NEEDS16=1
+    ;;
+  asr)
+    # SenseVoice-Small int8: NAR, 中英日韩粤, and the smallest CPU-viable package sherpa-onnx ships today
+    # (166 MB compressed through the mirror). Long files go through silero VAD so one process decodes each
+    # speech chunk rather than the whole file as a single segment; the VAD binary is preferred whenever
+    # VAD_MODEL exists, which is the shape a real recording needs.
+    ASR_MODEL_DIR=${ASR_MODEL_DIR:-$MODEL_DIR/sense-voice-zh-en-ja-ko-yue-int8}
+    ASR_MODEL=${ASR_MODEL:-$ASR_MODEL_DIR/model.int8.onnx}
+    ASR_TOKENS=${ASR_TOKENS:-$ASR_MODEL_DIR/tokens.txt}
+    VAD_MODEL=${VAD_MODEL:-$MODEL_DIR/silero_vad.onnx}
+    BIN_CANDIDATES=(sherpa-onnx-vad-with-offline-asr sherpa-onnx-offline)
+    PAT='sherpa-onnx-(vad-with-offline-asr|offline)'
+    RUNTIME=pinned
+    DEF_CORES=64-79
+    NEEDS16=1
+    ;;
+  tts)
+    # Matcha zh (data-baker): 75 MB acoustic model + 54 MB vocos vocoder. It is the DEFAULT voice rather
+    # than Kokoro because of a measured 8x CPU gap on the sherpa RTF table (matcha-zh 0.39 vs kokoro
+    # multi-lang 3.19 on a Raspberry Pi 4 at 4 threads) -- and an L2 that unloads when idle pays that gap
+    # on every wake. License note the model's own README carries: the baker dataset is NON-COMMERCIAL.
+    TTS_MODEL_DIR=${TTS_MODEL_DIR:-$MODEL_DIR/matcha-icefall-zh-baker}
+    TTS_ACOUSTIC=${TTS_ACOUSTIC:-$TTS_MODEL_DIR/model-steps-3.onnx}
+    TTS_VOCODER=${TTS_VOCODER:-$MODEL_DIR/vocos-22khz-univ.onnx}
+    TTS_TOKENS=${TTS_TOKENS:-$TTS_MODEL_DIR/tokens.txt}
+    TTS_LEXICON=${TTS_LEXICON:-$TTS_MODEL_DIR/lexicon.txt}
+    SID=${SID:-0}
+    OUT=${OUT:-$HOME/tts-out/$(date +%Y%m%d-%H%M%S).wav}
+    BIN_CANDIDATES=(sherpa-onnx-offline-tts)
+    PAT='sherpa-onnx-offline-tts'
+    RUNTIME=pinned
+    DEF_CORES=64-79
+    NEEDS16=0
     ;;
   align)
     # Qwen3-ForcedAligner: no CPU runtime is pinned in this repo yet -- the options are an ONNX export on
     # sherpa-onnx (its alignment support first) or the model's own package served in the venv. DRY shows
-    # the intended shape; a real run refuses until ALIGN_CMD says what the runtime is.
+    # the intended shape; a real run refuses until ALIGN_CMD says what the runtime is. Running it in the
+    # venv would be a big anon commit, not an mmap, which is the 2026-11-01 red line this file exists to
+    # respect -- so parked is a decision, not a gap.
     BIN_CANDIDATES=()
     PAT='forced-align'
     RUNTIME=pending
+    DEF_CORES=64-79
+    NEEDS16=1
     ;;
-  *) echo "TASK must be diarize or align (got $TASK)" >&2; exit 1 ;;
+  *) echo "TASK must be diarize, asr, tts or align (got $TASK)" >&2; exit 1 ;;
 esac
 
-CORES=${CORES:-48-63}
+CORES=${CORES:-$DEF_CORES}
+NEEDS16=${NEEDS16:-0}
 ONLINE_LIST=$(cpus_in "$(cat /sys/devices/system/cpu/online 2>/dev/null || seq 0 $(( $(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 8) - 1 )))")
 N_ONLINE=$(cpus_in "$CORES" | grep -Fx -f <(printf '%s\n' "$ONLINE_LIST") 2>/dev/null | wc -l | tr -d ' ')
 # a range with nothing online in it -- or a box where the online-list trick finds nothing -- still has to
@@ -86,16 +141,61 @@ if [ "${DRY:-0}" != 1 ] && [ -n "$avail_kb" ] && [ "$avail_gb" -lt "$MEM_FLOOR" 
 fi
 
 BIN=${SHERPA_BIN:-}
-[ -z "$BIN" ] && for b in "${BIN_CANDIDATES[@]}"; do BIN=$(command -v "$b" 2>/dev/null) && [ -n "$BIN" ] && break; done
+# One runtime, many binaries: the tarball is 40 executables deep in bin/, so the machine-local file points
+# at SHERPA_HOME and each task picks its own binary from there. SHERPA_BIN stays as the single-binary
+# escape hatch (and wins when both are set), and a bare PATH lookup is the last resort.
+SEARCH=(); [ -n "${SHERPA_HOME:-}" ] && SEARCH+=("$SHERPA_HOME/bin")
+if [ -z "$BIN" ]; then
+  for b in "${BIN_CANDIDATES[@]}"; do
+    found=""
+    for d in "${SEARCH[@]}"; do [ -x "$d/$b" ] && found="$d/$b" && break; done
+    [ -z "$found" ] && found=$(command -v "$b" 2>/dev/null)
+    [ -n "$found" ] && { BIN=$found; break; }
+  done
+fi
+# The shared build carries libonnxruntime.so next to bin/. A binary found by name alone would then die on
+# an unresolved library and the failure would read like a broken model, so resolve the sibling lib dir once.
+if [ -n "$BIN" ]; then
+  SHERPA_ROOT=$(dirname "$(dirname "$(realpath "$BIN")")")
+  [ -d "$SHERPA_ROOT/lib" ] && export LD_LIBRARY_PATH="$SHERPA_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+
+# What each task refuses without (NEED) and the argv it runs (ARGS) -- one case block, so the DRY print,
+# the real run, and the "what is missing" message cannot drift into three different stories.
+NEED=(); ARGS=()
+case "$TASK" in
+  diarize)
+    NEED=("$SEG_MODEL" "$SPK_MODEL")
+    ARGS=(--segmentation.pyannote-model="$SEG_MODEL" --embedding.model="$SPK_MODEL"
+          --segmentation.num-threads="$THREADS" --embedding.num-threads="$THREADS")
+    EXT=diar ;;
+  asr)
+    NEED=("$ASR_MODEL" "$ASR_TOKENS")
+    ARGS=(--sense-voice-model="$ASR_MODEL" --tokens="$ASR_TOKENS" --num-threads="$THREADS")
+    # A real recording is longer than one utterance, so silero VAD cuts it into speech chunks first and the
+    # same process decodes each. Without the VAD file the direct path still answers for short clips, and
+    # the DRY line says which of the two binaries is in play.
+    if [ -f "$VAD_MODEL" ] && printf '%s' "$BIN" | grep -q 'vad-with-offline-asr'; then
+      ARGS=(--silero-vad-model="$VAD_MODEL" --vad-num-threads="$THREADS" "${ARGS[@]}")
+    fi
+    EXT=asr ;;
+  tts)
+    NEED=("$TTS_ACOUSTIC" "$TTS_VOCODER" "$TTS_TOKENS" "$TTS_LEXICON")
+    ARGS=(--matcha-acoustic-model="$TTS_ACOUSTIC" --matcha-vocoder="$TTS_VOCODER"
+          --matcha-tokens="$TTS_TOKENS" --matcha-lexicon="$TTS_LEXICON"
+          --num-threads="$THREADS" --sid="$SID" --output-filename="$OUT")
+    EXT=tts ;;
+esac
 
 if [ "${DRY:-0}" = 1 ]; then
   echo "task: $TASK (runtime: $RUNTIME)"
   echo "cores: $CORES (${N_ONLINE} online) -- threads $THREADS; memory floor ${MEM_FLOOR} GiB (now ${avail_gb} GiB)"
   case "$TASK" in
-    diarize) echo "would run: taskset -c $CORES ${BIN:-sherpa-onnx-offline-speaker-diarization} \
---segmentation-model $SEG_MODEL --embedding-model $SPK_MODEL --num-threads $THREADS ${INPUT:-AUDIO}";;
-    align)   echo "would run: taskset -c $CORES ${ALIGN_CMD:-<ALIGN_CMD unset>} --audio ${INPUT:-AUDIO} --text ${TEXT:-TEXT}";;
+    align) echo "would run: taskset -c $CORES ${ALIGN_CMD:-<ALIGN_CMD unset>} --audio \${INPUT} --text \${TEXT}" ;;
+    tts)   echo "would run: taskset -c $CORES ${BIN:-sherpa-onnx-offline-tts} ${ARGS[*]} \"\${TEXT}\"" ;;
+    *)     echo "would run: taskset -c $CORES ${BIN:-<sherpa binary>} ${ARGS[*]} \${INPUT}" ;;
   esac
+  for f in "${NEED[@]}"; do [ -f "$f" ] || echo "  missing: $f -- the fetch targets are in serve/cpu-sidecars.md"; done
   exit 0
 fi
 
@@ -103,38 +203,115 @@ if [ "$RUNTIME" = pending ]; then
   echo "TASK=$TASK has no pinned CPU runtime yet -- options in serve/cpu-sidecars.md; set ALIGN_CMD when one is chosen." >&2
   exit 1
 fi
-[ -z "$BIN" ] && { echo "no sherpa-onnx binary on PATH -- build it once: cmake -B build -DSHERPA_ONNX_ENABLE_... (see serve/cpu-sidecars.md), then SHERPA_BIN=/path bash serve/percept.sh" >&2; exit 1; }
-[ -n "$INPUT" ] || { echo "INPUT=<audio.wav> is required for TASK=$TASK (16k mono PCM; ffmpeg -ar 16000 -ac 1 first)" >&2; exit 1; }
-[ -f "$INPUT" ] || { echo "INPUT not a file: $INPUT" >&2; exit 1; }
-[ -f "$SEG_MODEL" ] || { echo "missing $SEG_MODEL -- fetch the pyannote segmentation-3.0 sherpa export into $MODEL_DIR (serve/cpu-sidecars.md has the checklist)" >&2; exit 1; }
-[ -f "$SPK_MODEL" ] || { echo "missing $SPK_MODEL -- fetch the CAM++ sherpa export into $MODEL_DIR" >&2; exit 1; }
+[ -z "$BIN" ] && { echo "no sherpa-onnx binary found (looked for: ${BIN_CANDIDATES[*]:-none}) -- install it once and put it on PATH, or SHERPA_BIN=/path bash serve/percept.sh; DRY=1 shows the plan without it." >&2; exit 1; }
+for f in "${NEED[@]}"; do
+  [ -f "$f" ] || { echo "missing $f -- fetch targets in serve/cpu-sidecars.md (model checklist); DRY=1 shows what a real run would exec." >&2; exit 1; }
+done
+if [ "$TASK" = tts ]; then
+  [ -n "$TEXT" ] || { echo "TEXT=\"...\" is required for TASK=tts" >&2; exit 1; }
+  mkdir -p "$(dirname "$OUT")" || { echo "cannot create $(dirname "$OUT")" >&2; exit 1; }
+else
+  [ -n "$INPUT" ] || { echo "INPUT=<audio.wav> is required for TASK=$TASK (16k mono PCM16 preferred; anything else is resampled below)" >&2; exit 1; }
+  [ -f "$INPUT" ] || { echo "INPUT not a file: $INPUT" >&2; exit 1; }
+fi
 
-echo "launch: taskset -c $CORES $BIN ... --num-threads $THREADS $INPUT  (log: $LOG)"
-PINNED=(); [ -n "$CORES" ] && command -v taskset >/dev/null 2>&1 && PINNED=(taskset -c "$CORES")
-[ "${#PINNED[@]}" = 0 ] && echo "note: no taskset here (dev box?); running unpinned -- pinning is part of the acceptance on the real box"
-# the run journal: the perception layer is CLI-shaped, so the Monitor has no port to poll -- it reads
-# this ledger instead (serve/percept-watch.py). One line per run, the audio's length and the wall time
-# are what make the RT factor the acceptance row asks for, and the journal lives where launch.json
-# lives so STOP/clean contracts stay in one directory.
-JOURNAL=${JOURNAL:-$(cd "$(dirname "$0")/.." && pwd)/.r9700-state/percept-runs.jsonl}
-audio_s=$(python3 - "$INPUT" <<'PYEOF' 2>/dev/null
+# 16 kHz mono is a model constraint, not a preference: the diarizer answers "Expect sample rate 16000.
+# Given: 22050" and stops. ffmpeg if this box has it; otherwise stdlib wave + linear interpolation, which
+# is adequate for a diarization/ASR front end (mild aliasing, no anti-alias filter) and says so out loud
+# rather than pretending the conversion was free.
+wav_rate() {
+  python3 - "$1" <<'PY' 2>/dev/null
+import sys, wave
+try:
+    print(wave.open(sys.argv[1]).getframerate())
+except Exception:
+    print("unknown")
+PY
+}
+wav_len() {
+  python3 - "$1" <<'PY' 2>/dev/null
 import sys, wave
 try:
     w = wave.open(sys.argv[1]); print(round(w.getnframes() / w.getframerate(), 2))
 except Exception:
     print("null")
-PYEOF
-) || audio_s=null
-[ -n "$audio_s" ] || audio_s=null
-t0=$SECONDS
-"${PINNED[@]}" "$BIN" \
-  --segmentation-model "$SEG_MODEL" --embedding-model "$SPK_MODEL" \
-  --num-threads "$THREADS" "$INPUT" >>"$LOG" 2>&1
-rc=$?
-wall=$(( SECONDS - t0 ))
-rt=$(awk -v a="${audio_s}" -v w="$wall" 'BEGIN { if (a != "null" && w > 0) printf "%.1f", a / w; else print "null" }')
+PY
+}
+SRC=$INPUT
+if [ "$TASK" != tts ] && [ "$NEEDS16" = 1 ]; then
+  rate=$(wav_rate "$INPUT")
+  if [ -n "$rate" ] && [ "$rate" != 16000 ] && [ "$rate" != "unknown" ]; then
+    SRC=$(dirname "$LOG")/percept-16k-$$.wav; CONV=""
+    if command -v ffmpeg >/dev/null 2>&1; then
+      ffmpeg -v error -y -i "$INPUT" -ar 16000 -ac 1 "$SRC" >/dev/null 2>&1 && CONV=ffmpeg
+    else
+      CONV=$(python3 - "$INPUT" "$SRC" <<'PY' 2>/dev/null
+import sys, wave
+src, dst = sys.argv[1], sys.argv[2]
+w = wave.open(src); n, ch, sw, rate = w.getnframes(), w.getnchannels(), w.getsampwidth(), w.getframerate()
+frames = w.readframes(n); w.close()
+if sw != 2: print(""); raise SystemExit                 # PCM16 only; anything else is ffmpeg's job
+import array
+a = array.array("h"); a.frombytes(frames)
+if ch > 1: a = a[::ch]                                   # downmix by taking a channel (mono is the norm here)
+step = rate / 16000.0
+out = array.array("h", (a[min(len(a) - 1, int(i * step))] for i in range(int(len(a) / step))))
+o = wave.open(dst, "wb"); o.setnchannels(1); o.setsampwidth(2); o.setframerate(16000); o.writeframes(out.tobytes()); o.close()
+print("linear")
+PY
+)
+    fi
+    [ -s "$SRC" ] || { echo "resample ${rate} Hz -> 16000 Hz failed (ffmpeg absent, stdlib path returned nothing)" >&2; exit 1; }
+    echo "note: resampled ${rate} Hz -> 16000 Hz mono via $CONV (the diarization model needs 16 kHz)"
+    trap 'rm -f "$SRC"' EXIT
+  fi
+fi
+
+echo "launch: taskset -c $CORES $(basename "$BIN") [${#ARGS[@]} flags] $([ "$TASK" = tts ] && echo "\"${TEXT:0:40}...\"" || echo "$SRC")  (log: $LOG)"
+PINNED=(); [ -n "$CORES" ] && command -v taskset >/dev/null 2>&1 && PINNED=(taskset -c "$CORES")
+[ "${#PINNED[@]}" = 0 ] && echo "note: no taskset here (dev box?); running unpinned -- pinning is part of the acceptance on the real box"
+
+# the run journal: the perception layer is CLI-shaped, so the Monitor has no port to poll -- it reads
+# this ledger instead (serve/percept-watch.py). One line per run, the audio's length and the wall time
+# are what make the RT factor the acceptance row asks for, and the journal lives where launch.json
+# lives so STOP/clean contracts stay in one directory.
+JOURNAL=${JOURNAL:-$(cd "$(dirname "$0")/.." && pwd)/.r9700-state/percept-runs.jsonl}
+# The audio's length is measured where it exists: for asr/diarize that is the input, for tts the OUTPUT
+# (the wav does not exist yet when the run starts). wall is in milliseconds -- an RT for a 7-second clip
+# rounded to whole seconds reads as noise on the page, and the acceptance row is stated in RT.
+[ "$TASK" = tts ] || audio_in=$(wav_len "$SRC")
+t0=$(date +%s%3N)
+if [ "$TASK" = tts ]; then
+  "${PINNED[@]}" "$BIN" "${ARGS[@]}" "$TEXT" >>"$LOG" 2>&1; rc=$?; ART=$OUT
+else
+  # stdout is the answer (one result per VAD segment); stderr is sherpa's config dump. They go to
+  # different places so the artifact a caller reads is only the answer, and the log still has the config
+  # a "why did it decode like that" question needs.
+  raw=$(dirname "$LOG")/percept-out-$$.txt
+  "${PINNED[@]}" "$BIN" "${ARGS[@]}" "$SRC" >"$raw" 2>>"$LOG"; rc=$?
+  ART="${OUT_TXT:-${INPUT%.*}.$EXT.txt}"
+  # diarize answers on stdout AND prints its config there (the asr binary sends that to stderr), so the
+  # artifact keeps the segment lines only; the log keeps everything, config included.
+  case "$TASK" in
+    diarize) body=$(grep -E '^[0-9]+([.][0-9]+)? -- ' "$raw" || true) ;;
+    *)       body=$(cat "$raw") ;;
+  esac
+  { printf '%s\n' "$body" > "$ART"; } 2>/dev/null || { ART="$(dirname "$LOG")/$(basename "${INPUT%.*}").$EXT.txt"; printf '%s\n' "$body" > "$ART"; }
+  cat "$raw" >>"$LOG"; rm -f "$raw"
+fi
+wall_ms=$(( $(date +%s%3N) - t0 ))
+wall=$(awk -v m="$wall_ms" 'BEGIN { printf "%.2f", m / 1000 }')
+[ "$TASK" = tts ] && audio_s=$(wav_len "$ART") || audio_s=${audio_in:-null}
+rt=$(awk -v a="${audio_s}" -v w="$wall" 'BEGIN { if (a != "null" && w+0 > 0) printf "%.2f", a / w; else print "null" }')
 mkdir -p "$(dirname "$JOURNAL")" 2>/dev/null
-printf '{"ts": %s, "task": "%s", "audio_s": %s, "wall_s": %s, "rt": %s, "rc": %s, "threads": %s, "cores": "%s", "input": "%s"}\n' \
-  "$(date +%s)" "$TASK" "${audio_s:-null}" "$wall" "$rt" "$rc" "$THREADS" "$CORES" "$INPUT" >>"$JOURNAL" 2>/dev/null
-[ "$rc" = 0 ] && echo "done: $INPUT diarized (threads $THREADS on cores $CORES, ${audio_s:-?} s audio in ${wall}s; journal + output in $LOG)" \
-              || { echo "rc=$rc, see $LOG" >&2; tail -5 "$LOG" >&2; exit "$rc"; }
+printf '{"ts": %s, "task": "%s", "audio_s": %s, "wall_s": %s, "rt": %s, "rc": %s, "threads": %s, "cores": "%s", "input": "%s", "out": "%s"}\n' \
+  "$(date +%s)" "$TASK" "${audio_s:-null}" "$wall" "$rt" "$rc" "$THREADS" "$CORES" "$INPUT" "$ART" >>"$JOURNAL" 2>/dev/null
+if [ "$rc" = 0 ]; then
+  case "$TASK" in
+    tts)     echo "done: ${audio_s:-?} s of audio in ${wall}s (rt ${rt}x) -> $ART" ;;
+    diarize) echo "done: diarized ${audio_s:-?} s in ${wall}s (threads $THREADS on cores $CORES) -> $ART, log $LOG" ;;
+    asr)     echo "done: transcribed ${audio_s:-?} s in ${wall}s (threads $THREADS on cores $CORES) -> $ART, log $LOG" ;;
+  esac
+else
+  echo "rc=$rc, see $LOG" >&2; tail -5 "$LOG" >&2; exit "$rc"
+fi

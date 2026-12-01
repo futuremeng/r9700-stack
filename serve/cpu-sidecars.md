@@ -20,8 +20,8 @@ one budget and it has to be readable next to the launchers that spend it.
 | Layer | What | Resident | Cores (taskset) | Form | Default at launch |
 |---|---|---:|---|---|---|
 | L0 — running | Qwen3-Embedding-0.6B (`embed.sh` TASK=embed, :8090), Qwen3-Reranker (`TASK=rerank`, :8092) | ~1.5 GiB | 16–31 / 32–47 (embed.sh defaults) | llama-server, mmap, daemon | **yes** — `serve/sidecars.sh`, run by setup.py after `/health` |
-| L1 — Phase 1 | diarize (pyannote segmentation-3.0 + CAM++), align (Qwen3-ForcedAligner) | ~1.5 GiB | 48–63 (percept.sh default) | CLI-shaped (sherpa-onnx offline), no daemon yet | its **page** yes (:8094); the layer runs per file, and the two ONNX exports plus the sherpa binary are still to fetch |
-| L2 — Phase 3 | SenseVoiceSmall GGUF + Kokoro-82M-zh, on-demand | ~1 GiB when up | 64–79 | TTL'd: idle unload, wake on request | no — not implemented |
+| L1 — shipped | diarize (pyannote segmentation-3.0 + CAM++) — align parked, see the runtime table | 0 resident; ~60 MB touched per file | 48–63 (percept.sh default) | CLI-shaped (sherpa-onnx offline), no daemon | its **page** yes (:8094); the layer itself runs per file, on demand |
+| L2 — shipped, on demand | asr (SenseVoice-Small int8, 237 MB unpacked), tts (Matcha zh-baker 75 MB + vocos vocoder 54 MB) | 0 resident; ~0.7 GB touched while a file is in flight | 64–79 (percept.sh) | CLI-shaped, per file, mmap only | **no — deliberately**: nothing here should hold memory between recordings, and `STATUS` reports whether it *could* run |
 | L3 — the rest | ~13 GiB left as the load shock absorber (page cache / SVM margin) | — | 8–15, 64–191 mostly idle | no model; this is what the cold start spends | — |
 
 The ports are deliberately not in that table: they come from `serve/lib/ports.sh` (DOOR 8080, ENGINE 8180 on
@@ -92,11 +92,37 @@ port map now, so the `/diarize` card is there without an env edit: `/v1/embeddin
 | Task | Status | Pin this |
 |---|---|---|
 | embed / rerank | shipped (`serve/embed.sh`) | — |
-| diarize | pinned shape, binary+models to fetch | sherpa-onnx build with the diarization example; segmentation-3.0 and CAM++ sherpa exports into `~/models/percept/` — checklist in the "model checklist" section below |
-| align | shape only, runtime pending | Qwen3-ForcedAligner via ONNX export (sherpa alignment support first) or its own package in the venv; set `ALIGN_CMD` when chosen |
-| sense / kokoro (L2) | deferred to Phase 3 | SenseVoice GGUF runtime is single-binary with built-in FSMN-VAD; Kokoro: worker recycle (upstream issue #152 leaks on the CPU path) + capped intra-op threads |
+| diarize | **shipped and measured 2026-12-01** (`TASK=diarize`) | sherpa-onnx v2.0.3 shared install, `SHERPA_HOME` in the machine-local file; segmentation-3.0 + CAM++ under `~/models/percept/` (checklist below). Flags are the v2.0.3 spellings — `--segmentation.pyannote-model`, `--embedding.model`, per-stage `--*-num-threads`; the older `--segmentation-model` form parses as an unknown option and a diarize run then reads as a broken pipeline rather than a typo |
+| asr | **shipped and measured** (`TASK=asr`) | SenseVoice-Small **int8** through that same binary (`--sense-voice-model` + silero VAD). Chosen over a GGUF runtime on purpose: sherpa-onnx is already required for diarization, so the ASR path adds no second runtime, and the same executable already speaks FireRedASR2 and Qwen3-ASR if the zh accuracy bar moves |
+| tts | **shipped and measured** (`TASK=tts`) | Matcha zh-baker + vocos vocoder. Chosen over Kokoro on measured cost (the RTF note below). It carries a license caveat the model's own README states — the data-baker corpus is **non-commercial** — which is fine for this box and not fine for shipping a product voice |
+| align | **parked, on purpose** | Three things decided it: sherpa's own `--fa` aligner is GMM/MFA whose lexicons do not cover Chinese; Qwen3-ForcedAligner-0.6B has no CPU runtime here and running it through the venv would be a large anon commit, which is the 2026-11-01 red line; and it pairs with whichever ASR is chosen, so deciding it before the accuracy bar is set would be a guess. `ALIGN_CMD` is what a decision looks like |
 
-## Model checklist (fetch targets for diarize)
+**Matcha over Kokoro, in numbers.** sherpa's own RTF table (Raspberry Pi 4, 4 threads — weak ARM cores, not this EPYC): `matcha-icefall-zh-baker` **0.391** against `kokoro-multi-lang-v1_0` **3.191**, at 75 MB against 350 MB. An L2 that holds nothing between files pays that gap on every wake, and the load window on this box is the swap-I/O one. What this box actually does is in "measured on this box" below — the Pi numbers are a floor, not a claim.
+
+## Measured on this box (2026-12-01, first run)
+
+Standing launch running throughout; 16 threads pinned per task; wall includes model load.
+
+| Task | Content | wall | rt |
+|---|---|---:|---:|
+| tts | 27-char zh sentence → 7.21 s of audio | 1.64 s | **4.40×** |
+| asr | that same 7.21 s clip | 1.10 s | 6.6× |
+| asr | 26.15 s of four concatenated speakers (en/zh/ja/ko) | 1.77 s | **14.8×** |
+| diarize | the same 26.15 s, four real speakers | 1.94 s | 13.5× |
+
+The end-to-end check is the part worth keeping: TTS synthesized "语音识别、说话人分离和强制对齐…", ASR read it back as "语音识别说话人分离合强制对齐…" — one character wrong in 27, punctuation absent (SenseVoice emits no punctuation; that needs sherpa's punctuation model). Diarization answered four segments for four speakers, correctly.
+
+Against the acceptance protocol above, with `bench/soak-percept.sh` holding diarize+asr+tts busy for the whole probe (78 rounds) and `bench/probe32.sh` as the wave:
+
+| Wave | baseline | under L2 load | delta |
+|---|---:|---:|---:|
+| @32 ×300 | 1735.1 avg | 1721.7 avg | −0.8 % |
+| @32 ×1200 | 1829.6 avg | 1819.7 avg | −0.5 % |
+| @16 ×300 | 1185.8 avg | 1172.9 avg | −1.1 % — inside the row's own spread (1122…1220 baseline-to-load), so state it as "not resolved at @16", not as a cost |
+
+`pswpout` moved 0 pages across the whole loaded probe, and MemAvailable bottomed at 30 GiB with three sherpa processes plus the two 0.6B llama-servers at 3.3 GiB combined RSS. So: the group is affordable, the ±1 % line is met at @32 and unprovable at @16.
+
+## Model checklist (fetch targets for the perception layer)
 
 Verified through the mirror 2026-11-27 (exact curl commands in notes/cpu-phase1-checklist.md §3):
 
@@ -106,10 +132,22 @@ Verified through the mirror 2026-11-27 (exact curl commands in notes/cpu-phase1-
   (`csukuangfj/speaker-embedding-models`, file `3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx`, 27 MB).
   A zh-cn model on a zh-heavy corpus is the point; for predominantly-English corpora pick the
   `_en_voxceleb` sibling in the same repo and say so in the record.
-* sherpa-onnx built with diarization on (upstream default since at least v2.0.3), binary on PATH or
-  SHERPA_BIN set. DRY (`DRY=1 TASK=diarize bash serve/percept.sh`) prints the exact pinned command and
-  what is missing, without starting or downloading anything — same DRY contract as every other launcher
-  here.
+* sherpa-onnx **one install, one binary per task**: `sherpa-onnx-v2.0.3-linux-x64-shared.tar.bz2` (29.9 MB)
+  unpacked to `~/opt/sherpa-onnx`, `SHERPA_HOME=/home/jiulu/opt/sherpa-onnx` in the machine-local file. Each
+  task takes its own executable from `$SHERPA_HOME/bin`; `SHERPA_BIN` stays the single-binary escape hatch,
+  and the launcher puts `$SHERPA_HOME/lib` on `LD_LIBRARY_PATH` itself, because a shared build that cannot
+  resolve libonnxruntime looks like a broken model. DRY (`DRY=1 TASK=<t> bash serve/percept.sh`) prints the
+  pinned command and every missing file, and starts and downloads nothing — same DRY contract as here.
+* L2, fetched 2026-12-01 at a measured 0.68 MiB/s through the proxy (304 MB ≈ 8 min):
+  `asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2` (165.8 MB) →
+  `~/models/percept/sense-voice-zh-en-ja-ko-yue-int8/`, `asr-models/silero_vad.onnx` (0.6 MB),
+  `tts-models/matcha-icefall-zh-baker.tar.bz2` (75.5 MB) — and the gotcha the docs warn about that a
+  directory listing does not: **Matcha needs its vocoder downloaded separately**,
+  `vocoder-models/vocos-22khz-univ.onnx` (53.9 MB) → `~/models/percept/vocos-22khz-univ.onnx`.
+  Unpacked: 237 MB (ASR) + 88 MB + 54 MB, all mmap, none mlocked.
+* `TASK=asr` and `TASK=diarize` resample any input to 16 kHz themselves (the diarizer answers "Expect
+  sample rate 16000. Given: 22050" and stops) — ffmpeg when the box has it, else a stdlib linear
+  interpolation, and the run prints which one it used.
 
 ## Explicitly not on the CPU
 

@@ -33,6 +33,7 @@ ARGS=(--port "$WPORT" --bind "$BIND" --launcher "$DIR/percept.sh")
 # the native.env paths the launcher would resolve at run time -- pass them through so the inventory card
 # reports what a real run would find, not just what the regex can see in the script.
 [ -n "$SHERPA_BIN" ] && ARGS+=(--sherpa-bin "$SHERPA_BIN")
+[ -n "$SHERPA_HOME" ] && ARGS+=(--sherpa-home "$SHERPA_HOME")
 [ -n "$SEG_MODEL" ]  && ARGS+=(--seg-model "$SEG_MODEL")
 [ -n "$SPK_MODEL" ]  && ARGS+=(--spk-model "$SPK_MODEL")
 [ -n "$JOURNAL" ] && ARGS+=(--journal "$JOURNAL")
