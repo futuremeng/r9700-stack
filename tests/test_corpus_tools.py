@@ -216,6 +216,79 @@ pq.write_table(pa.Table.from_pylist(rows), "mini.parquet")
         ck("manifest shape matches what bench/asr-profile-compare.sh reads",
             len(lines) == 6 and len(lines[0].split("\t")) == 4, str(lines))
 
+print("--- meeting-record.py cuts turn-length segments at their own silence")
+import array
+import math
+import random
+import wave
+
+
+def tone_wav(path, secs, gaps, rate=8000, noise=0):
+    a = array.array("h")
+    random.seed(7)
+    for i in range(int(secs * rate)):
+        t = i / rate
+        quiet = any(g[0] <= t < g[1] for g in gaps)
+        if quiet and noise:
+            a.append(random.randint(-noise, noise))
+        elif quiet:
+            a.append(0)
+        else:
+            a.append(int(12000 * math.sin(2 * math.pi * 300 * t)))
+    w = wave.open(str(path), "wb")
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(a.tobytes()); w.close()
+
+
+with tempfile.TemporaryDirectory() as td:
+    tdp = pathlib.Path(td)
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("mr", REPO / "tools" / "meeting-record.py")
+    mr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mr)
+    rate = 8000
+    gaps = [(9.0, 10.0), (25.5, 26.2), (41.0, 42.5)]
+    wav = tdp / "synth.wav"
+    tone_wav(wav, 60.0, gaps)
+    cuts = mr.split_points(wav, 0.0, 60.0, rate, 20.0)
+    ck("every cut lands inside a real silence, never inside the tone",
+       cuts and all(any(g[0] <= c < g[1] for g in gaps) for c in cuts), cuts)
+    cuts12 = mr.split_points(wav, 0.0, 60.0, rate, 12.0)
+    pieces = [0.0] + sorted(cuts12) + [60.0]
+    spans = [pieces[i + 1] - pieces[i] for i in range(len(pieces) - 1)]
+    ck("it uses every silence it finds when the cap demands more cuts", len(cuts12) > len(cuts), (cuts, cuts12))
+    ck("and it reports honestly rather than inventing a cut: with only three silences, some pieces stay over the cap",
+       max(spans) > 12.0 and len(cuts12) == 3, (cuts12, spans))
+    ck("no stubs: no piece comes out under half the cap", min(spans) >= 6.0, spans)
+
+    # enough silence that every piece CAN respect the cap without creating a stub
+    dense = tdp / "dense.wav"
+    dgaps = [(i * 8.0 + 6.0, i * 8.0 + 6.6) for i in range(7)]
+    tone_wav(dense, 62.0, dgaps)
+    cd = mr.split_points(dense, 0.0, 62.0, rate, 12.0)
+    pd = [0.0] + sorted(cd) + [62.0]
+    ck("with enough silence, every piece respects the cap",
+       max(pd[i + 1] - pd[i] for i in range(len(pd) - 1)) <= 12.0 + 1e-6,
+       ["cut %.1f" % x for x in cd] + ["piece %.1f" % (pd[i + 1] - pd[i]) for i in range(len(pd) - 1)])
+
+    loud = tdp / "loud.wav"
+    tone_wav(loud, 20.0, [])
+    ck("a segment with no silence gets no cut (the tool does not chop words)",
+       mr.split_points(loud, 0.0, 20.0, rate, 5.0) == [], mr.split_points(loud, 0.0, 20.0, rate, 5.0))
+
+    # a room that never goes truly silent: the same gaps, but filled with a noise floor. Silence has to mean quiet
+    # in absolute terms as well as relative to the segment's own loudest frame, or a far-field track gets chopped
+    # into noise -- the first attempt asked for whichever bar was higher (max) and did exactly that.
+    noisy = tdp / "noisy.wav"
+    tone_wav(noisy, 60.0, gaps, noise=900)
+    # drop_db 8 is a deliberately loose relative bar: it alone would call this noise "silence", which is what
+    # the absolute floor is there to refuse.
+    ck("a room with a noise floor is not chopped into noise (silence needs the absolute floor too)",
+       mr.split_points(noisy, 0.0, 60.0, rate, 12.0, drop_db=8.0) == [],
+       mr.split_points(noisy, 0.0, 60.0, rate, 12.0, drop_db=8.0))
+    ck("and the same file cuts once the absolute floor is lifted above that noise",
+       len(mr.split_points(noisy, 0.0, 60.0, rate, 12.0, drop_db=8.0, floor_db=-18.0)) >= 2,
+       mr.split_points(noisy, 0.0, 60.0, rate, 12.0, drop_db=8.0, floor_db=-18.0))
+
 print("--- meeting-record.py reads the diarizer's artifact, not a hope")
 import importlib.util
 spec = importlib.util.spec_from_file_location("mr", REPO / "tools" / "meeting-record.py")

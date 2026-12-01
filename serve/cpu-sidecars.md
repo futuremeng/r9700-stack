@@ -245,6 +245,20 @@ diagnostic -- on the meeting corpus it flagged exactly the far-field speaker who
 not is a saving, and the plan line, the journal (`engine`, `engine_final`, `escalated`) and the recommendation string
 all say so, so that nobody re-sells it in six months.
 
+The recipe all four measured findings point at, in one block (also what `serve/sidecars.sh STATUS` prints and what
+`bench/meeting-e2e.sh` now defaults to):
+
+```bash
+# a meeting, or anything far-field / accented: the light profile's two silent failures are both measured above
+DIAR_EXTRA="--clustering.cluster-threshold=0.9" TASK=diarize INPUT=meeting.16k.wav bash serve/percept.sh
+bash tools/meeting-record.py --wav meeting.16k.wav --diar meeting.16k.diar.txt --asr-engine aed
+# clean, near-field, short files: the default is the right one, and it is 4.3x cheaper
+TASK=asr INPUT=clip.wav bash serve/percept.sh
+```
+
+Forgetting the two flags is silent: 0.5 answers 70 clusters for 6 speakers, and the light profile returns nothing at
+all for part of a meeting's slices. That is why they are printed on the STATUS line rather than left in a README.
+
 ### Far-field meetings: the wall was the VAD, not the model
 
 One meeting, sliced by its own ground-truth turn boundaries (`tools/meeting-corpus.py`) and scored with

@@ -39,6 +39,79 @@ def parse_diar(path):
     return sorted(rows)
 
 
+def split_points(wav, lo, hi, rate, max_seg, gap=0.35, floor_db=-40.0, drop_db=25.0):
+    """Where to cut one diarizer segment, by silence, using nothing but the stdlib.
+
+    The diarizer's segments are turn-level, not sentence-level: on a real meeting at the clustering threshold that
+    finds the right number of voices, the longest segment was 81 seconds. That costs the record twice -- a
+    recognition over 81 s of far-field audio returns fewer characters than the words contain (measured: 3 of 269
+    segments answered nothing), and a retrieval hit inside an 81-second line pins the listener to a minute-wide
+    window instead of a sentence. So long segments get cut at their own silence: frames of 20 ms, silence is a run
+    of at least `gap` seconds whose peak sits `drop_db` under the segment's loudest frame AND under an absolute
+    floor (far-field rooms never go truly silent, and an absolute-only threshold cuts inside noise).
+    Returns the internal cut times, and never invents a cut shorter than max_seg/2.
+    """
+    import array
+    import math
+    w = wave.open(str(wav))
+    w.setpos(int(lo * rate))
+    frames = w.readframes(int((hi - lo) * rate))
+    w.close()
+    a = array.array("h")
+    a.frombytes(frames)
+    if not a:
+        return []
+    flen = max(1, int(0.02 * rate))
+    peaks = []
+    for i in range(0, len(a), flen):
+        chunk = a[i:i + flen]
+        peaks.append(max(abs(min(chunk)), max(chunk)) if chunk else 0)
+    top = max(peaks)
+    if top <= 0:
+        return []
+    rel = top * (10.0 ** (-drop_db / 20.0))
+    absol = 32767 * (10.0 ** (floor_db / 20.0))
+    # BOTH, not either: a frame is silence only if it is quiet relative to this segment's own loudest frame AND
+    # quiet in absolute terms. max() -- the first attempt -- asks for neither, it lets a frame through if it is
+    # under whichever bar is higher, which is how "quiet enough" became "everything is quiet" on a noisy
+    # far-field track (the test that caught it: a tone over a noise floor got chopped into pieces).
+    thresh = min(rel, absol)
+    quiet = [p < thresh for p in peaks]
+    runs, i = [], 0
+    while i < len(quiet):
+        if quiet[i]:
+            j = i
+            while j < len(quiet) and quiet[j]:
+                j += 1
+            if (j - i) * flen / rate >= gap:
+                runs.append(((i + j) / 2.0 * flen / rate, (j - i) * flen / rate))
+            i = j
+        else:
+            i += 1
+    cuts = []
+    span = hi - lo
+    cand = sorted(runs, key=lambda r: -r[1])
+    for _ in range(48):
+        pieces = sorted([0.0] + cuts + [span])
+        too_long = [(pieces[i + 1] - pieces[i]) for i in range(len(pieces) - 1)]
+        if not too_long or max(too_long) <= max_seg:
+            break
+        accepted = False
+        for t, _ln in cand:
+            if t in cuts:
+                continue
+            lo_p = max([x for x in cuts if x < t], default=0.0)
+            hi_p = min([x for x in cuts if x > t], default=span)
+            # a cut only helps if the piece it lands in is over the cap and the cut does not create a stub
+            if hi_p - lo_p > max_seg and t - lo_p >= max_seg / 2 and hi_p - t >= max_seg / 2:
+                cuts.append(t)
+                accepted = True
+                break
+        if not accepted:
+            break
+    return sorted(cuts)
+
+
 def slice_wav(wav, lo, hi, dst, rate):
     w = wave.open(str(wav))
     w.setpos(int(lo * rate))
@@ -56,8 +129,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--wav", required=True)
     ap.add_argument("--diar", required=True)
-    ap.add_argument("--asr-engine", default="sensevoice")
+    # aed by default: a meeting is the far-field/accented case the scenario recommendation is about
+    # (serve/lib/asr-auto.py --recommend). --asr-engine sensevoice is the cheap row, 4.3x less CPU, 15.1 -> 7.4 % CER.
+    ap.add_argument("--asr-engine", default="aed")
     ap.add_argument("--min-segment", type=float, default=1.0)
+    ap.add_argument("--max-segment", type=float, default=20.0,
+                    help="cut the diarizer's turn-length segments at their own silence (0 disables)")
     ap.add_argument("--out-prefix", default=None)
     ap.add_argument("--log-dir", default=str(pathlib.Path.home() / "logs" / "meeting-e2e"))
     args = ap.parse_args()
@@ -74,8 +151,22 @@ def main():
     w.close()
     rows = parse_diar(args.diar)
     kept = [r for r in rows if r[1] - r[0] >= args.min_segment]
-    print("segments: %d answered by the diarizer, %d kept (>= %.1f s), %.1f s of audio"
-          % (len(rows), len(kept), args.min_segment, sum(b - a for a, b, _ in kept)))
+    if args.max_segment > 0:
+        split = []
+        for a, b, spk in kept:
+            if b - a > args.max_segment:
+                for c in split_points(wav, a, b, rate, args.max_segment):
+                    split.append((a, b, spk, c))
+        for a, b, spk, c in split:
+            kept.remove((a, b, spk))
+            kept.append((a, a + c, spk))
+            kept.append((a + c, b, spk))
+        kept.sort()
+    lens = sorted(b - a for a, b, _ in kept)
+    print("segments: %d answered by the diarizer, %d kept (>= %.1f s, cut at silence above %.0f s), "
+          "%.1f s of audio -- median %.1f s, 90th %.1f s, longest %.1f s"
+          % (len(rows), len(kept), args.min_segment, args.max_segment, sum(lens),
+             lens[len(lens) // 2], lens[int(0.9 * len(lens))], lens[-1]))
 
     rec, asr_wall, empty = [], 0.0, 0
     for i, (a, b, spk) in enumerate(kept):

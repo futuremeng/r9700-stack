@@ -14,7 +14,10 @@ MEET=${1:-$BASE/meeting.16k.wav}
 GRID=${2:-$HOME/dl/M_R003S05C01.TextGrid}
 RTTM=${3:-$HOME/dl/M_R003S05C01.rttm}
 PYTHON=${PYTHON:-python3}
-PROFILES=${PROFILES:-sensevoice}
+# aed, not sensevoice: the scenario recommendation is measured (serve/lib/asr-auto.py --recommend) and a meeting
+# is precisely the far-field/accented case where the light profile loses 7-25 points per accent group and answers
+# nothing for some slices. Cost stated: 4.3x the CPU (1542 s against 355 s for a 39-minute meeting).
+PROFILES=${PROFILES:-aed}
 DIAR_EXTRA=${DIAR_EXTRA:-"--clustering.cluster-threshold=0.9"}
 MIN_SEG=${MIN_SEG:-1.0}
 PROBES=${PROBES:-40}
