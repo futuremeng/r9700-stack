@@ -111,6 +111,11 @@ TASK_FILES = {
     "diarize": (("SEG_MODEL", "segmentation-3.0.onnx"), ("SPK_MODEL", "campplus.onnx")),
     "asr": (("ASR_MODEL", "sense-voice-zh-en-ja-ko-yue-int8/model.int8.onnx"),
             ("ASR_TOKENS", "sense-voice-zh-en-ja-ko-yue-int8/tokens.txt")),
+    # optional files: the zh accuracy profile and the punctuation pass are flags, not required state -- a
+    # missing one is a capability the box does not have today, never a broken task.
+    "asr?": (("FIRERED_MODEL", "fire-red-asr2-ctc-zh_en-int8/model.int8.onnx"),
+             ("FIRERED_TOKENS", "fire-red-asr2-ctc-zh_en-int8/tokens.txt"),
+             ("PUNCT_MODEL", "punct-ct-transformer-zh-en-vocab272727-int8/model.int8.onnx")),
     "tts": (("TTS_ACOUSTIC", "matcha-icefall-zh-baker/model-steps-3.onnx"),
             ("TTS_VOCODER", "vocos-22khz-univ.onnx"),
             ("TTS_TOKENS", "matcha-icefall-zh-baker/tokens.txt"),
@@ -234,6 +239,10 @@ def html():
         cores_t = (inv["cores"].get("by_task") or {}).get(t)
         bit = f"{t}：{f(v['mb'])} MB · 绑核 {cores_t or '-'} "
         bit += f"<b class='r'>缺 {v['missing']} 件</b>" if v["missing"] else "齐备"
+        if t.endswith("?"):
+            parts.append(f"{t[:-1]} 可选档：{f(v['mb'])} MB "
+                         + (f"<b class='y'>缺 {v['missing']} 件</b>" if v["missing"] else "就绪"))
+            continue
         e = per.get(t)
         bit += f" ｜ 最近 rt {f(e['last_rt'], 1)}×（24 h {e['runs_24h']} 次）" if e else " ｜ 本机未跑过"
         parts.append(bit)
@@ -322,6 +331,12 @@ def main():
     try:
         meta = {}
         for k, v in re.findall(r"\$\{([A-Z_]+)(?::-|\?=)([^}]*)\}", src.read_text(errors="replace")):
+            # First assignment wins: the launcher's case block gives several tasks the SAME variable name
+            # (ASR_MODEL_DIR in the sensevoice branch and again in the firered one), and "last wins" made
+            # the page report the default profile's models as missing because it had unfolded the accuracy
+            # profile's directory.
+            if k in meta:
+                continue
             if k in ("TASK", "CORES", "THREADS", "MEM_FLOOR", "MODEL_DIR", "SHERPA_BIN", "SHERPA_HOME",
                      "SEG_MODEL", "SPK_MODEL", "JOURNAL", "ASR_MODEL_DIR", "ASR_MODEL", "ASR_TOKENS",
                      "VAD_MODEL", "TTS_MODEL_DIR", "TTS_ACOUSTIC", "TTS_VOCODER", "TTS_TOKENS",

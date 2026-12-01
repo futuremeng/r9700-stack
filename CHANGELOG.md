@@ -1,4 +1,31 @@
 # Changelog
+
+## the second ASR profile gets fetched, measured, and loses; the punctuation hole closes
+
+The accuracy profile the previous entry left as a sentence is now on disk and measured, and it did not earn its place.
+`serve/percept.sh` grew `ASR_ENGINE=sensevoice|firered` — one binary, one pinned range (64-79), two model sets
+(`--sense-voice-model` vs `--fire-red-asr-ctc`) — and `bench/asr-profile-compare.sh` scores both against audio whose text the box
+knows (its own TTS, since there is no corpus here with a reference transcript): over 114 characters of clean read Mandarin,
+**FireRedASR2-CTC int8 (776 MB unpacked) answers with 7.0 % character error against SenseVoice-Small int8's 4.4 %**, at 2.4× the wake
+cost and 2.6-2.9× realtime against 6.3-7.7×. Its documented strengths are dialect coverage (普通话 + 20 多种方言) and real-world audio,
+and this machine has neither, so no measurement here licenses swapping the default: the fetch stays available as a flag, the default
+stays SenseVoice, and if the zh bar ever moves the row to try is the **AED** variant (838 MB), not the CTC one measured here. Reputation
+is not acceptance, and this file says so in the same voice it uses for everything else.
+
+SenseVoice emitting no punctuation — the thing the previous entry noticed — turned out to matter for the layer's actual purpose: a
+transcript of a meeting comes back as one long run of clauses with no sentence to jump to. The CT-transformer punctuation model
+(64.7 MB, zh+en) now runs by default, **per segment** rather than once over joined text, because a segment boundary *is* a subtitle cue
+boundary and one joined pass would punctuate across a speaker change; that costs a measured 264 ms per segment (one model load each) on
+top of the transcription, which is why `PUNCT=0` exists. The punctuated text goes to a second artifact, `<input>.asr.punct.txt`, with the
+timestamps preserved line for line — "开放时间早上九点至下午五点" came out "开放时间，早上九点至下午五点。".
+
+Both new files are optional state, and the page renders them that way: `serve/sidecars.sh STATUS` reports whether the accuracy profile
+and the punctuation pass are present, and :8094 lists them as an optional profile so a box without them shows a missing *capability*
+rather than a broken task. That distinction caught a bug on the way: the launcher assigns `ASR_MODEL_DIR` in two case branches, and the
+page unfolding the **last** assignment reported the default profile's models as missing — first assignment wins now. `ASR_ENGINE=nonsense`
+refuses instead of falling back silently, the fetch needed `curl -C -` twice because the proxy drops connections at these sizes, and
+`tests/test_percept.py` covers both profiles' flag spellings, the line-for-line punctuation mapping, `PUNCT=0`, and the journal's new
+`engine`/`punct`/`punct_ms` keys.
 ## the perception layer grows asr and tts, the flag spellings get checked against the binary, and the L2 choice is made on measured cost
 
 `serve/percept.sh` now answers four tasks (`diarize`, `asr`, `tts`, `align`) and three of them run: fetched 304 MB of models and one

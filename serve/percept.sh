@@ -32,6 +32,7 @@
 # Knobs: TASK (diarize | asr | tts | align), INPUT (audio file), TEXT, MODEL_DIR, SHERPA_BIN,
 #        SEG_MODEL, SPK_MODEL, ASR_MODEL_DIR/ASR_MODEL/ASR_TOKENS/VAD_MODEL,
 #        TTS_MODEL_DIR/TTS_ACOUSTIC/TTS_VOCODER/TTS_TOKENS/TTS_LEXICON/SID/OUT,
+#        ASR_ENGINE (sensevoice | firered), PUNCT_MODEL, PUNCT (0 skips the punctuation pass),
 #        SHERPA_HOME (a sherpa-onnx install; each task takes its binary from $SHERPA_HOME/bin), CORES
 #        (taskset range: 48-63 diarize, 64-79 asr/tts/align -- the ranges serve/cpu-sidecars.md budgets),
 #        THREADS, MEM_FLOOR (GiB, default 10), LOG.
@@ -66,14 +67,29 @@ case "$TASK" in
     NEEDS16=1
     ;;
   asr)
-    # SenseVoice-Small int8: NAR, 中英日韩粤, and the smallest CPU-viable package sherpa-onnx ships today
-    # (166 MB compressed through the mirror). Long files go through silero VAD so one process decodes each
-    # speech chunk rather than the whole file as a single segment; the VAD binary is preferred whenever
-    # VAD_MODEL exists, which is the shape a real recording needs.
-    ASR_MODEL_DIR=${ASR_MODEL_DIR:-$MODEL_DIR/sense-voice-zh-en-ja-ko-yue-int8}
-    ASR_MODEL=${ASR_MODEL:-$ASR_MODEL_DIR/model.int8.onnx}
+    # Two profiles, one binary, same core range. `sensevoice` (default) is the light one: NAR, 中英日韩粤,
+    # 237 MB unpacked, measured 14.8x on a four-speaker 26 s file. `ASR_ENGINE=firered` is the zh accuracy
+    # profile -- FireRedASR2-CTC int8, 普通话 plus 20 多种方言, 520 MB compressed -- which stays a flag
+    # rather than a second resident serve because a layer that holds nothing between files pays the wake
+    # cost, and the wake cost is the difference between them. Long files go through silero VAD either way:
+    # one process decodes each speech chunk instead of the whole file as one segment.
+    ASR_ENGINE=${ASR_ENGINE:-sensevoice}
+    case "$ASR_ENGINE" in
+      sensevoice) ASR_MODEL_DIR=${ASR_MODEL_DIR:-$MODEL_DIR/sense-voice-zh-en-ja-ko-yue-int8}
+                  ASR_MODEL=${ASR_MODEL:-$ASR_MODEL_DIR/model.int8.onnx}
+                  ASR_FLAG=--sense-voice-model ;;
+      firered)    ASR_MODEL_DIR=${ASR_MODEL_DIR:-$MODEL_DIR/fire-red-asr2-ctc-zh_en-int8}
+                  ASR_MODEL=${ASR_MODEL:-$ASR_MODEL_DIR/model.int8.onnx}
+                  ASR_FLAG=--fire-red-asr-ctc ;;
+      *) echo "ASR_ENGINE must be sensevoice or firered (got $ASR_ENGINE)" >&2; exit 1 ;;
+    esac
     ASR_TOKENS=${ASR_TOKENS:-$ASR_MODEL_DIR/tokens.txt}
     VAD_MODEL=${VAD_MODEL:-$MODEL_DIR/silero_vad.onnx}
+    # SenseVoice emits no punctuation at all -- a transcript of a real meeting comes back as one long run of
+    # clauses, which is useless for the thing diarization+ASR is for (find the sentence, jump to it). The CT
+    # transformer adds 64 MB int8 and one extra pass per segment; PUNCT=0 declines it.
+    PUNCT_MODEL=${PUNCT_MODEL:-$MODEL_DIR/punct-ct-transformer-zh-en-vocab272727-int8/model.int8.onnx}
+    PUNCT=${PUNCT:-1}
     BIN_CANDIDATES=(sherpa-onnx-vad-with-offline-asr sherpa-onnx-offline)
     PAT='sherpa-onnx-(vad-with-offline-asr|offline)'
     RUNTIME=pinned
@@ -171,7 +187,7 @@ case "$TASK" in
     EXT=diar ;;
   asr)
     NEED=("$ASR_MODEL" "$ASR_TOKENS")
-    ARGS=(--sense-voice-model="$ASR_MODEL" --tokens="$ASR_TOKENS" --num-threads="$THREADS")
+    ARGS=("$ASR_FLAG=$ASR_MODEL" --tokens="$ASR_TOKENS" --num-threads="$THREADS")
     # A real recording is longer than one utterance, so silero VAD cuts it into speech chunks first and the
     # same process decodes each. Without the VAD file the direct path still answers for short clips, and
     # the DRY line says which of the two binaries is in play.
@@ -193,6 +209,8 @@ if [ "${DRY:-0}" = 1 ]; then
   case "$TASK" in
     align) echo "would run: taskset -c $CORES ${ALIGN_CMD:-<ALIGN_CMD unset>} --audio \${INPUT} --text \${TEXT}" ;;
     tts)   echo "would run: taskset -c $CORES ${BIN:-sherpa-onnx-offline-tts} ${ARGS[*]} \"\${TEXT}\"" ;;
+    asr)   echo "would run: taskset -c $CORES ${BIN:-sherpa-onnx-vad-with-offline-asr} ${ARGS[*]} \"\${INPUT}\""
+           echo "  engine: $ASR_ENGINE; punctuation: $([ -f "$PUNCT_MODEL" ] && echo "on ($PUNCT_MODEL)" || echo "off (no model -- SenseVoice emits none)")" ;;
     *)     echo "would run: taskset -c $CORES ${BIN:-<sherpa binary>} ${ARGS[*]} \${INPUT}" ;;
   esac
   for f in "${NEED[@]}"; do [ -f "$f" ] || echo "  missing: $f -- the fetch targets are in serve/cpu-sidecars.md"; done
@@ -298,19 +316,43 @@ else
   esac
   { printf '%s\n' "$body" > "$ART"; } 2>/dev/null || { ART="$(dirname "$LOG")/$(basename "${INPUT%.*}").$EXT.txt"; printf '%s\n' "$body" > "$ART"; }
   cat "$raw" >>"$LOG"; rm -f "$raw"
+  # The punctuation pass runs per segment, because the segment boundary IS the subtitle cue boundary: one
+  # pass over the joined text would punctuate across a speaker change. Each call reloads the model, which is
+  # the price of that correctness -- measured, and printed in the done line so a 40-segment recording can be
+  # read as "use PUNCT=0 and punctuate the joined text yourself" instead of a mystery stall.
+  if [ "$TASK" = asr ] && [ "$PUNCT" != 0 ] && [ -f "$PUNCT_MODEL" ]; then
+    PBIN=""
+    for d in "${SEARCH[@]}"; do [ -x "$d/sherpa-onnx-offline-punctuation" ] && PBIN="$d/sherpa-onnx-offline-punctuation" && break; done
+    [ -z "$PBIN" ] && PBIN=$(command -v sherpa-onnx-offline-punctuation 2>/dev/null)
+    if [ -n "$PBIN" ]; then
+      PUNCT_ART="${ART%.txt}.punct.txt"; t1=$(date +%s%3N); np=0
+      while IFS= read -r line; do
+        head=${line%%: *}; text=${line#*: }
+        if [ "$head" = "$line" ] || [ -z "$text" ]; then printf '%s\n' "$line"; continue; fi
+        np=$(( np + 1 ))
+        outp=$("${PINNED[@]}" "$PBIN" --ct-transformer="$PUNCT_MODEL" --num-threads="$THREADS" "$text" 2>>"$LOG" | tr '\n' ' ')
+        outp=${outp%" "}                       # tr leaves the last newline as a trailing space
+        printf '%s: %s\n' "$head" "${outp:-$text}"
+      done < "$ART" > "$PUNCT_ART"
+      pun_ms=$(( $(date +%s%3N) - t1 ))
+    else
+      echo "note: PUNCT_MODEL is present but no sherpa-onnx-offline-punctuation binary was found -- the transcript stays unpunctuated" >&2
+    fi
+  fi
 fi
 wall_ms=$(( $(date +%s%3N) - t0 ))
 wall=$(awk -v m="$wall_ms" 'BEGIN { printf "%.2f", m / 1000 }')
 [ "$TASK" = tts ] && audio_s=$(wav_len "$ART") || audio_s=${audio_in:-null}
 rt=$(awk -v a="${audio_s}" -v w="$wall" 'BEGIN { if (a != "null" && w+0 > 0) printf "%.2f", a / w; else print "null" }')
 mkdir -p "$(dirname "$JOURNAL")" 2>/dev/null
-printf '{"ts": %s, "task": "%s", "audio_s": %s, "wall_s": %s, "rt": %s, "rc": %s, "threads": %s, "cores": "%s", "input": "%s", "out": "%s"}\n' \
-  "$(date +%s)" "$TASK" "${audio_s:-null}" "$wall" "$rt" "$rc" "$THREADS" "$CORES" "$INPUT" "$ART" >>"$JOURNAL" 2>/dev/null
+printf '{"ts": %s, "task": "%s", "audio_s": %s, "wall_s": %s, "rt": %s, "rc": %s, "threads": %s, "cores": "%s", "input": "%s", "out": "%s", "engine": "%s", "punct": "%s", "punct_ms": %s, "punct_segments": %s}\n' \
+  "$(date +%s)" "$TASK" "${audio_s:-null}" "$wall" "$rt" "$rc" "$THREADS" "$CORES" "$INPUT" "$ART" \
+  "${ASR_ENGINE:-$TASK}" "${PUNCT_ART:-}" "${pun_ms:-0}" "${np:-0}" >>"$JOURNAL" 2>/dev/null
 if [ "$rc" = 0 ]; then
   case "$TASK" in
     tts)     echo "done: ${audio_s:-?} s of audio in ${wall}s (rt ${rt}x) -> $ART" ;;
     diarize) echo "done: diarized ${audio_s:-?} s in ${wall}s (threads $THREADS on cores $CORES) -> $ART, log $LOG" ;;
-    asr)     echo "done: transcribed ${audio_s:-?} s in ${wall}s (threads $THREADS on cores $CORES) -> $ART, log $LOG" ;;
+    asr)     echo "done: transcribed ${audio_s:-?} s in ${wall}s (threads $THREADS on cores $CORES, engine ${ASR_ENGINE}) -> $ART${PUNCT_ART:+, punctuated $PUNCT_ART ($np segments in ${pun_ms} ms)}, log $LOG" ;;
   esac
 else
   echo "rc=$rc, see $LOG" >&2; tail -5 "$LOG" >&2; exit "$rc"

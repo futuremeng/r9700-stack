@@ -556,6 +556,12 @@ check, and it came back with one character wrong in 27. Holding diarize+asr+tts 
 `bench/probe32.sh` moved the saturated launch by -0.8 % (@32x300) and -0.5 % (@32x1200) with `pswpout` at 0;
 at @16 the delta sits inside that row's own spread, so it is reported as unresolved rather than as a cost.
 `serve/sidecars.sh STATUS` prints all three as on demand, with what each one stats and how fast it last ran.
+The zh accuracy profile is a flag, not a second resident serve: `ASR_ENGINE=firered` (FireRedASR2-CTC int8,
+776 MB unpacked) measured **worse** than the default on the clean Mandarin this box can score — 7.0 % against
+4.4 % character error over 114 known characters (`bench/asr-profile-compare.sh`) — at 2.4x the wake cost, so the
+default stays SenseVoice and that profile stays for dialect and real-world audio, which nothing here can measure.
+`PUNCT_MODEL` adds the punctuation SenseVoice does not emit, one pass per segment (a segment boundary is a subtitle
+cue boundary), a measured 264 ms per segment, written beside the transcript with timestamps kept; `PUNCT=0` declines it.
 Forced alignment stays parked and says why: sherpa's aligner is GMM/MFA with lexicons that do not cover
 Chinese, and the model that would do it has no CPU runtime here yet.
 

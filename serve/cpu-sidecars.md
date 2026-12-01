@@ -83,7 +83,10 @@ reports the guards instead of polling a port. It reads the run journal (`serve/p
 journal-driven because there is no resident port to poll). It renders the journal's rt/rc ledger, the live
 inventory the launcher's guards check (binary, the two model files, online cpus in the pinned range,
 MemAvailable vs MEM_FLOOR), and the host-memory card this page's acceptance is stated in. Observe only, like
-embed-watch; `bash stop.sh --embedding` stops it. The door's card list (`SIDECAR_STATE`) is built from the
+embed-watch; `bash stop.sh --embedding` stops it. Its inventory unfolds the launcher's own defaults rather than
+repeating them, because a duplicated list is a list that goes stale — and that cost one bug already: the launcher
+assigns `ASR_MODEL_DIR` in two case branches, and unfolding the *last* assignment made the page report the default
+profile's models as missing. First assignment wins now, and a profile's extra files render as optional. The door's card list (`SIDECAR_STATE`) is built from the
 port map now, so the `/diarize` card is there without an env edit: `/v1/embeddings=...:8091/state.json`,
 `/v1/rerank=...:8093/state.json`, `/diarize=...:8094/state.json`.
 
@@ -93,7 +96,7 @@ port map now, so the `/diarize` card is there without an env edit: `/v1/embeddin
 |---|---|---|
 | embed / rerank | shipped (`serve/embed.sh`) | — |
 | diarize | **shipped and measured 2026-12-01** (`TASK=diarize`) | sherpa-onnx v2.0.3 shared install, `SHERPA_HOME` in the machine-local file; segmentation-3.0 + CAM++ under `~/models/percept/` (checklist below). Flags are the v2.0.3 spellings — `--segmentation.pyannote-model`, `--embedding.model`, per-stage `--*-num-threads`; the older `--segmentation-model` form parses as an unknown option and a diarize run then reads as a broken pipeline rather than a typo |
-| asr | **shipped and measured** (`TASK=asr`) | SenseVoice-Small **int8** through that same binary (`--sense-voice-model` + silero VAD). Chosen over a GGUF runtime on purpose: sherpa-onnx is already required for diarization, so the ASR path adds no second runtime, and the same executable already speaks FireRedASR2 and Qwen3-ASR if the zh accuracy bar moves |
+| asr | **shipped and measured** (`TASK=asr`) | SenseVoice-Small **int8** through that same binary (`--sense-voice-model` + silero VAD). Chosen over a GGUF runtime on purpose: sherpa-onnx is already required for diarization, so the ASR path adds no second runtime, and the same executable already speaks FireRedASR2 and Qwen3-ASR if the zh accuracy bar moves. `ASR_ENGINE=firered` is that second profile (FireRedASR2-CTC int8, fetched) — measured below, and on clean Mandarin it did **not** earn its cost; it stays for dialect and noisy audio, which nothing on this box can currently measure. `PUNCT_MODEL` adds the punctuation SenseVoice does not emit; `PUNCT=0` declines it |
 | tts | **shipped and measured** (`TASK=tts`) | Matcha zh-baker + vocos vocoder. Chosen over Kokoro on measured cost (the RTF note below). It carries a license caveat the model's own README states — the data-baker corpus is **non-commercial** — which is fine for this box and not fine for shipping a product voice |
 | align | **parked, on purpose** | Three things decided it: sherpa's own `--fa` aligner is GMM/MFA whose lexicons do not cover Chinese; Qwen3-ForcedAligner-0.6B has no CPU runtime here and running it through the venv would be a large anon commit, which is the 2026-11-01 red line; and it pairs with whichever ASR is chosen, so deciding it before the accuracy bar is set would be a guess. `ALIGN_CMD` is what a decision looks like |
 
@@ -122,6 +125,29 @@ Against the acceptance protocol above, with `bench/soak-percept.sh` holding diar
 
 `pswpout` moved 0 pages across the whole loaded probe, and MemAvailable bottomed at 30 GiB with three sherpa processes plus the two 0.6B llama-servers at 3.3 GiB combined RSS. So: the group is affordable, the ±1 % line is met at @32 and unprovable at @16.
 
+### The two ASR profiles, measured against each other (`bench/asr-profile-compare.sh`)
+
+Three sentences synthesized by the box's own TTS (so the reference text is known — there is no corpus here whose
+transcript it knows), resampled once to 16 kHz, both profiles reading the same bytes, CER ignoring punctuation:
+
+| Profile | clip1 | clip2 | clip3 | aggregate | rt |
+|---|---:|---:|---:|---:|---:|
+| `sensevoice` (default, 237 MB) | 2.9 % | 2.6 % | 7.3 % | **4.4 %** | 6.3–7.7× |
+| `firered` (FireRedASR2-CTC int8, 776 MB) | 0.0 % | 10.3 % | 9.8 % | 7.0 % | 2.6–2.9× |
+
+So the accuracy profile is worse on everything this box can actually measure: 2.4× the wake cost (776 MB against
+237 MB, and this layer holds nothing between files) for 1.6 points of *extra* character error on 114 characters of
+clean read Mandarin. Its documented strengths are dialect coverage (普通话 + 20 多种方言) and real-world audio —
+neither of which exists on this machine, so no measurement here licenses swapping the default. Stated the other
+way: the fetch is paid for and stays available as a flag, and this file will not claim "FireRedASR2 is the stronger
+zh model" on the strength of 114 synthetic characters. If the zh bar ever moves, the row to try is the **AED**
+variant (`asr-models/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26.tar.bz2`, 838 MB), not the CTC one measured here.
+
+Punctuation costs one model load per segment — the segment boundary *is* the subtitle cue boundary, so one pass over
+the joined text would punctuate across a speaker change: measured **264 ms per segment** (1057 ms on top of a 2.83 s
+transcription of the 26 s four-speaker file). "开放时间早上九点至下午五点" came back "开放时间，早上九点至下午五点。".
+A 40-segment recording pays ~10 s that way, which is what `PUNCT=0` is for.
+
 ## Model checklist (fetch targets for the perception layer)
 
 Verified through the mirror 2026-11-27 (exact curl commands in notes/cpu-phase1-checklist.md §3):
@@ -145,6 +171,14 @@ Verified through the mirror 2026-11-27 (exact curl commands in notes/cpu-phase1-
   directory listing does not: **Matcha needs its vocoder downloaded separately**,
   `vocoder-models/vocos-22khz-univ.onnx` (53.9 MB) → `~/models/percept/vocos-22khz-univ.onnx`.
   Unpacked: 237 MB (ASR) + 88 MB + 54 MB, all mmap, none mlocked.
+* L2 accuracy + punctuation, fetched 2026-12-01 (585 MB ≈ 15 min at the same measured proxy speed):
+  `asr-models/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25.tar.bz2` (520.5 MB → 776 MB unpacked
+  `model.int8.onnx`) → `~/models/percept/fire-red-asr2-ctc-zh_en-int8/`, and
+  `punctuation-models/sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8.tar.bz2`
+  (64.7 MB → 76 MB) → `~/models/percept/punct-ct-transformer-zh-en-vocab272727-int8/`. Both are optional:
+  the page lists them as an optional profile, so a box without them shows a missing *capability*, never a
+  broken task. The proxy dropped this connection twice at these sizes — `curl -C -` with retries is what
+  finished it, and a fetch script that cannot resume will not.
 * `TASK=asr` and `TASK=diarize` resample any input to 16 kHz themselves (the diarizer answers "Expect
   sample rate 16000. Given: 22050" and stops) — ffmpeg when the box has it, else a stdlib linear
   interpolation, and the run prints which one it used.

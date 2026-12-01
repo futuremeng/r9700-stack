@@ -66,7 +66,16 @@ if [ -n "$out" ]; then
   python3 -c 'import sys,wave; w=wave.open(sys.argv[1],"wb"); w.setnchannels(1); w.setsampwidth(2); \\
 w.setframerate(22050); w.writeframes(b"\\x00\\x00"*22050); w.close()' "$out"
 fi
+echo "0.100 -- 2.000: 第一个片段"
+echo "2.100 -- 4.000: 第二个片段"
 echo "fake result line"
+"""
+
+# the punctuation binary, same install: it "adds punctuation" by marking the text it was handed, so the
+# mapping under test is the launcher's (timestamps preserved, per-segment calls), not sherpa's model.
+FAKE_PUNCT = """#!/bin/bash
+for a in "$@"; do case "$a" in --ct-transformer=*) : ;; *.wav) : ;; *) last=$a ;; esac; done
+printf '%s。\n' "$last"
 """
 
 CANDIDATES = ("sherpa-onnx-offline-speaker-diarization", "sherpa-onnx-vad-with-offline-asr",
@@ -88,13 +97,18 @@ with tempfile.TemporaryDirectory() as td:
     md.mkdir()
     for f in ("segmentation-3.0.onnx", "campplus.onnx", "vocos-22khz-univ.onnx", "silero_vad.onnx"):
         (md / f).write_bytes(b"stub")
+    (md / "punct-ct-transformer-zh-en-vocab272727-int8").mkdir()
+    (md / "punct-ct-transformer-zh-en-vocab272727-int8" / "model.int8.onnx").write_bytes(b"stub")
     for d, files in (("sense-voice-zh-en-ja-ko-yue-int8", ("model.int8.onnx", "tokens.txt")),
+                     ("fire-red-asr2-ctc-zh_en-int8", ("model.int8.onnx", "tokens.txt")),
                      ("matcha-icefall-zh-baker", ("model-steps-3.onnx", "tokens.txt", "lexicon.txt"))):
         (md / d).mkdir()
         for f in files:
             (md / d / f).write_bytes(b"stub")
     bindir = td / "bin"
     bindir.mkdir()
+    (bindir / "sherpa-onnx-offline-punctuation").write_text(FAKE_PUNCT)
+    (bindir / "sherpa-onnx-offline-punctuation").chmod(0o755)
     for name in CANDIDATES:
         f = bindir / name
         f.write_text(FAKE)
@@ -162,6 +176,47 @@ with tempfile.TemporaryDirectory() as td:
     ck("the old --segmentation-model spelling is gone",
        "--segmentation-model " not in d and "--embedding-model" not in d)
 
+    # audio for the run-path checks: one file at the rate the TTS side produces, one at the rate the models want
+    a22, a16 = td / "at22050.wav", td / "at16000.wav"
+    wav_at(a22, 22050)
+    wav_at(a16, 16000)
+
+    print("--- two ASR profiles, one binary, one core range")
+    light = run("asr").stdout
+    heavy = run("asr", env={"ASR_ENGINE": "firered"}).stdout
+    ck("default profile asks for the SenseVoice model", "--sense-voice-model=" in light)
+    ck("ASR_ENGINE=firered asks for the FireRedASR2 CTC model, same flag slot",
+       "--fire-red-asr-ctc=" in heavy and "--sense-voice-model=" not in heavy, heavy[-200:])
+    ck("the accuracy profile resolves its own model dir", "fire-red-asr2-ctc-zh_en-int8/" in heavy, heavy[-200:])
+    ck("both profiles keep the same pinned range",
+       "cores: 64-79 " in light and "cores: 64-79 " in heavy)
+    bad = run("asr", env={"ASR_ENGINE": "nonsense"})
+    ck("an unknown ASR_ENGINE refuses instead of silently falling back",
+       bad.returncode != 0 and "ASR_ENGINE must be" in bad.stderr, bad.stderr[:120])
+    gone = run("asr", env={"ASR_ENGINE": "firered", "ASR_MODEL": str(td / "nope.onnx")}).stdout
+    ck("a missing accuracy model is printed, not skipped", "missing:" in gone and "nope.onnx" in gone, gone[-200:])
+
+    print("--- punctuation: per segment, timestamps preserved, declinable")
+    p = run("asr", extra=["INPUT=" + str(a16)], dry=False)
+    punct_art = a16.with_suffix(".asr.punct.txt")
+    ck("the punctuated artifact is written beside the transcript", punct_art.exists(), p.stdout[-200:])
+    body = punct_art.read_text().splitlines() if punct_art.exists() else []
+    src_lines = a16.with_suffix(".asr.txt").read_text().splitlines()
+    ck("the punctuated artifact mirrors the transcript line for line, timestamps kept",
+       len(body) == len(src_lines) and body[0].startswith("0.100 -- 2.000: ")
+       and body[1].startswith("2.100 -- 4.000: "), str(body))
+    ck("segment text went through the punctuation binary",
+       body[0].rstrip().endswith("。") and body[1].rstrip().endswith("。"), str(body))
+    ck("a line that is not a segment is carried through, not dropped",
+       body[-1] == src_lines[-1], str([body[-1], src_lines[-1]]))
+    ck("the done line reports the pass (segments and ms)",
+       "punct" in p.stdout and "segments in" in p.stdout, p.stdout[-220:])
+    p = run("asr", extra=["INPUT=" + str(a16), "PUNCT=0"], dry=False)
+    ck("PUNCT=0 declines the pass", "punctuated" not in p.stdout, p.stdout[-160:])
+    last = [json.loads(l) for l in journal.read_text().splitlines() if l.strip()][-1]
+    ck("the journal records the engine and the punctuation pass",
+       last.get("engine") == "sensevoice" and "punct" in last and "punct_ms" in last, str(last))
+
     print("--- VAD is picked up when it is there, and only then")
     vad_on = run("asr").stdout
     ck("asr passes --silero-vad-model when VAD_MODEL exists", "--silero-vad-model=" in vad_on, vad_on[-200:])
@@ -181,9 +236,6 @@ with tempfile.TemporaryDirectory() as td:
     (md / "campplus.onnx").write_bytes(b"stub")
 
     print("--- 16 kHz: the models ask for it, the launcher gives it, and says how")
-    a22, a16 = td / "at22050.wav", td / "at16000.wav"
-    wav_at(a22, 22050)
-    wav_at(a16, 16000)
     p = run("asr", extra=["INPUT=" + str(a22)], dry=False)
     body = p.stdout + p.stderr
     ck("asr resamples a 22050 input and prints the route it took", "resampled 22050 Hz -> 16000 Hz" in body,
@@ -197,6 +249,10 @@ with tempfile.TemporaryDirectory() as td:
     p = run("diarize", extra=["INPUT=" + str(a16)], dry=False)
     ck("a 16 kHz input is passed through with no resample note", "resampled" not in (p.stdout + p.stderr),
        (p.stdout + p.stderr).replace("\n", " | ")[:200])
+    diar_art = a16.with_suffix(".diar.txt")
+    dlines = diar_art.read_text().splitlines() if diar_art.exists() else []
+    ck("the diarize artifact keeps the segment lines and drops the chatter",
+       len(dlines) == 2 and not any("fake result line" in l for l in dlines), str(dlines))
 
     print("--- the run journal is the page's only metric source, so its shape is contractual")
     rows = [json.loads(l) for l in journal.read_text().splitlines() if l.strip()]

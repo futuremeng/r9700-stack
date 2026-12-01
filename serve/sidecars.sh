@@ -281,6 +281,21 @@ if [ "$STATUS" = 1 ]; then
     dry=$(DRY=1 TASK="$t" bash serve/percept.sh 2>/dev/null)
     cores=$(printf '%s' "$dry" | sed -n 's/.*cores: \([^ ]*\).*/\1/p' | head -1)
     miss=$(printf '%s\n' "$dry" | grep -c '^  missing:' || true)
+    note=""
+    if [ "$t" = asr ]; then
+      # The zh accuracy profile is a flag, not a second resident serve, so the honest STATUS line says
+      # whether it COULD run, not whether something is running.
+      if DRY=1 ASR_ENGINE=firered TASK=asr bash serve/percept.sh 2>/dev/null | grep -q '^  missing:'; then
+        note="精度档 fire-red 未取（ASR_ENGINE=firered，520 MB）"
+      else
+        note="精度档 fire-red 就绪（ASR_ENGINE=firered）"
+      fi
+      if DRY=1 TASK=asr bash serve/percept.sh 2>/dev/null | grep -q "punctuation: on"; then
+        note="$note；标点 pass 开"
+      else
+        note="$note；标点 pass 缺模型（SenseVoice 不吐标点）"
+      fi
+    fi
     rt=$(python3 - "$jr" "$t" <<'PY' 2>/dev/null
 import json, sys
 try:
@@ -291,7 +306,7 @@ ok = [r for r in rows if r.get("task") == sys.argv[2] and r.get("rc") == 0 and r
 print(f"{ok[-1]['rt']}x over {len(ok)} run(s)" if ok else "never run here")
 PY
 )
-    line "$t" "-" "${cores:-?}" "$([ "$miss" = 0 ] && echo "models present" || echo "$miss model(s) missing -- cpu-sidecars.md has the fetch list"); last $rt"
+    line "$t" "-" "${cores:-?}" "$([ "$miss" = 0 ] && echo "models present" || echo "$miss model(s) missing -- cpu-sidecars.md has the fetch list"); last $rt${note:+ | $note}"
   done
   # "dry": the STATUS path plans with DRY=1, so the names below are what the guards ALLOW, not what this
   # command started -- a reader of the record must be able to tell those two apart.
