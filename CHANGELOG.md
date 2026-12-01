@@ -1,5 +1,37 @@
 # Changelog
 
+## `aed` becomes the profile to ask for in the hard cases, and the auto rule that tried to avoid choosing gets measured
+
+Which ASR profile a caller should request is now stated by scenario, in one file —
+`serve/lib/asr-auto.py --recommend`, echoed by `serve/sidecars.sh STATUS` and the `:8094` page — because three
+surfaces quoting three copied sentences is how a measured claim becomes three claims. The recommendation:
+`sensevoice` for clean/near-field speech (15.1 % CER on 80 real mobile utterances, 5.3× realtime), **`aed` for
+meeting, far-field and accented speech** (7.4 % CER on the same bytes, better or equal in every accent group:
+Jiang-Huai 7.7 vs 22.3 %, Southwestern 8.5 vs 36.4 %, Ji-Lu 0.0 vs 6.7 %; and in the 39-minute meeting 80.0 % of
+probes reached against 77.5 %, 90.6 % right-voice against 83.9 %), and `firered` stays fetched-but-not-recommended.
+
+`ASR_ENGINE=auto` was built to answer "what if the caller cannot know the audio": run the light profile, read the
+language tag it already emits, and escalate when that tag is outside zh/en/ja/ko — the only signal free before paying
+for a second decode. **It does not work on this box, and the numbers say so.** The tag is constant: 80/80 real
+KeSpeech utterances (nine accent groups, clean read Mandarin included) and 2/2 clean synthetic Mandarin clips came
+back `yue`. So everything escalates: 434.7 s of wall for 432.3 s of audio against `aed`'s 347.9 s and
+`sensevoice`'s 81.0 s, with CER identical to `aed` per accent group — both decodes paid, nothing learned. The
+mechanism stays (it is where a signal that discriminates would plug in, and the printed tag is a genuine
+diagnostic: on the meeting corpus it flagged exactly the far-field speaker whose Mandarin decoded at 4 %), but the
+saving is gone from every surface that could re-sell it: the DRY plan line prints `MEASURED: the tag is yue for all
+Chinese audio here, so this fires on everything and costs both decodes`, every escalated run prints it again, the
+recommendation string refuses to list `auto`, and a test pins that the measurement travels with the sentence.
+
+Journal honesty while in there: `engine` now means what the caller asked for (what the bench and the page group by)
+and the run additionally records `engine_final` and `escalated`, so an escalated run cannot quietly disappear into a
+profile's cost column — the previous wiring put the final engine in the `engine_first` slot and would have
+mis-attributed 40 runs. The recommendation and the rule also moved out of the shell into `serve/lib/asr-auto.py`
+(10 new checks in `tests/test_percept.py`: the tag table, "no tags means no decision", the plan line, the journal
+field names), `serve/percept-watch.py` now inventories the AED pair as its own optional group so the page can say
+whether escalation is even possible on this box, and `bench/asr-profile-compare.sh` honours `JOURNAL=` — without it
+the per-run provenance (which engine answered, what the tag was) was deleted with the temp dir, which is how one
+round of this analysis had to be repeated.
+
 ## the whole layer on one meeting, judged on the promise it makes: find the sentence, get the voice
 
 The perception layer's claim has always been "searchable record", not "publishable transcript" — and until now no

@@ -15,7 +15,11 @@
 #   MANIFEST=~/models/percept/corpus/kespeech/manifest.tsv bash bench/asr-profile-compare.sh
 #   PROFILES="sensevoice firered aed" bash bench/asr-profile-compare.sh    # once the AED row is fetched
 cd /home/jiulu/r9700-stack || exit 1
-TMP=$(mktemp -d /tmp/asr-compare.XXXXXX); trap 'rm -rf "$TMP"' EXIT
+TMP=$(mktemp -d /tmp/asr-compare.XXXXXX)
+# JOURNAL outlives the temp dir when the caller asks for it: per-run provenance (which engine answered, which
+# escalated, what the recognizer's own tag was) is the part you want *after* the comparison, and $TMP is deleted
+# by the trap.
+JR=${JOURNAL:-$TMP/journal.jsonl}; trap 'rm -rf "$TMP"' EXIT
 PYTHON=${PYTHON:-python3}
 OUT=${COMPARE_OUT:-$HOME/logs/asr-profile-compare.txt}; : > "$OUT"
 PROFILES=${PROFILES:-"sensevoice firered"}
@@ -48,7 +52,7 @@ else
   n=${CLIPS:-${#TEXTS[@]}}
   for i in $(seq 1 "$n"); do
     text=${TEXTS[$((i - 1))]}
-    TASK=tts TEXT="$text" OUT=$TMP/clip$i.wav LOG=$TMP/tts.log JOURNAL=$TMP/journal.jsonl bash serve/percept.sh >>"$OUT" 2>&1
+    TASK=tts TEXT="$text" OUT=$TMP/clip$i.wav LOG=$TMP/tts.log JOURNAL="$JR" bash serve/percept.sh >>"$OUT" 2>&1
     # 16 kHz straight from the TTS step: re-encode once, so both profiles read the same bytes at the rate they want
     $PYTHON - "$TMP/clip$i.wav" "$TMP/clip$i.16k.wav" <<'PY'
 import sys, wave, array
@@ -72,7 +76,7 @@ for prof in $PROFILES; do
     # OUT_TXT per profile: two profiles transcribing the same clip would otherwise overwrite each other's
     # artifact, and the comparison would score the same file twice.
     ASR_ENGINE=$prof TASK=asr PUNCT=0 INPUT="$wav" OUT_TXT=$TMP/$prof-clip$i.asr.txt \
-      LOG=$TMP/asr-$prof.log JOURNAL=$TMP/journal.jsonl bash serve/percept.sh >>"$OUT" 2>&1
+      LOG=$TMP/asr-$prof.log JOURNAL="$JR" bash serve/percept.sh >>"$OUT" 2>&1
   done < "$TMP/refs.tsv"
 done
 

@@ -250,11 +250,41 @@ with tempfile.TemporaryDirectory() as td:
     ck("and it names both of its own files when one is missing",
        "missing:" in run("asr", env={"ASR_ENGINE": "aed", "ASR_DECODER": str(td / "gone.onnx")}).stdout,
        run("asr", env={"ASR_ENGINE": "aed", "ASR_DECODER": str(td / "gone.onnx")}).stdout[-200:])
+    auto = run("asr", env={"ASR_ENGINE": "auto"}).stdout
+    ck("ASR_ENGINE=auto still runs the light profile first (one wake, not two)",
+       "--sense-voice-model=" in auto and "--fire-red-asr-encoder" not in auto, auto[-260:])
+    ck("and it says what it would escalate into and where that rule lives",
+       "engine: auto -> aed when the light profile's own language tag is outside zh/en/ja/ko "
+       "(rule: serve/lib/asr-auto.py" in auto, auto[-260:])
+    ck("and the plan line carries the measurement that showed auto fires on everything",
+       "MEASURED: the tag is yue for all Chinese audio here" in auto, auto[-300:])
+    ck("a missing escalation model is announced in the plan, not discovered mid-run",
+       "escalation model NOT installed" in run("asr", env={"ASR_ENGINE": "auto", "ASR_MODEL_DIR_AED": str(td / "gone")}).stdout,
+       run("asr", env={"ASR_ENGINE": "auto", "ASR_MODEL_DIR_AED": str(td / "gone")}).stdout[-260:])
     bad = run("asr", env={"ASR_ENGINE": "nonsense"})
     ck("an unknown ASR_ENGINE refuses instead of silently falling back",
        bad.returncode != 0 and "ASR_ENGINE must be" in bad.stderr, bad.stderr[:120])
     gone = run("asr", env={"ASR_ENGINE": "firered", "ASR_MODEL": str(td / "nope.onnx")}).stdout
     ck("a missing accuracy model is printed, not skipped", "missing:" in gone and "nope.onnx" in gone, gone[-200:])
+
+    print("--- the auto rule is a file with a table in it, not a hunch inside a shell script")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("asr_auto", os.path.join(ROOT, "serve", "lib", "asr-auto.py"))
+    aa = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(aa)
+    for tags, want in (("<|zh|>", ""), ("<|en|>", ""), ("<|ja|>", ""), ("<|ko|>", ""), ("<|yue|>", "aed"),
+                       ("<|zh-outofdomain|>", "aed"), ("", ""), ("<|yue|>,<|zh|>", "aed")):
+        ck("rule: %r -> %r" % (tags, want), aa.decide(tags) == want, aa.decide(tags))
+    ck("no tags (the VAD path prints none) means no decision, so the light answer stands",
+       aa.decide("") == "")
+    ck("the scenario recommendation is published from the same file as the rule, so the surfaces cannot drift",
+       "aed" in aa.RECOMMEND_SHORT and "sensevoice" in aa.RECOMMEND_SHORT and "aed" in aa.RECOMMEND_LONG)
+    ck("and it does not sell auto: the measurement that killed it travels with the sentence",
+       "退化" in aa.RECOMMEND_SHORT and "434.7" in aa.RECOMMEND_LONG and "yue" in aa.RECOMMEND_LONG,
+       aa.RECOMMEND_SHORT)
+    launcher = open(os.path.join(ROOT, "serve", "percept.sh"), encoding="utf-8").read()
+    ck("the journal records what was asked, what actually answered, and whether it escalated, as three fields",
+       '"engine": "%s", "engine_final": "%s", "escalated": %s' in launcher)
 
     print("--- punctuation: per segment, timestamps preserved, declinable")
     # VAD=1 pins these checks to the VAD path, whose artifacts are timestamped per segment; auto (the default)

@@ -15,6 +15,7 @@ acceptance in serve/cpu-sidecars.md is stated in exactly those numbers.
 GET /health answers 200 (the gateway's liveness probe), GET /state.json the payload, GET / the page.
 """
 import argparse
+import importlib.util
 import json
 import re
 import shutil
@@ -107,6 +108,23 @@ def expand(p, meta):
 # Per task, the files serve/percept.sh's NEED= list refuses without. Kept here as data because the page
 # must not re-derive them from a shell at run time -- it parses the launcher instead -- and because the
 # L2 tasks (asr, tts) are exactly the ones a missing vocoder breaks silently.
+# The scenario recommendation and the auto rule live in one file (serve/lib/asr-auto.py) so that STATUS, this
+# page and the docs cannot drift into three different claims about which profile to ask for.
+def _load_asr_auto():
+    spec = importlib.util.spec_from_file_location("asr_auto",
+                                                  Path(__file__).resolve().parent / "lib" / "asr-auto.py")
+    if spec is None:
+        return None
+    m = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(m)
+        return m
+    except Exception:
+        return None
+
+
+ASR_AUTO = _load_asr_auto()
+
 TASK_FILES = {
     "diarize": (("SEG_MODEL", "segmentation-3.0.onnx"), ("SPK_MODEL", "campplus.onnx")),
     "asr": (("ASR_MODEL", "sense-voice-zh-en-ja-ko-yue-int8/model.int8.onnx"),
@@ -115,10 +133,12 @@ TASK_FILES = {
     # missing one is a capability the box does not have today, never a broken task.
     "asr?": (("FIRERED_MODEL", "fire-red-asr2-ctc-zh_en-int8/model.int8.onnx"),
              ("FIRERED_TOKENS", "fire-red-asr2-ctc-zh_en-int8/tokens.txt"),
-             ("ASR_ENCODER", "fire-red-asr2-zh_en-int8/encoder.int8.onnx"),
-             ("ASR_DECODER", "fire-red-asr2-zh_en-int8/decoder.int8.onnx"),
-             ("AED_TOKENS", "fire-red-asr2-zh_en-int8/tokens.txt"),
              ("PUNCT_MODEL", "punct-ct-transformer-zh-en-vocab272727-int8/model.int8.onnx")),
+    # AED is its own optional group because ASR_ENGINE=auto escalates into it: the page has to be able to say
+    # "auto 会升级" or "auto 不会升级", and lumping it in with the punctuation model hides which part is absent.
+    "asr-aed?": (("ASR_ENCODER", "fire-red-asr2-zh_en-int8/encoder.int8.onnx"),
+                 ("ASR_DECODER", "fire-red-asr2-zh_en-int8/decoder.int8.onnx"),
+                 ("AED_TOKENS", "fire-red-asr2-zh_en-int8/tokens.txt")),
     "tts": (("TTS_ACOUSTIC", "matcha-icefall-zh-baker/model-steps-3.onnx"),
             ("TTS_VOCODER", "vocos-22khz-univ.onnx"),
             ("TTS_TOKENS", "matcha-icefall-zh-baker/tokens.txt"),
@@ -254,6 +274,11 @@ def html():
                  f"<p>binary <b>{inv['binary'] or '未找到'}</b>"
                  f"{'' if not home else ' （SHERPA_HOME ' + home + '/bin，每个任务各取自己的可执行文件）'}<br>"
                  + "<br>".join(parts) + "<br>"
+                 + (f"<b>{ASR_AUTO.RECOMMEND_LONG}</b>"
+                    + ("" if not inv['tasks'].get('asr-aed?') or inv['tasks']['asr-aed?']['missing']
+                       else "　<b class='y'>本机缺 aed：auto 不会升级，会议/方言档不可用</b>") + "<br>")
+                 if ASR_AUTO else ""
+                 + "<br>"
                  f"绑核（按任务）{inv['cores']['map'] or inv['cores']['range']}｜ MEM_FLOOR 现况 {refuse} "
                  f"{f(inv['guard']['mem_avail_gb'])} / {inv['guard']['floor_gb']} GiB</p>",
                  "y" if inv['guard']['would_refuse'] or any(v['missing'] for v in inv['tasks'].values()) else "")

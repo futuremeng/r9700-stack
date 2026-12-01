@@ -37,7 +37,8 @@
 #        (taskset range: 48-63 diarize, 64-79 asr/tts/align -- the ranges serve/cpu-sidecars.md budgets),
 #        THREADS, MEM_FLOOR (GiB, default 10), LOG.
 
-. "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/lib/localenv.sh"
+SELF_DIR=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+. "$SELF_DIR/lib/localenv.sh"
 TASK=${TASK:-diarize}
 MODEL_DIR=${MODEL_DIR:-$HOME/models/percept}
 INPUT=${INPUT:-}
@@ -67,7 +68,7 @@ case "$TASK" in
     NEEDS16=1
     ;;
   asr)
-    # Two profiles, one binary, same core range. `sensevoice` (default) is the light one: NAR, 中英日韩粤,
+    # Three profiles plus an auto rule, one binary, same core range. `sensevoice` (default) is the light one: NAR, 中英日韩粤,
     # 237 MB unpacked, measured 14.8x on a four-speaker 26 s file. `ASR_ENGINE=firered` is the zh accuracy
     # profile -- FireRedASR2-CTC int8, 普通话 plus 20 多种方言, 520 MB compressed -- which stays a flag
     # rather than a second resident serve because a layer that holds nothing between files pays the wake
@@ -89,7 +90,25 @@ case "$TASK" in
                   ASR_DECODER=${ASR_DECODER:-$ASR_MODEL_DIR/decoder.int8.onnx}
                   ASR_FILES=("$ASR_ENCODER" "$ASR_DECODER")
                   ASR_MODEL_ARGS=(--fire-red-asr-encoder="$ASR_ENCODER" --fire-red-asr-decoder="$ASR_DECODER") ;;
-      *) echo "ASR_ENGINE must be sensevoice, firered or aed (got $ASR_ENGINE)" >&2; exit 1 ;;
+      auto)    # MEASURED TO DEGENERATE, kept anyway -- see the note printed below and serve/lib/asr-auto.py.
+               # The light profile runs first and prints what it thinks it heard; if its OWN language tag is
+               # something it was not measured on, the same audio goes through the accuracy profile. The rule
+               # lives in serve/lib/asr-auto.py so it can be tested, and the trigger is the tag rather than a
+               # guess about the audio. Measured on this box the tag is constant (`yue`) for Chinese audio, so the
+               # rule fires on everything and auto costs BOTH decodes: 434.7 s vs 347.9 s for ASR_ENGINE=aed and
+               # 81.0 s for the light profile, same 432.3 s of real audio, same 7.4 % CER as aed. Use it as a
+               # diagnostic (the printed tag is informative, the saving is not); a caller that knows the scenario
+               # sets ASR_ENGINE itself.
+               ASR_ENGINE2=aed
+               ASR_MODEL_DIR=${ASR_MODEL_DIR:-$MODEL_DIR/sense-voice-zh-en-ja-ko-yue-int8}
+               ASR_MODEL=${ASR_MODEL:-$ASR_MODEL_DIR/model.int8.onnx}
+               ASR_FILES=("$ASR_MODEL"); ASR_MODEL_ARGS=(--sense-voice-model="$ASR_MODEL")
+               ESC_MODEL_DIR=${ASR_MODEL_DIR_AED:-$MODEL_DIR/fire-red-asr2-zh_en-int8}
+               ESC_ENCODER=${ASR_ENCODER:-$ESC_MODEL_DIR/encoder.int8.onnx}
+               ESC_DECODER=${ASR_DECODER:-$ESC_MODEL_DIR/decoder.int8.onnx}
+               ESC_TOKENS=${ASR_TOKENS_AED:-$ESC_MODEL_DIR/tokens.txt}
+               ESC_ARGS=(--fire-red-asr-encoder="$ESC_ENCODER" --fire-red-asr-decoder="$ESC_DECODER") ;;
+      *) echo "ASR_ENGINE must be sensevoice, firered, aed or auto (got $ASR_ENGINE)" >&2; exit 1 ;;
     esac
     ASR_TOKENS=${ASR_TOKENS:-$ASR_MODEL_DIR/tokens.txt}
     VAD_MODEL=${VAD_MODEL:-$MODEL_DIR/silero_vad.onnx}
@@ -253,7 +272,7 @@ if [ "${DRY:-0}" = 1 ]; then
     # the fallback names the binary the resolution prefers: a hardcoded one here once printed
     # sherpa-onnx-vad-with-offline-asr for a VAD=0 run, which is a lie about what a run would exec
     asr)   echo "would run: taskset -c $CORES ${BIN:-${BIN_CANDIDATES[0]:-<sherpa binary>}} ${ARGS[*]} \"\${INPUT}\""
-           echo "  engine: $ASR_ENGINE; vad: $VAD$([ "$VAD_AUTO" = 1 ] && echo " (auto: <=30 s means already segmented)"); punctuation: $([ -f "$PUNCT_MODEL" ] && echo "on ($PUNCT_MODEL)" || echo "off (no model -- SenseVoice emits none)")" ;;
+           echo "  engine: $ASR_ENGINE$([ -n "${ASR_ENGINE2:-}" ] && echo " -> $ASR_ENGINE2 when the light profile's own language tag is outside zh/en/ja/ko (rule: serve/lib/asr-auto.py; MEASURED: the tag is yue for all Chinese audio here, so this fires on everything and costs both decodes)$([ -f "${ESC_ENCODER:-}" ] || echo " -- escalation model NOT installed")"); vad: $VAD$([ "$VAD_AUTO" = 1 ] && echo " (auto: <=30 s means already segmented)"); punctuation: $([ -f "$PUNCT_MODEL" ] && echo "on ($PUNCT_MODEL)" || echo "off (no model -- SenseVoice emits none)")" ;;
     *)     echo "would run: taskset -c $CORES ${BIN:-<sherpa binary>} ${ARGS[*]} \${INPUT}" ;;
   esac
   for f in "${NEED[@]}"; do [ -f "$f" ] || echo "  missing: $f -- the fetch targets are in serve/cpu-sidecars.md"; done
@@ -414,6 +433,30 @@ else
   esac
   { printf '%s\n' "$body" > "$ART"; } 2>/dev/null || { ART="$(dirname "$LOG")/$(basename "${INPUT%.*}").$EXT.txt"; printf '%s\n' "$body" > "$ART"; }
   cat "$raw" >>"$LOG"; rm -f "$raw"
+  # ASR_ENGINE=auto: escalate on the recognizer's own admission. The tag is the only free signal available before
+  # paying for a second decode, and it is a real signal -- on real accented audio the light profile holds up on
+  # standard Mandarin and falls apart elsewhere, which is exactly the split its own tags draw. No tags (the VAD
+  # path prints none) means no decision, and the light result stands.
+  if [ "$TASK" = asr ] && [ -n "${ASR_ENGINE2:-}" ]; then
+    esc=$(python3 "$SELF_DIR/lib/asr-auto.py" "$langs" 2>/dev/null)
+    if [ -n "$esc" ] && [ -f "$ESC_ENCODER" ] && [ -f "$ESC_DECODER" ]; then
+      esc_raw=$(dirname "$LOG")/percept-esc-$$.txt
+      esc_args=("${ESC_ARGS[@]}" --tokens="$ESC_TOKENS" --num-threads="$THREADS")
+      [ "$VAD" = 1 ] && esc_args=(--silero-vad-model="$VAD_MODEL" --vad-num-threads="$THREADS" "${esc_args[@]}")
+      echo "note: engine escalates $ASR_ENGINE -> $esc (the light profile's own tag: ${langs:-none})" >&2
+      "${PINNED[@]}" "$BIN" "${esc_args[@]}" "$SRC" >"$esc_raw" 2>>"$LOG"; rc=$?
+      body=$(_asr_normalize "$esc_raw")
+      { printf '%s\n' "$body" > "$ART"; } 2>/dev/null || { ART="$(dirname "$LOG")/$(basename "${INPUT%.*}").$EXT.txt"; printf '%s\n' "$body" > "$ART"; }
+      cat "$esc_raw" >>"$LOG"; rm -f "$esc_raw"
+      ASR_ENGINE_FINAL=$esc; ESCALATED=1
+      echo "note: auto is a measured no-op for saving on this runtime (the light profile tags Chinese audio yue" >&2
+      echo "      without exception, so auto pays both decodes) -- the tag is a diagnostic, not a discount" >&2
+      langs2=$(_asr_tags "$esc_raw")
+      [ -n "$langs2" ] && langs="$langs,$langs2"
+    elif [ -n "$esc" ]; then
+      echo "note: would escalate to $esc (tag ${langs:-none}) but $ESC_ENCODER is not installed -- the light profile's answer stands (fetch targets: serve/cpu-sidecars.md)" >&2
+    fi
+  fi
   # The punctuation pass runs per segment, because the segment boundary IS the subtitle cue boundary: one
   # pass over the joined text would punctuate across a speaker change. Each call reloads the model, which is
   # the price of that correctness -- measured, and printed in the done line so a 40-segment recording can be
@@ -443,14 +486,15 @@ wall=$(awk -v m="$wall_ms" 'BEGIN { printf "%.2f", m / 1000 }')
 [ "$TASK" = tts ] && audio_s=$(wav_len "$ART") || audio_s=${audio_in:-null}
 rt=$(awk -v a="${audio_s}" -v w="$wall" 'BEGIN { if (a != "null" && w+0 > 0) printf "%.2f", a / w; else print "null" }')
 mkdir -p "$(dirname "$JOURNAL")" 2>/dev/null
-printf '{"ts": %s, "task": "%s", "audio_s": %s, "wall_s": %s, "rt": %s, "rc": %s, "threads": %s, "cores": "%s", "input": "%s", "out": "%s", "engine": "%s", "punct": "%s", "punct_ms": %s, "punct_segments": %s, "diar_extra": "%s", "vad": "%s", "langs": "%s"}\n' \
+printf '{"ts": %s, "task": "%s", "audio_s": %s, "wall_s": %s, "rt": %s, "rc": %s, "threads": %s, "cores": "%s", "input": "%s", "out": "%s", "engine": "%s", "engine_final": "%s", "escalated": %s, "punct": "%s", "punct_ms": %s, "punct_segments": %s, "diar_extra": "%s", "vad": "%s", "langs": "%s"}\n' \
   "$(date +%s)" "$TASK" "${audio_s:-null}" "$wall" "$rt" "$rc" "$THREADS" "$CORES" "$INPUT" "$ART" \
-  "${ASR_ENGINE:-$TASK}" "${PUNCT_ART:-}" "${pun_ms:-0}" "${np:-0}" "${DIAR_EXTRA:-}" "${VAD:-1}" "${langs:-}" >>"$JOURNAL" 2>/dev/null
+  "${ASR_ENGINE:-$TASK}" "${ASR_ENGINE_FINAL:-${ASR_ENGINE:-$TASK}}" "${ESCALATED:-0}" \
+  "${PUNCT_ART:-}" "${pun_ms:-0}" "${np:-0}" "${DIAR_EXTRA:-}" "${VAD:-1}" "${langs:-}" >>"$JOURNAL" 2>/dev/null
 if [ "$rc" = 0 ]; then
   case "$TASK" in
     tts)     echo "done: ${audio_s:-?} s of audio in ${wall}s (rt ${rt}x) -> $ART" ;;
     diarize) echo "done: diarized ${audio_s:-?} s in ${wall}s (threads $THREADS on cores $CORES) -> $ART, log $LOG" ;;
-    asr)     echo "done: transcribed ${audio_s:-?} s in ${wall}s (threads $THREADS on cores $CORES, engine ${ASR_ENGINE}) -> $ART${PUNCT_ART:+, punctuated $PUNCT_ART ($np segments in ${pun_ms} ms)}, log $LOG" ;;
+    asr)     echo "done: transcribed ${audio_s:-?} s in ${wall}s (threads $THREADS on cores $CORES, engine ${ASR_ENGINE}${ASR_ENGINE_FINAL:+ -> $ASR_ENGINE_FINAL}) -> $ART${PUNCT_ART:+, punctuated $PUNCT_ART ($np segments in ${pun_ms} ms)}, log $LOG" ;;
   esac
 else
   echo "rc=$rc, see $LOG" >&2; tail -5 "$LOG" >&2; exit "$rc"

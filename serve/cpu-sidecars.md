@@ -215,6 +215,36 @@ sentences gave sensevoice 7.0 % where the previous run gave 4.4 % — **the box'
 clips are not identical between runs**, and a 114-character sample moves by whole percentage points on its own.
 That is a reason to treat the corpus numbers as primary and the synthetic ones as a smoke test.
 
+### Which ASR profile to ask for (the recommendation, and the auto rule that did not survive)
+
+`serve/lib/asr-auto.py --recommend` is the single source for what STATUS, the Monitor page and this file say,
+because a copied sentence is how three surfaces become three claims. The recommendation is by scenario, not by
+default, and it is the measured rows:
+
+| job | profile | what it measured to cost, and to be |
+|---|---|---|
+| clean / near-field speech, short files | `sensevoice` (the default) | 15.1 % CER on 80 real mobile utterances, 5.3× realtime |
+| meeting, far-field, accented or dialect speech | **`aed`** | 7.4 % CER on the same audio (every accent group better or equal: Jiang-Huai 7.7 vs 22.3 %, Southwestern 8.5 vs 36.4 %, Ji-Lu 0.0 vs 6.7 %); in the 39-minute meeting it reaches 80.0 % of probes against 77.5 % and 90.6 % right-voice against 83.9 %; 4.3× the CPU |
+| `firered` (CTC) | — | the row that loses twice: 15.4 % on real audio with 2.3× rt, and no better than the light profile on synthetic. Fetched, measured, not recommended |
+
+**`ASR_ENGINE=auto` exists, is measured, and is not recommended as a default.** It runs the light profile first and
+escalates on the tag the recognizer itself emits -- the only signal available before paying for a second decode. The
+signal turned out to be constant: **80/80 real KeSpeech utterances (nine accent groups, clean read Mandarin included)
+and 2/2 clean synthetic Mandarin clips came back tagged `yue`.** So the rule fires on everything:
+
+| profile | CER | wall for 432.3 s of real audio |
+|---|---:|---:|
+| `sensevoice` | 15.1 % | 81.0 s |
+| `aed` | 7.4 % | 347.9 s |
+| `auto` | 7.4 % (identical per accent group -- everything escalated) | **434.7 s** |
+
+`auto` therefore pays both decodes for the accuracy it would have gotten by simply asking for `aed`. It stays
+implemented, because the mechanism is where a signal that actually discriminates would plug in, and because the tag it
+prints on stderr (`note: engine escalates sensevoice -> aed (the light profile's own tag: yue)`) is a useful
+diagnostic -- on the meeting corpus it flagged exactly the far-field speaker whose Mandarin decoded at 4 %. What it is
+not is a saving, and the plan line, the journal (`engine`, `engine_final`, `escalated`) and the recommendation string
+all say so, so that nobody re-sells it in six months.
+
 ### Far-field meetings: the wall was the VAD, not the model
 
 One meeting, sliced by its own ground-truth turn boundaries (`tools/meeting-corpus.py`) and scored with

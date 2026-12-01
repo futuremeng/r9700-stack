@@ -585,6 +585,12 @@ the corpus's own annotation come back **findable 77.5 % of the time (70 % at a �
 84 % of the winning lines, in about 10 minutes of CPU**; the accuracy profile reaches 80 %/91 % for 4.3× the compute. What
 fails is the browser find bar: **the exact sentence appears verbatim 7.5 % of the time**, so the interface has to be a
 similarity search, not Ctrl-F.
+Which profile to ask for is now stated by scenario and comes from one file (`serve/lib/asr-auto.py --recommend`, echoed by
+STATUS and the Monitor page): `sensevoice` for clean/near-field speech, **`aed` for meeting, far-field and accented speech**
+(7.4 % vs 15.1 % character error on real audio, better in every accent group). `ASR_ENGINE=auto` — escalate on the recognizer's
+own language tag — was built, measured, and is **not** recommended: this SenseVoice build tags 80/80 real utterances (clean
+Mandarin included) and 2/2 synthetic clips `yue`, so the rule fires on everything and costs both decodes (434.7 s vs 347.9 s for
+`aed`, same 7.4 % CER). It stays as a diagnostic; the plan line, the journal and the recommendation all say so.
 Forced alignment stays parked and says why: sherpa's aligner is GMM/MFA with lexicons that do not cover
 Chinese, and the model that would do it has no CPU runtime here yet.
 

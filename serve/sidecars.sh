@@ -298,6 +298,9 @@ if [ "$STATUS" = 1 ]; then
       else
         note="$note；标点 pass 缺模型（SenseVoice 不吐标点）"
       fi
+      # one source for the scenario recommendation (serve/lib/asr-auto.py): STATUS, the Monitor page and the
+      # docs have to say the same measured thing, and a copied sentence is how they become three claims
+      note="$note · $(python3 serve/lib/asr-auto.py --recommend 2>/dev/null)"
     fi
     rt=$(python3 - "$jr" "$t" <<'PY' 2>/dev/null
 import json, sys
