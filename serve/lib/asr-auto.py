@@ -49,9 +49,17 @@ RECOMMEND_LONG = ("场景建议（真实音频实测）：干净/近场用 sense
                   "于是它每次都升级——实测 434.7 s，比全程 aed 的 347.9 s 更贵，精度一样")
 
 
+# The two flags a real meeting needs, in the same one place: forgetting either is silent (0.5 answers 70
+# clusters for 6 speakers; the light profile answers nothing at all for part of the slices), so both STATUS and
+# the Monitor page print them rather than leaving them in a file nobody opens at 2 a.m.
+RECIPE_MEETING = ("会议实测配方: DIAR_EXTRA=--clustering.cluster-threshold=0.9 + ASR_ENGINE=aed "
+                  "+ tools/meeting-record.py（默认按段内静音把长段切到 20 s 以内）")
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if a and a[0] == "--recommend":
         print(RECOMMEND_LONG if "--long" in a else RECOMMEND_SHORT)
+    elif a and a[0] == "--recipe":
+        print(RECIPE_MEETING)
     else:
         print(decide(a[0] if a else ""))

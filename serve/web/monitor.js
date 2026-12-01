@@ -1339,6 +1339,60 @@ async function paintSidecars() {
   });
 }
 
+// -- the perception layer (diarize / asr / tts) ----------------------------------------------------------------
+// On demand, so it owns no port to poll: these numbers come from the run ledger, aggregated by
+// serve/lib/percept-stats.py and carried on /api/status (the payload this page already polls). Three facts the
+// card exists to keep visible, each measured rather than assumed: which ASR profile answered (the profiles
+// differ by 7-25 CER points per accent group), how often ASR_ENGINE=auto paid for a SECOND decode (measured to
+// fire on everything this box feeds it, so the counter is a cost readout, not a feature), and which way the VAD
+// auto rule went (through the VAD cost 40 CER points on meeting slices). Idle is not broken: zero runs in 24 h
+// is what an on-demand layer looks like, so the dot goes amber with the reason rather than red. Strings stay
+// Latin -- the body font ships a Latin subset (tests/test_webui.py checks the pages' glyphs).
+function paintPerception(per) {
+  const sec = $("perception");
+  if (!per) { sec.hidden = true; return; }                 // an older webui.py, or the stats module missing
+  sec.hidden = false;
+  if (per.stats_error) {
+    $("percept-dot").className = "dot dot--off";
+    text("percept-day", "\u2014");
+    slot("percept-last", per.stats_error, "the page could not load its own ledger aggregation");
+    slot("percept-engine", "\u2014", "no aggregation");
+    slot("percept-cost", "\u2014", "no aggregation");
+    return;
+  }
+  const last = per.last || {};
+  text("percept-day", String(per.runs_24h || 0));
+  if (per.fail_24h) $("percept-dot").className = "dot dot--off";
+  else if (!per.runs_24h) $("percept-dot").className = "dot dot--warn";
+  else $("percept-dot").className = "dot dot--live";
+  slot("percept-last",
+       `${last.task || "never run here"} \u00b7 ${isnum(last.audio_s) ? dnum(last.audio_s, 1) : "\u2014"} s audio`
+       + ` / ${isnum(last.wall_s) ? dnum(last.wall_s, 1) : "\u2014"} s`
+       + ` \u00b7 rt ${isnum(per.rt_last) ? dnum(per.rt_last, 1) : "\u2014"}\u00d7`,
+       `last serve/percept.sh: ${last.input || "no input recorded"} (rc ${last.rc === undefined ? "?" : last.rc})`
+       + `; ${per.fail_24h} failed run(s) in 24 h`);
+  const eng = Object.entries(per.per_engine || {}).sort((a, b) => b[1].runs - a[1].runs)
+        .map(([k, v]) => [k === "unknown" ? "not recorded" : k, v]);
+  slot("percept-engine", eng.length ? eng.map(([k, v]) => `${k} ${v.runs}`).join(" \u00b7 ")
+                                    : "no asr run in 24 h",
+       "runs per engine, 24 h: " + eng.map(([k, v]) => `${k} ${v.runs} (fails ${v.fails}, rt `
+       + `${isnum(v.last_rt) ? v.last_rt.toFixed(1) : "\u2014"}\u00d7, ${Math.round(v.audio_s)} s audio)`).join("; ")
+       + " \u2014 the profiles differ by 7-25 CER points per accent group on real audio, so which one answered "
+       + "is not a detail");
+  const vs = per.vad_24h || {};
+  slot("percept-cost", `auto escalated ${per.escalated_24h || 0} \u00b7 vad off ${vs["0"] || 0}`
+       + ` / vad on ${vs["1"] || 0}`
+       + ((per.langs_24h || []).length ? ` \u00b7 tags ${per.langs_24h.map(([t, n]) => `${t}\u00d7${n}`).join(" ")}` : ""),
+       "escalated = a second decode: measured on this box, the light profile tags Chinese audio yue without"
+       + " exception, so auto escalates always (a diagnostic, not a saving); the VAD choice is worth 40 CER points"
+       + " on meeting slices; the tags are the recognizer's own claim -- a wrong one was the diagnosis for the"
+       + " far-field speaker");
+  const link = $("percept-link");
+  if (per.page) { link.hidden = false; link.href = per.page;
+                  link.title = `the layer's own page: runtime, model inventory, guards (${per.page})`; }
+  else { link.hidden = true; }
+}
+
 // -- the gateway's admission gate ----------------------------------------------------------------
 // GET /api/gate is answered only by serve/gateway.py. On the engine's own port that route does not exist, and a
 // 404 hides the row rather than leaving two cards of em-dashes -- the sidecar rule, for the same reason.
@@ -1716,6 +1770,8 @@ async function refresh() {
         + "counts, never bodies, and a request appears when it finishes. Captured bodies: serve/webui.sh "
         + "with WEBUI_MODE=proxy." : "";
     renderStatus(s);
+    paintPerception(s.perception);       // from the same payload: no extra poll, and it keeps answering with
+                                         // the engine unreachable -- the CPU layer does not depend on the GPU one
     paintSidecars();                       // its own fetch, its own failure: never gates the engine's numbers
     paintGate();                           // same: a gateway route the engine's port does not answer is not a
                                            // reason to hold up the engine's own cards

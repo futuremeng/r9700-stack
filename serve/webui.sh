@@ -41,6 +41,11 @@ if [ -n "${PORT_INLINE:-}" ] && [ "$WPORT" != "$((PORT + 1))" ]; then
   echo "  note: PORT=$PORT typed, but the page port is MONITOR=$WPORT (${R9K_LOCAL_ENV_FILE:-native.env} declares
         WEBUI_PORT). Want $((PORT + 1))? WEBUI_PORT=$((PORT + 1)) bash serve/webui.sh" >&2
 fi
+# The perception layer's own page, from the same map (never a guessed URL: a Monitor that sends people to a port
+# nothing is on is worse than one with no link). The Monitor card carries the ledger summary and links here for
+# inventory and guards.
+PWP=$(r9k_port PERCEPT_WATCH)
+export PERCEPT_PAGE=${PERCEPT_PAGE:-http://127.0.0.1:$PWP/monitor}
 UP=${UPSTREAM:-http://127.0.0.1:$PORT}
 DIR=$(dirname "$(realpath "$0")")
 LOG=${WEBUI_LOG:-$HOME/r9700-webui-$WPORT.log}

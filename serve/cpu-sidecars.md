@@ -95,6 +95,35 @@ profile's models as missing. First assignment wins now, and a profile's extra fi
 port map now, so the `/diarize` card is there without an env edit: `/v1/embeddings=...:8091/state.json`,
 `/v1/rerank=...:8093/state.json`, `/diarize=...:8094/state.json`.
 
+**What the ledger cards carry since the recommendations went in** (2026-12-01, asked for as "are there real-time
+metrics for these runs?" — the answer was *yes, but only here, and they are all `rt`*). The layer is on demand, so
+a "real-time" panel for it is a panel over the ledger, not over a port:
+
+```
+24 h per engine:   sensevoice 18 (rt 2.6x, 131 s audio / 19 s wall, 3 fails) - firered 1 - not recorded 4
+auto escalated:    0 in 24 h        VAD actually taken: decoded directly 2 / through VAD 0   tags: yue x2
+```
+
+Those three lines exist because three measured facts were otherwise invisible while they were being acted on:
+**which profile answered** (7-25 CER points per accent group between them), **how often `ASR_ENGINE=auto` paid for
+a second decode** (measured to fire on everything this box feeds it, so the counter is a cost readout and a high
+number is the bug, not the feature), and **which way the VAD rule went** (40 CER points on meeting slices). A row
+that predates the fields renders as `未记录（旧行）` rather than `?`.
+
+The arithmetic lives in `serve/lib/percept-stats.py` and **both pages read it from there**: this one, and the card
+the Monitor on the engine's port (`:8181`) now carries — it rides `GET /api/status`, the payload the page already
+polls, and keeps answering when the engine is unreachable, because the CPU layer does not depend on the GPU one.
+A second aggregation of one ledger would have been two claims about the same runs; the shared module also made the
+truncation case explicit, since the launcher appends with `>>` and a half-written last line is expected, not
+exceptional (the reader skips it and keeps the rows before it). The card links to this page for inventory and
+guards, with the URL built from the port map (`PERCEPT_PAGE`) rather than guessed.
+
+One rule that surfaced while wiring the card and was caught by `tests/test_webui.py`: the Monitor's web assets are
+**Latin-only** — the body font ships a Latin subset, so a CJK string in `serve/web/monitor.js` or `monitor.html`
+draws a missing-glyph box. The ledger's own page (this one) is Chinese and uses system fonts, so the shared module
+keeps the *data* language-neutral (`"unknown"`) and each surface labels it in its own language. That is the same
+rule the recipe line follows: one source (`asr-auto.py --recipe`), rendered per surface.
+
 ## Runtime pinning status (honest column)
 
 | Task | Status | Pin this |

@@ -304,7 +304,7 @@ if [ "$STATUS" = 1 ]; then
       # and the two flags a real meeting needs, printed here because both were measured and both are silent
       # if you forget them: the light clustering threshold over-clusters long far-field recordings (70 clusters
       # for 6 speakers), and the light ASR profile answers nothing for part of the meeting's slices.
-      note="$note · 会议实测配方: DIAR_EXTRA=--clustering.cluster-threshold=0.9 + ASR_ENGINE=aed"
+      note="$note · $(python3 serve/lib/asr-auto.py --recipe 2>/dev/null)"
     fi
     rt=$(python3 - "$jr" "$t" <<'PY' 2>/dev/null
 import json, sys

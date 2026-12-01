@@ -591,15 +591,22 @@ STATUS and the Monitor page): `sensevoice` for clean/near-field speech, **`aed` 
 own language tag — was built, measured, and is **not** recommended: this SenseVoice build tags 80/80 real utterances (clean
 Mandarin included) and 2/2 synthetic clips `yue`, so the rule fires on everything and costs both decodes (434.7 s vs 347.9 s for
 `aed`, same 7.4 % CER). It stays as a diagnostic; the plan line, the journal and the recommendation all say so.
-Segment granularity got measured too, and the honest headline is that the fix barely fires: the diarizer's segments are turns, not
-sentences (longest 81 s), so `tools/meeting-record.py` cuts them at their own silence — but the shipped bars find **1 cut in
-the 24 segments over 20 s** on a far-field meeting, because such a room never goes quiet. Letting them fire (15 dB under the loudest frame and below −30 dBFS, now the shipped default) drops the longest line to
+Segment granularity got measured too, and the finding is that the bars I first shipped were nearly a no-op: the diarizer's
+segments are turns, not sentences (longest 81 s), so `tools/meeting-record.py` cuts them at their own silence — but at
+25 dB / −40 dBFS there is **1 cut in the 24 segments over 20 s** on a far-field meeting, because such a room never goes quiet. Letting them fire (15 dB under the loudest frame and below −30 dBFS, now the shipped default) drops the longest line to
 25.2 s and the worst-case timestamp error from 8.5 s to 4.5 s — for `aed`, reach at ±2 s stays 77.5 % while that worst case
 falls from 12.3 s to 4.5 s and verbatim findability rises 20.0 → 25.0 %; for `sensevoice` reach at ±2 s goes 70.0 → 72.5 %.
 Nothing measured worse on either profile, for ~11 % more wake, and the strict pair stays one flag away
 (`--split-drop-db 25 --split-floor-db -40`) for any corpus that does show word-chopping.
 Forced alignment stays parked and says why: sherpa's aligner is GMM/MFA with lexicons that do not cover
 Chinese, and the model that would do it has no CPU runtime here yet.
+
+Those runs are not ledger-only either: `:8094` is the layer's own page (24 h ledger, runtime and model inventory,
+core and memory guards), and the Monitor on the engine's port (`:8181`) now carries a perception card — which ASR
+profile answered in the last 24 h, how many times `ASR_ENGINE=auto` paid for a second decode, which way the VAD rule
+went, and which language the recognizer claimed. The ledger is the layer's only live surface (it holds nothing
+between files), so that arithmetic exists once (`serve/lib/percept-stats.py`) and both pages read it from there; the
+meeting recipe follows the same rule, one source (`serve/lib/asr-auto.py --recipe`) rendered per surface.
 
 That pipe is also the only thing on the topology that ever holds a request *and* its answer, which is why the
 Monitor's per-request body capture hangs off it: `GATEWAY_CAPTURE=<bytes>` plus the request header

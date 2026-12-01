@@ -109,6 +109,9 @@ section.sidecars{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
    half the row empty -- which on this page reads as a serve missing, not as a row that holds two things. The
    floor is wider than the sidecars' because both gate cards carry a sparkline and a 24-character slot line each. */
 section.gate{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
+/* The perception row holds one card today (the layer is one ledger, not one card per serve), so at 4-up it would
+   leave three empty cells -- which on this page reads as a serve missing, not as a row that holds one thing. */
+section.perception{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
 
 /* The full account, opened from a short link's badge. It is a pinned block of real text (selectable, copyable)
    rather than a table, because the person who opens it is about to paste it somewhere. */

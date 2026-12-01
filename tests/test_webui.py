@@ -1637,6 +1637,42 @@ ck("the payload carries the chassis mapping the page prints (slot, driver name, 
    # prints "unnamed" rather than inventing a driver name for a chain it cannot match.
    and all(m["card"] is None or isinstance(m["card"], str) for m in s["slot_map"]),
    str(s.get("slot_map"))[:200])
+# The on-demand perception layer (diarize / asr / tts) owns no port between files, so its live numbers ARE its
+# run ledger, and this payload is the only way the Monitor on the engine's port can show them. What has to stay
+# true: the summary rides /api/status (the page already polls that), it is aggregated by the same module
+# serve/percept-watch.py uses (two aggregations of one file are two claims), and the engine being unreachable
+# does not take it away -- the CPU layer does not depend on the GPU one.
+ck("the payload carries the perception layer's 24 h ledger summary",
+   isinstance(s.get("perception"), dict)
+   and all(k in s["perception"] for k in ("runs_24h", "fail_24h", "per_engine", "escalated_24h",
+                                          "vad_24h", "langs_24h", "journal")),
+   str(s.get("perception"))[:200])
+import tempfile as _tfp
+with _tfp.TemporaryDirectory() as _d:
+    _led = os.path.join(_d, "percept-runs.jsonl")
+    with open(_led, "w", encoding="utf-8") as _fh:
+        _fh.write(json.dumps({"ts": time.time(), "task": "asr", "rc": 0, "rt": 2.0, "audio_s": 10.0,
+                              "wall_s": 5.0, "engine": "auto", "engine_final": "aed", "escalated": 1,
+                              "vad": "0", "langs": "yue"}) + "\n")
+    _keepj = W.PERCEPT_JOURNAL
+    W.PERCEPT_JOURNAL = _led
+    try:
+        _pv = W.perception_view()
+    finally:
+        W.PERCEPT_JOURNAL = _keepj
+    ck("and it reads THAT ledger: the engine that answered, the escalation, the VAD choice, the tags",
+       _pv["runs_24h"] == 1 and _pv["per_engine"]["aed"]["runs"] == 1
+       and _pv["escalated_24h"] == 1 and _pv["vad_24h"] == {"0": 1}
+       and list(_pv["langs_24h"]) == [("yue", 1)],      # Counter.most_common gives tuples; JSON gives lists
+       str(_pv)[:220])
+    W.PERCEPT_JOURNAL = os.path.join(_d, "never-written.jsonl")
+    try:
+        _p0 = W.perception_view()
+    finally:
+        W.PERCEPT_JOURNAL = _keepj
+    ck("a box that has never run the layer gets zero and a path, not a card of dashes",
+       _p0["runs_24h"] == 0 and "stats_error" not in _p0 and _p0["journal"].endswith("never-written.jsonl"),
+       str(_p0)[:200])
 # Per-card history, so a card's busy% and VRAM are waveforms like everything else. Two things the test
 # insists on: the ring is capped (a page open for a day must not grow the payload), and a card that refuses
 # to answer (the fixture's card5, standing in for EBUSY on a live box) is a null in the ring, not a 0 --

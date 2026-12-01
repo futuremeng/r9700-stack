@@ -206,3 +206,10 @@ for f in ("serve/sidecars.sh", "serve/embed.sh", "serve/embed-watch.sh", "serve/
 
 print("FAIL" if fail else "all checks passed")
 sys.exit(1 if fail else 0)
+
+# STATUS is a shell string, but its two measured sentences are not: both come out of serve/lib/asr-auto.py. A
+# copied sentence in the shell is how STATUS, the Monitor and the docs become three claims that drift.
+_sh = open(os.path.join(ROOT, "serve", "sidecars.sh"), encoding="utf-8").read()
+ck("STATUS asks asr-auto.py for the scenario recommendation and the meeting recipe rather than carrying its own",
+   'asr-auto.py --recommend' in _sh and 'asr-auto.py --recipe' in _sh
+   and "cluster-threshold=0.9" not in _sh, _sh[-400:])

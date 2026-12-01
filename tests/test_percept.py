@@ -267,11 +267,63 @@ with tempfile.TemporaryDirectory() as td:
     gone = run("asr", env={"ASR_ENGINE": "firered", "ASR_MODEL": str(td / "nope.onnx")}).stdout
     ck("a missing accuracy model is printed, not skipped", "missing:" in gone and "nope.onnx" in gone, gone[-200:])
 
+    print("--- the ledger arithmetic is one file, and both pages read it")
+    import importlib.util as _ilu
+    spec2 = _ilu.spec_from_file_location("pstats", os.path.join(ROOT, "serve", "lib", "percept-stats.py"))
+    ps = _ilu.module_from_spec(spec2)
+    spec2.loader.exec_module(ps)
+    now = 1_800_000_000
+    rows = [
+        {"ts": now - 60, "task": "asr", "rc": 0, "rt": 1.4, "audio_s": 30.0, "wall_s": 21.0,
+         "engine": "auto", "engine_final": "aed", "escalated": 1, "vad": "0", "langs": "yue"},
+        {"ts": now - 120, "task": "asr", "rc": 0, "rt": 5.0, "audio_s": 10.0, "wall_s": 2.0,
+         "engine": "sensevoice", "engine_final": "sensevoice", "escalated": 0, "vad": "1", "langs": "zh"},
+        {"ts": now - 180, "task": "asr", "rc": 1, "rt": 0.2, "audio_s": 5.0, "wall_s": 25.0,
+         "engine": "sensevoice", "engine_final": "sensevoice", "escalated": 0, "vad": "0", "langs": "yue"},
+        {"ts": now - 200, "task": "diarize", "rc": 0, "rt": 9.0, "audio_s": 90.0, "wall_s": 10.0},
+        {"ts": now - 90000, "task": "asr", "rc": 0, "rt": 3.0},          # outside the 24 h window
+        {"ts": now - 300, "task": "asr", "rc": 0, "rt": 2.0, "audio_s": 4.0, "wall_s": 2.0},  # predates the fields
+    ]
+    sumy = ps.summarize(rows, now)
+    ck("24 h counts and failures are over the window, not the whole ledger",
+       sumy["runs_total"] == 6 and sumy["runs_24h"] == 5 and sumy["fail_24h"] == 1, sumy)
+    ck("per-engine is ASR only, and counts the engine that ANSWERED",
+       sumy["per_engine"]["aed"]["runs"] == 1 and sumy["per_engine"]["sensevoice"]["runs"] == 2
+       and "diarize" not in sumy["per_engine"], sumy["per_engine"])
+    ck("an auto run is attributed to what answered it, and the escalation is counted",
+       sumy["escalated_24h"] == 1, sumy)
+    ck("audio and wall are summed per engine (the cost column the recommendation is stated in)",
+       abs(sumy["per_engine"]["aed"]["wall_s"] - 21.0) < 1e-6
+       and abs(sumy["per_engine"]["sensevoice"]["audio_s"] - 15.0) < 1e-6, sumy["per_engine"])
+    ck("a row that predates the fields says unknown in the DATA and gets labelled per page",
+       sumy["per_engine"].get("unknown", {}).get("runs") == 1
+       and sumy["engine_field_rows_24h"] == 3,          # 4 asr rows in the window, one of them predates the fields
+       sumy["per_engine"].keys())
+    ck("the VAD split and the recognizer's own tags both make it to the summary",
+       sumy["vad_24h"] == {"0": 2, "1": 1, "?": 1} and sumy["langs_24h"] == [("yue", 2), ("zh", 1)],
+       (sumy["vad_24h"], sumy["langs_24h"]))
+    line = ps.engline(sumy)
+    ck("the Chinese surface labels the unknown row in Chinese, while the data key stays Latin",
+       "未记录（旧行）" in line and "unknown" not in line, line[:200])
+    ck("a truncated ledger line costs one row, not the ledger (the launcher appends with >>)",
+       ps.read_journal(os.path.join(td, "nope.jsonl")) == [], "missing file must read as empty")
+    with open(os.path.join(td, "led.jsonl"), "w", encoding="utf-8") as fh:
+        fh.write('{"ts": 1, "task": "asr", "rc": 0, "rt": 1}\n{"ts": 2, "task": "asr", "rc": 0, "rt": 2, "audio')
+    ck("a half-written last row is skipped, and the good rows before it survive",
+       len(ps.read_journal(os.path.join(td, "led.jsonl"))) == 1, ps.read_journal(os.path.join(td, "led.jsonl")))
+
     print("--- the auto rule is a file with a table in it, not a hunch inside a shell script")
     import importlib.util
     spec = importlib.util.spec_from_file_location("asr_auto", os.path.join(ROOT, "serve", "lib", "asr-auto.py"))
     aa = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(aa)
+    ck("the meeting recipe is a constant in the same one-source file, and it names the two silent flags",
+       "cluster-threshold=0.9" in aa.RECIPE_MEETING and "ASR_ENGINE=aed" in aa.RECIPE_MEETING
+       and "meeting-record.py" in aa.RECIPE_MEETING, aa.RECIPE_MEETING)
+    rp = subprocess.run([sys.executable, os.path.join(ROOT, "serve", "lib", "asr-auto.py"), "--recipe"],
+                        capture_output=True, text=True)
+    ck("and a shell surface can ask for it the same way it asks for the recommendation",
+       rp.returncode == 0 and rp.stdout.strip() == aa.RECIPE_MEETING, rp.stdout[:200])
     for tags, want in (("<|zh|>", ""), ("<|en|>", ""), ("<|ja|>", ""), ("<|ko|>", ""), ("<|yue|>", "aed"),
                        ("<|zh-outofdomain|>", "aed"), ("", ""), ("<|yue|>,<|zh|>", "aed")):
         ck("rule: %r -> %r" % (tags, want), aa.decide(tags) == want, aa.decide(tags))

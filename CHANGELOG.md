@@ -1,5 +1,43 @@
 # Changelog
 
+## the perception layer gets a live surface on the Monitor, and the ledger arithmetic stays one file
+
+Asked whether the meeting/retrieval runs have real-time metrics, the honest answer was *yes, on `:8094`, and they are
+all `rt`* — the engine-port Monitor had nothing for this layer at all, and the layer is on demand, so there is no port
+to poll between files. What was missing was not a rate; it was the three measured facts that were being acted on. The
+ledger cards now carry them:
+
+```
+24 h per engine:   sensevoice 18 (rt 2.6x, 131 s audio / 19 s wall, 3 fails) - firered 1 - not recorded 4
+auto escalated:    0 in 24 h        VAD taken: decoded directly 2 / through VAD 0        tags: yue x2
+```
+
+- **per engine, counting the engine that ANSWERED** (7-25 CER points per accent group between the profiles, so "which
+  one is answering" is not a detail); **`auto` escalations**, which is a cost readout — measured on this box the rule
+  fires on everything, so a rising count is the bug rather than the feature; **the VAD choice** (40 CER points on
+  meeting slices); and the recognizer's own language tags, which were the diagnosis for the far-field speaker. A row
+  that predates those fields renders as `not recorded` / `未记录（旧行）` instead of `?`.
+- **The arithmetic moves to `serve/lib/percept-stats.py`** and both surfaces read it from there: the layer's own page
+  (`:8094`) and a new perception card on the Monitor on the engine's port (`:8181`). That card rides `GET /api/status`
+  — the payload the page already polls, so no new endpoint and no extra poll — and it keeps answering when the engine
+  is unreachable, because the CPU layer does not depend on the GPU one. Its link is built from the port map
+  (`PERCEPT_PAGE`, from `PERCEPT_WATCH`), never guessed. Extracting the shared module made the truncation case
+  explicit: the launcher appends with `>>`, so a half-written last line is expected, and the reader skips that line
+  rather than losing the ledger.
+- **the meeting recipe gets the same one-source shape as the recommendation**: `asr-auto.py --recipe` (the constant
+  names `DIAR_EXTRA=--clustering.cluster-threshold=0.9` and `ASR_ENGINE=aed`), printed by `sidecars.sh STATUS` and by
+  the page, so forgetting either flag stops being silent.
+- Two things the tests caught on the way, both worth keeping as rules: the Monitor's web assets are **Latin-only** —
+  the body font ships a Latin subset, so a CJK string in `monitor.js`/`monitor.html` draws a missing-glyph box (the
+  glyph check flagged 90 code points at once). The shared module therefore keeps the *data* value language-neutral
+  (`"unknown"`) and each surface labels it in its own language. And a one-card row inside a fixed 4-up grid reads as
+  three missing serves, so that row is sized by its contents in CSS.
+- Tests pin the arithmetic (per-engine counts, escalation attributed to what answered, the unknown-row case, a
+  truncated line costing one row and not the ledger, the Chinese surface labelling while the data key stays Latin) and
+  the direction of the wiring (STATUS asks `asr-auto.py`; it does not carry a copied sentence). `serve/webui.py`'s
+  payload gains the summary, checked against a synthetic ledger and against a box that has never run the layer.
+
+
 ## the cut bars go from nearly-no-op to the default, because both ASR profiles measured the same direction and neither regressed
 
 The previous entry introduced the silence cuts with strict bars and reported honestly that they barely fired: on a

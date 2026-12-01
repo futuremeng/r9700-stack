@@ -1020,6 +1020,44 @@ def _epoch(stamp):
 ALERT_DEFAULT = str(Path(__file__).resolve().parent.parent / ".r9700-state" / "ALERT.json")
 NOTIFY_DEFAULT = str(Path(__file__).resolve().parent.parent / ".r9700-state" / "notify.json")
 NOTIFY_LAST_DEFAULT = str(Path(__file__).resolve().parent.parent / ".r9700-state" / "notify-last.json")
+# The perception layer (serve/percept.sh) is on demand and publishes no port, so its live numbers are its run
+# ledger. The Monitor on the engine's port reads the ledger itself rather than fanning out to a page it does not
+# own -- and it reads it through the SAME aggregation serve/percept-watch.py uses, because two aggregations of
+# one file are two claims. PERCEPT_JOURNAL moves the file; PERCEPT_PAGE is the link target for the page that
+# does own that ledger (serve/percept-watch.py, on PERCEPT_WATCH in the port map).
+PERCEPT_JOURNAL = os.environ.get("PERCEPT_JOURNAL",
+                                 str(Path(__file__).resolve().parent.parent
+                                     / ".r9700-state" / "percept-runs.jsonl"))
+PERCEPT_PAGE = os.environ.get("PERCEPT_PAGE", "").strip()
+
+
+def _load_percept_stats():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "percept_stats", Path(__file__).resolve().parent / "lib" / "percept-stats.py")
+    if spec is None:
+        return None
+    m = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(m)
+        return m
+    except Exception:                                             # noqa: BLE001 -- a page degrades, it does not die
+        return None
+
+
+PERCEPT_STATS = _load_percept_stats()
+
+
+def perception_view(now=None):
+    """The perception layer's ledger, summarized for the Monitor. Empty-with-a-reason beats a card of em-dashes:
+    a missing ledger means this box has never run the layer, and the page should be able to say that."""
+    if PERCEPT_STATS is None:
+        return {"stats_error": "serve/lib/percept-stats.py did not load", "journal": PERCEPT_JOURNAL,
+                "page": PERCEPT_PAGE or None}
+    view = PERCEPT_STATS.summarize(PERCEPT_STATS.read_journal(PERCEPT_JOURNAL, 200), now)
+    view["journal"] = PERCEPT_JOURNAL
+    view["page"] = PERCEPT_PAGE or None
+    return view
 
 # The webhook's wire format is not reimplemented here: setup.py raises the alert and this process configures and
 # tests the channel, and two implementations of one POST is how an alert ends up silently refused by the robot's
@@ -3081,6 +3119,11 @@ class Hub:
                     # The card-level hardware claim, and why there is none if the file could not be read. Kept out
                     # of the fault COUNT on purpose: the count says how often, the alert says when "restart it
                     # again" stopped being the answer.
+                    # The on-demand perception layer: which ASR profile answered in the last 24 h, how often auto
+                    # paid twice, which way the VAD rule went. It rides /api/status rather than a new endpoint
+                    # because the page already polls this one every tick, and because it must keep answering when
+                    # the engine itself is down -- the CPU layer does not depend on the GPU one.
+                    payload["perception"] = perception_view()
                     payload["alert"] = self.alert
                     payload["alert_error"] = self.alert_error
                     # Whether that claim has a CHANNEL, and whether the channel has ever delivered. Masked -- host,
@@ -3104,6 +3147,7 @@ class Hub:
                     self.key_needed = e.code == 401                 # a keyed serve answers 401 to our GETs
                 with self.lock:
                     self.status = dict(self.status, reachable=False, at=time.time(),
+                                       perception=perception_view(),
                                        upstream=self.cfg["upstream"], error=str(e)[:300],
                                        key_needed=self.key_needed or bool(self.cfg["key"]),
                                        gpus=self.gpus, gpus_history=list(self.gpuhist),

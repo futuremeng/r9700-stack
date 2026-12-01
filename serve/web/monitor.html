@@ -189,6 +189,26 @@ sidecar has only been up a few minutes - the label says what was averaged.">1 h<
     </div>
   </section>
 
+  <!-- The perception layer (diarize / asr / tts) is on demand: nothing resident between files, so there is no
+       port to poll and its live numbers ARE its run ledger. It rides /api/status -- the payload this page already
+       polls -- rather than a new endpoint, and it keeps answering when the engine itself is unreachable, because
+       the CPU layer does not depend on the GPU one. The card exists because three measured facts were otherwise
+       invisible here: which ASR profile answered, how often ASR_ENGINE=auto paid for a second decode, and which
+       way the VAD rule went. Those are worth 7-25 CER points per accent group, two decodes, and 40 CER points
+       respectively (serve/cpu-sidecars.md). Full page with inventory and guards: PERCEPT_WATCH.
+       Latin-only strings, like every other web asset: the body font ships a Latin subset and the glyph check in
+       tests/test_webui.py is what keeps that true. -->
+  <section class="grid grid--4 perception scr-now" id="perception" hidden>
+    <div class="card" id="percept-card">
+      <div class="label"><span class="dot" id="percept-dot"></span><span id="percept-name">Perception</span> · CPU, on demand
+        <a class="small" id="percept-link" href="#" hidden>live page</a></div>
+      <div class="value" id="percept-day">—<span class="unit">runs / 24 h</span></div>
+      <div class="small slot slot--lead" id="percept-last">—</div>
+      <div class="small slot" id="percept-engine">—</div>
+      <div class="small slot" id="percept-cost">—</div>
+    </div>
+  </section>
+
   <!-- Four rate cards, three SLOT lines each. A slot is a fixed line that never wraps: it ellipsizes and puts
        its full text in the title. That is deliberate. These lines carry numbers whose WIDTH changes every poll
        (13 tok/s, then 5,417 tok/s, then 13.6k), and a line that wraps when the number grows taller moves every

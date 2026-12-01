@@ -15,6 +15,7 @@ acceptance in serve/cpu-sidecars.md is stated in exactly those numbers.
 GET /health answers 200 (the gateway's liveness probe), GET /state.json the payload, GET / the page.
 """
 import argparse
+import collections
 import importlib.util
 import json
 import re
@@ -27,6 +28,10 @@ STATE = {"meta": {}}
 
 
 def journal_tail(path, n=200):
+    # one bad line (a reader arriving mid-append) must cost that line, not the whole ledger -- the shared
+    # reader skips it and keeps the rest
+    if STATS is not None:
+        return STATS.read_journal(path, n)
     try:
         lines = Path(path).read_text(errors="replace").splitlines()[-n:]
         return [json.loads(ln) for ln in lines if ln.strip()]
@@ -125,6 +130,24 @@ def _load_asr_auto():
 
 ASR_AUTO = _load_asr_auto()
 
+
+def _load_percept_stats():
+    """The ledger arithmetic lives in one file (serve/lib/percept-stats.py) because serve/webui.py aggregates the
+    same rows for the Monitor on the engine's port -- two aggregations are two claims."""
+    spec = importlib.util.spec_from_file_location("percept_stats",
+                                                  Path(__file__).resolve().parent / "lib" / "percept-stats.py")
+    if spec is None:
+        return None
+    m = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(m)
+        return m
+    except Exception:
+        return None
+
+
+STATS = _load_percept_stats()
+
 TASK_FILES = {
     "diarize": (("SEG_MODEL", "segmentation-3.0.onnx"), ("SPK_MODEL", "campplus.onnx")),
     "asr": (("ASR_MODEL", "sense-voice-zh-en-ja-ko-yue-int8/model.int8.onnx"),
@@ -211,22 +234,17 @@ def inventory(meta):
 
 def state_json():
     runs = journal_tail(STATE["journal"])
-    now = time.time()
-    day = [r for r in runs if now - r.get("ts", 0) < 86400]
-    ok = [r for r in day if r.get("rc") == 0]
-    rts = [r["rt"] for r in ok if isinstance(r.get("rt"), (int, float)) and r["rt"]]
-    per_task = {}
-    for r in ok:
-        t = r.get("task") or "?"
-        e = per_task.setdefault(t, {"last_rt": None, "runs_24h": 0})
-        e["runs_24h"] += 1
-        if isinstance(r.get("rt"), (int, float)) and r["rt"]:
-            e["last_rt"] = r["rt"]          # the ledger is append-only, so the last one wins
-    return {"runs_total": len(runs), "runs_24h": len(day), "fail_24h": len(day) - len(ok), "per_task": per_task,
-            "last": runs[-1] if runs else None,
-            "rt_last": (runs[-1].get("rt") if runs else None),
-            "rt_mean_24h": (sum(rts) / len(rts)) if rts else None,
-            "host": read_host(), "meta": STATE["meta"], "inventory": inventory(STATE["meta"])}
+    if STATS is None:                       # a page that cannot load its own stats module says so, loudly
+        s = {"runs_total": len(runs), "runs_24h": 0, "fail_24h": 0, "per_task": {}, "per_engine": {},
+             "escalated_24h": 0, "vad_24h": {}, "langs_24h": [], "engine_field_rows_24h": 0,
+             "last": runs[-1] if runs else None, "rt_last": None, "rt_mean_24h": None,
+             "stats_error": "serve/lib/percept-stats.py did not load"}
+    else:
+        s = STATS.summarize(runs)
+    s["host"] = read_host()
+    s["meta"] = STATE["meta"]
+    s["inventory"] = inventory(STATE["meta"])
+    return s
 
 
 def card(title, body, cls=""):
@@ -245,9 +263,14 @@ def html():
                 f'{time.strftime("%m-%d %H:%M", time.localtime(last["ts"]))} · {last.get("task")} · '
                 f'audio {f(last.get("audio_s"))}s in {f(last.get("wall_s"))}s · <b class="{"g" if last.get("rc") == 0 else "r"}">'
                 f'rt {f(last.get("rt"), 1)}× · rc {last.get("rc")}</b>')
+    # Precomputed: which profile answered in the last 24 h, how often auto escalated, and which way the VAD
+    # auto rule actually went -- all three were measured facts, and all three were invisible on this page until
+    # the ledger grew the fields. The sentence is built by the shared stats module, not here.
+    engline = STATS.engline(s, f) if STATS is not None else "台账统计不可用"
     runs_c = card("运行台账（CLI 形态：这里就是指标源）",
                   f"<p>最近运行 {lastline}<br>距上次 {age}<br>"
                   f"24 h：{s['runs_24h']} 次，失败 {s['fail_24h']}，rt 均值 {f(s['rt_mean_24h'], 1)}×<br>"
+                  f"{engline}<br>"
                   f"<small>台账 = .r9700-state/percept-runs.jsonl（percept.sh 每次运行一行）。rt < 1× 先查 §4 的线程/绑核；"
                   f"两个已知声音并成一个说话人是聚类阈值问题，不是管道坏了 —— 先试 num_clusters=2。</small></p>",
                   "" if s["runs_24h"] else "y")
@@ -269,14 +292,18 @@ def html():
         e = per.get(t)
         bit += f" ｜ 最近 rt {f(e['last_rt'], 1)}×（24 h {e['runs_24h']} 次）" if e else " ｜ 本机未跑过"
         parts.append(bit)
+    # the aed pair is what `auto` escalates into and what the meeting recipe asks for, so its absence is a
+    # capability the box lacks, not a broken task -- and its presence must not be reported as a gap either
+    # (the first attempt had this condition inverted and printed the warning on a box that had the model)
+    aed_grp = inv['tasks'].get('asr-aed?')
+    aed_ok = bool(aed_grp) and not aed_grp['missing']
     home = inv["sherpa_home"]
     inv_c = card("运行时与模型（launcher 守卫的现场版）",
                  f"<p>binary <b>{inv['binary'] or '未找到'}</b>"
                  f"{'' if not home else ' （SHERPA_HOME ' + home + '/bin，每个任务各取自己的可执行文件）'}<br>"
                  + "<br>".join(parts) + "<br>"
-                 + (f"<b>{ASR_AUTO.RECOMMEND_LONG}</b>"
-                    + ("" if not inv['tasks'].get('asr-aed?') or inv['tasks']['asr-aed?']['missing']
-                       else "　<b class='y'>本机缺 aed：auto 不会升级，会议/方言档不可用</b>") + "<br>")
+                 + (f"<b>{ASR_AUTO.RECOMMEND_LONG}</b><br><b>{ASR_AUTO.RECIPE_MEETING}</b>"
+                    + ("" if aed_ok else "　<b class='y'>本机缺 aed：auto 不会升级，会议/方言档不可用</b>") + "<br>")
                  if ASR_AUTO else ""
                  + "<br>"
                  f"绑核（按任务）{inv['cores']['map'] or inv['cores']['range']}｜ MEM_FLOOR 现况 {refuse} "
