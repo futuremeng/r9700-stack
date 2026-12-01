@@ -135,6 +135,15 @@ def main():
     ap.add_argument("--min-segment", type=float, default=1.0)
     ap.add_argument("--max-segment", type=float, default=20.0,
                     help="cut the diarizer's turn-length segments at their own silence (0 disables)")
+    # The silence bars are env-tunable because their sensitivity on real audio is the interesting number: the
+    # shipped pair is deliberately strict (it refuses to cut noise), and on a 39-minute far-field meeting it
+    # finds a cut in 1 of the 24 segments over 20 s. Loosening to -15 dB / -30 dBFS finds 39 cuts in 21 of 24.
+    ap.add_argument("--split-drop-db", type=float, default=float(os.environ.get("SPLIT_DROP_DB", 25.0)),
+                    help="silence must sit this many dB under the segment's loudest frame (SPLIT_DROP_DB)")
+    ap.add_argument("--split-floor-db", type=float, default=float(os.environ.get("SPLIT_FLOOR_DB", -40.0)),
+                    help="and below this absolute level (SPLIT_FLOOR_DB)")
+    ap.add_argument("--split-gap", type=float, default=float(os.environ.get("SPLIT_GAP_S", 0.35)),
+                    help="and last this long in seconds (SPLIT_GAP_S)")
     ap.add_argument("--out-prefix", default=None)
     ap.add_argument("--log-dir", default=str(pathlib.Path.home() / "logs" / "meeting-e2e"))
     args = ap.parse_args()
@@ -151,22 +160,30 @@ def main():
     w.close()
     rows = parse_diar(args.diar)
     kept = [r for r in rows if r[1] - r[0] >= args.min_segment]
+    split_n = 0
     if args.max_segment > 0:
-        split = []
-        for a, b, spk in kept:
-            if b - a > args.max_segment:
-                for c in split_points(wav, a, b, rate, args.max_segment):
-                    split.append((a, b, spk, c))
-        for a, b, spk, c in split:
-            kept.remove((a, b, spk))
-            kept.append((a, a + c, spk))
-            kept.append((a + c, b, spk))
-        kept.sort()
+        out = []
+        for a0, b0, spk in kept:
+            cuts = []
+            if b0 - a0 > args.max_segment:
+                cuts = split_points(wav, a0, b0, rate, args.max_segment, gap=args.split_gap,
+                                    floor_db=args.split_floor_db, drop_db=args.split_drop_db)
+            if not cuts:
+                out.append((a0, b0, spk))
+                continue
+            split_n += 1
+            edges = [a0] + [a0 + c for c in cuts] + [b0]
+            out.extend((x, y, spk) for x, y in zip(edges, edges[1:]))
+        kept = sorted(out)
     lens = sorted(b - a for a, b, _ in kept)
     print("segments: %d answered by the diarizer, %d kept (>= %.1f s, cut at silence above %.0f s), "
-          "%.1f s of audio -- median %.1f s, 90th %.1f s, longest %.1f s"
+          "%.1f s of audio -- median %.1f s, 90th %.1f s, longest %.1f s (%d segment(s) cut at silence: "
+          "%s dB under the loudest frame and under %s dBFS)"
           % (len(rows), len(kept), args.min_segment, args.max_segment, sum(lens),
-             lens[len(lens) // 2], lens[int(0.9 * len(lens))], lens[-1]))
+             # (the segment-count line below reports how many cuts actually happened)
+             lens[len(lens) // 2], lens[int(0.9 * len(lens))], lens[-1],
+             split_n,
+             args.split_drop_db, args.split_floor_db))
 
     rec, asr_wall, empty = [], 0.0, 0
     for i, (a, b, spk) in enumerate(kept):

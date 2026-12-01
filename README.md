@@ -591,6 +591,12 @@ STATUS and the Monitor page): `sensevoice` for clean/near-field speech, **`aed` 
 own language tag — was built, measured, and is **not** recommended: this SenseVoice build tags 80/80 real utterances (clean
 Mandarin included) and 2/2 synthetic clips `yue`, so the rule fires on everything and costs both decodes (434.7 s vs 347.9 s for
 `aed`, same 7.4 % CER). It stays as a diagnostic; the plan line, the journal and the recommendation all say so.
+Segment granularity got measured too, and the honest headline is that the fix barely fires: the diarizer's segments are turns, not
+sentences (longest 81 s), so `tools/meeting-record.py` cuts them at their own silence — but the shipped bars find **1 cut in
+the 24 segments over 20 s** on a far-field meeting, because such a room never goes quiet. Letting them fire
+(`SPLIT_DROP_DB=15 SPLIT_FLOOR_DB=-30`) drops the longest line to 25.2 s and halves the timestamp error (median 0.5 → 0.2 s,
+worst 8.5 → 4.5 s), reach at ±2 s 70.0 → 72.5 %, at ~10 % more wake; it is documented as a recipe rather than a default,
+because a looser bar is also a bar that can cut a word.
 Forced alignment stays parked and says why: sherpa's aligner is GMM/MFA with lexicons that do not cover
 Chinese, and the model that would do it has no CPU runtime here yet.
 

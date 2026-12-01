@@ -1,5 +1,38 @@
 # Changelog
 
+## segment granularity, measured: the cuts exist, the shipped bars almost never fire, and letting them fire halves the timestamp error
+
+The diarizer's segments are turns, not sentences — at `cluster-threshold=0.9` the longest was 81 seconds and 15 of 270
+record lines were over 30 s. That costs the record twice: one recognition over 81 s of far-field audio returned nothing
+(3 of 269 segments), and a retrieval hit inside an 81-second line pins a listener to a minute-wide window instead of a
+sentence. `tools/meeting-record.py` now cuts long segments at their own silence (20 ms frames; silence must be ≥ 0.35 s,
+at least 25 dB under the segment's loudest frame **and** under −40 dBFS; no cut may create a stub shorter than half the
+cap; `--max-segment`, `--split-drop-db`, `--split-floor-db`, `--split-gap`). Measured on the same meeting, same
+diarization, same 40 probes:
+
+| cut policy | lines | longest line | reach ±5 s | reach ±2 s | boundary error (median / worst) | ASR wall |
+|---|---:|---:|---:|---:|---:|---:|
+| no cuts | 269 | 81.0 s | 77.5 % | 70.0 % | 0.5 / 8.5 s | 354.7 s |
+| shipped bars (−25 dB, −40 dBFS) | 270 | **81.0 s** | 77.5 % | — | 0.5 / 8.5 s | 321.6 s |
+| `SPLIT_DROP_DB=15 SPLIT_FLOOR_DB=-30` | 308 | **25.2 s** | 80.0 % | **72.5 %** | **0.2 / 4.5 s** | 354.3 s |
+
+The middle row is the honest headline: **the shipped thresholds find 1 cut in the 24 segments over 20 s**, because a
+far-field meeting does not go quiet. Its ±1-probe differences are inside the noise of a 40-probe sample and are
+reported as unresolved. The last row is not noise: longest line 81 → 25 s, boundary error halves (median 0.5 → 0.2 s,
+worst 8.5 → 4.5 s), strict-tolerance reach 70.0 → 72.5 %, nothing worse, ~10 % more wake, 11 % more text recovered.
+The sensitivity is measured rather than guessed: −20 dB/−34 dBFS finds 15 cuts in 10 segments, −15 dB/−30 dBFS finds 39
+in 21, −10 dB/−26 dBFS finds 41 in all 24. The looser pair is documented as the recipe for tighter timestamps and left
+off by default, because a looser bar is a bar that can cut a word and one meeting is one meeting.
+
+Nine new checks pin the splitter's arithmetic, and one of them caught a real bug: the silence test was
+`max(relative, absolute)`, which asks for neither — a frame passed if it was under whichever bar was higher — so a
+track with a noise floor would have been chopped into noise; it takes `min()`. The fixtures now assert both directions
+(a room with a noise floor stays whole; the same file cuts once the floor is lifted above that noise), that cuts land
+inside real silence rather than inside the tone, that no piece comes out under half the cap, and that with three
+silences in 60 s the tool reports the pieces still over the cap instead of inventing a cut. A second bug the first
+real run caught: applying the cuts mutated the segment list it was iterating (`list.remove` on a segment that had
+already produced two pieces), which is why the tool now rebuilds the list from the cut edges.
+
 ## `aed` becomes the profile to ask for in the hard cases, and the auto rule that tried to avoid choosing gets measured
 
 Which ASR profile a caller should request is now stated by scenario, in one file —

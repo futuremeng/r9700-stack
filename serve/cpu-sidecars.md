@@ -336,6 +336,35 @@ What the numbers say, in order of surprise:
 * Nothing about this makes the record publishable: 7845 characters of `sensevoice` text at ~26 % character error is
   a way to *find* what was said, not to quote it.
 
+### Segment granularity: the cuts barely fire on far-field audio unless you let them
+
+The diarizer's segments are turns, not sentences — at `cluster-threshold=0.9` the longest was **81 seconds** and 15 of
+270 lines were over 30 s. That costs the record twice: one recognition over 81 s of far-field audio answered nothing
+(3 of 269 segments), and a retrieval hit inside an 81-second line pins a listener to a minute-wide window instead of a
+sentence. `tools/meeting-record.py` therefore cuts long segments at their own silence (20 ms frames; silence must be
+≥ 0.35 s, at least 25 dB under the segment's loudest frame **and** under −40 dBFS; no cut may create a stub under half
+the cap). Measured on the same meeting, same diarization, same 40 probes:
+
+| cut policy | lines | longest line | reach ±5 s | reach ±2 s | MRR ±2 s | boundary error (median / worst) | ASR wall |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| no cuts | 269 | 81.0 s | 77.5 % | 70.0 % | 0.761 | 0.5 / 8.5 s | 354.7 s |
+| shipped bars (−25 dB, −40 dBFS) | 270 | **81.0 s** | 77.5 % | — | 0.823 | 0.5 / 8.5 s | 321.6 s |
+| `SPLIT_DROP_DB=15 SPLIT_FLOOR_DB=-30` | 308 | **25.2 s** | 80.0 % | **72.5 %** | **0.779** | **0.2 / 4.5 s** | 354.3 s |
+
+Read the middle row first: **the shipped thresholds find one cut in the 24 segments over 20 s.** A 39-minute far-field
+meeting does not go quiet — 0.35 s of silence below both bars is rare in it — so the conservative default is nearly a
+no-op, and the ±1-probe differences in its column are inside the noise of a 40-probe sample and are reported as
+unresolved, not as gain.
+
+What is *not* noise is the last row's timestamp precision: the longest line drops from 81 s to 25 s, and the boundary
+error of a found sentence halves (median 0.5 → 0.2 s, worst 8.5 → 4.5 s), with reach at the strict ±2 s tolerance up
+70.0 → 72.5 % and no metric worse than before, for ~10 % more wake cost (308 decodes instead of 269) and 11 % more text
+recovered. Loosening the bars is exactly the knob `--split-drop-db` / `--split-floor-db` (or `SPLIT_DROP_DB` /
+`SPLIT_FLOOR_DB`) exist for; the sensitivity is measured too — on this meeting the shipped pair finds 1 cut, −20 dB /
+−34 dBFS finds 15 cuts in 10 segments, −15 dB / −30 dBFS finds 39 cuts in 21, −10 dB / −26 dBFS finds 41 in all 24.
+It stays off by default because a looser bar is a bar that can cut a word, and one meeting is one meeting; the claim
+this file makes is the measured one, not the plausible one.
+
 ### Diarization: the shipped clustering default is wrong for long recordings
 
 Same meeting, `bash bench/diarize-real.sh`. Reference: 209,470 frames of speech (10 ms grid). The only thing
