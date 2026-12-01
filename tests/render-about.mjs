@@ -359,5 +359,43 @@ if (!NT) {
 const bar = t("error");
 if (bar) { console.log("\nPAGE NOTICE:", bar); bad++; }
 console.log(`\nsections the page wrote into: ${shown.sort().join(" ")}`);
+// --- the perception layer: the family with no port, so the page owes commands, not an endpoint ----------
+// The commands arrive in the payload (serve/lib/percept-usage.py), which is the point -- but a page can still
+// render them wrong, hide a block, or advertise a knob the launcher does not take. These checks run against the
+// launcher's own source, so a flag that stopped existing on the shell side stops appearing here.
+const PER = S && S.perception ? S.perception : null;      // S is the /api/status payload in both modes
+const PER_IDS = ["sh-diar", "sh-asr", "sh-aed", "sh-tts", "sh-meeting", "sh-flags"];
+if (!PER || !(PER.usage || []).length) {
+  if (!$("percept-card").hidden) B("the perception card is on screen with no usage blocks in the payload");
+} else {
+  if ($("percept-card").hidden) B("the payload carries usage blocks but the perception card is hidden");
+  for (const id of PER_IDS) {
+    const shown = t(id), cap = t(`cap-${id}`), copy = cp(id);
+    if (!shown.trim()) B(`${id} rendered empty`);
+    if (!cap.trim()) B(`the caption cap-${id} rendered empty`);
+    if (copy !== shown) B(`the Copy beside ${id} does not carry what is on screen`);
+  }
+  // A knob the launcher does not read must not be offered by the page. The flags block is the one that would
+  // drift: it lists every env name in one place.
+  const launch = readFileSync(path.join(HERE, "..", "serve", "percept.sh"), "utf8");
+  const flags = t("sh-flags");
+  const named = new Set((flags.match(/\b([A-Z][A-Z_]{2,})=/g) || []).map((x) => x.slice(0, -1)));
+  const missing = [...named].filter((k) => !new RegExp("\\b" + k + "\\b").test(launch));
+  if (missing.length) B(`the flags block offers knobs serve/percept.sh does not read: ${missing.join(" ")}`);
+  // the meeting block must paste the ASR row the recipe recommends, and never the light one
+  const meet = t("sh-meeting");
+  if (!/--asr-engine aed/.test(meet)) B("the meeting block does not ask for the aed row the recipe measured");
+  if (!/cluster-threshold=0\.9/.test(meet)) B("the meeting block omits the clustering threshold the meeting needs");
+  // an absent model group is stated inside its own block, not hidden
+  for (const g of (PER.summary || {}).missing || []) {
+    const id = g === "asr-aed" ? "sh-aed" : (g === "asr" ? "sh-aed" : null);
+    const blk = id ? t(id) : "";
+    if (id && !/NOT on this box/.test(blk)) B(`${g} is absent from this box, but ${id} does not say so`);
+  }
+  const fp = $("facts-percept").innerHTML;
+  if (PER.journal && !fp.includes(PER.journal)) B("facts-percept does not show the ledger path the payload names");
+  if ((PER.summary || {}).model_dir && !fp.includes(PER.summary.model_dir)) B("facts-percept omits the weights directory");
+}
+
 console.log(bad ? `\nBADs: ${bad}` : "\nrender: ok");
 process.exitCode = bad ? 1 : 0;

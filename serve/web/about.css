@@ -24,12 +24,19 @@ dl.facts{margin-top:16px}
    this has to be re-checked, not assumed; the check in tests/test_webui.py only guarantees every card IS placed,
    not that the numbers still match. */
 .about .c-connect{order:1;grid-column:1/-1}
-.about .c-machine{order:2;grid-column:1/-1}
-.about .c-model{order:3}.about .c-mm{order:4}
-.about .c-config{order:5}.about .c-launch{order:6}.about .c-page{order:7}
+/* The perception card spans for the same reason Connect does: six paste blocks that want the line length (the
+   longest command line is a meeting recipe, and a wrapped `python3 tools/meeting-record.py ...` is a command
+   nobody copies). It goes directly under Connect because both answer "how do I call this thing", and the one
+   cannot answer the other -- the curl blocks are useless for a family that takes no request.
+   The height accounting in the comment above predates this card: it is stale, not re-measured. What IS known is
+   structural -- the card adds one full-width row of six columns, and no pairing below it changes. */
+.about .c-percept{order:2;grid-column:1/-1}
+.about .c-machine{order:3;grid-column:1/-1}
+.about .c-model{order:4}.about .c-mm{order:5}
+.about .c-config{order:6}.about .c-launch{order:7}.about .c-page{order:8}
 # Alerts is a full-width row of its own at the end: it is a two-column form with a status line, and the
 # grid's first screen is for what the box IS, not for how it is wired to a phone.
-.about .c-alert{order:8;grid-column:1/-1}
+.about .c-alert{order:9;grid-column:1/-1}
 
 /* Full width is permission to be wide, not permission to set a 150ch line of prose: the paragraphs in a
    spanning card keep the measure the half-width cards already had. */

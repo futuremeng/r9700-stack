@@ -1,5 +1,37 @@
 # Changelog
 
+## the About page finally says how to call the models that take no request
+
+The About page answers "how do I call this box" for the engine, the embedder and the reranker — three curl blocks,
+a LiteLLM pair, an agent config. The perception layer has no port, so the page had nothing at all about diarize,
+asr, tts, `aed`, or the punctuation pass: a reader who has never run the launcher cannot guess `TASK=asr
+ASR_ENGINE=aed INPUT=clip.wav`, and cannot guess which of the four ASR rows to ask for. Six copy blocks now sit under
+the curl blocks — diarize (with the clustering flag and both measured outcomes), asr default (the VAD rule, `PUNCT=0`),
+the hard-cases row (`aed`, with `firered` and `auto` next to it as the measured losers), TTS, the meeting recipe end
+to end, and one block of every knob — each carrying the measured cost in its own comments (10.3x diarize, CER 7.4 %
+against 15.1 %, 82.5 % reach at ±5 s, 4.4x TTS).
+
+- **`serve/lib/percept-usage.py` holds the commands; `serve/lib/percept-models.py` holds the file table.** Both are
+  read by three surfaces now: the layer's own page (`:8094`), the About page, and the Monitor's perception card.
+  The table moved out of `serve/percept-watch.py` rather than being re-typed, keeping the two rules it learned the
+  hard way (first launcher assignment wins; cores are read from the task's own branch), and the model sizes on the
+  page come from `stat()` so a model fetched after the serve started changes the page instead of making it stale.
+  A group that is absent is stated **inside its own command block** — a command that would refuse, printed without a
+  word, reads as a broken box rather than as a capability this box lacks.
+- `asr-auto.py`'s recipe became **data**: `MEETING_DIAR_EXTRA` / `MEETING_ASR_ENGINE`, from which the Chinese recipe
+  sentence and the Latin command blocks are both built. Two renderings were forced by a font: the web assets ship a
+  Latin subset, so the About page cannot print the Chinese sentence, and its TTS example is a placeholder rather
+  than a Mandarin sentence.
+- Two new kinds of check: `tests/render-about.mjs` now rejects the rendered page if the knobs block advertises a
+  variable `serve/percept.sh` does not read, or if a Copy button carries something other than what is on screen;
+  and `tests/test_webui.py` fails if the page types a command of its own, if a block the module emits has no column
+  or button in the markup, or if any runtime string needs a glyph the subset lacks — the static glyph check cannot
+  see runtime strings, which is exactly how this card could have arrived full of boxes.
+- The About grid gained a full-width row (`section.c-percept`) placed directly under Connect, because both answer
+  "how do I call this thing" and neither answers the other. The height accounting in that stylesheet's comment is
+  now explicitly marked stale rather than quietly restated.
+
+
 ## the perception layer gets a live surface on the Monitor, and the ledger arithmetic stays one file
 
 Asked whether the meeting/retrieval runs have real-time metrics, the honest answer was *yes, on `:8094`, and they are

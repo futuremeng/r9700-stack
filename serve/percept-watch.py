@@ -89,27 +89,6 @@ def online_cpus():
         return
 
 
-def expand(p, meta):
-    """The launcher resolves $MODEL_DIR/$HOME in a shell at run time; the regex over its source sees the
-    literal. Resolve the same two variables so the inventory card stats the file a real run would stat."""
-    if "$" not in str(p):
-        return str(p)
-    home = str(Path.home())
-    md = str(meta.get("MODEL_DIR") or "") or str(Path.home() / "models/percept")
-    out = str(p).replace("$MODEL_DIR", md.replace("$HOME", home)).replace("$HOME", home)
-    # per-task model dirs (ASR_MODEL_DIR, TTS_MODEL_DIR): the launcher nests them, the page has to unfold
-    # them the same way or it would stat a literal "$ASR_MODEL_DIR/..." and report a file that exists as
-    # missing -- the exact class of lie this page exists to avoid.
-    for k in sorted([k for k in meta if k.endswith("_DIR")], key=len, reverse=True):
-        out = out.replace("$" + k, str(meta[k]))
-    # ... and unfold once more, because those values are themselves written as "$MODEL_DIR/...": without a
-    # second pass the page stats a literal "$MODEL_DIR/..." and reports a file that exists as missing.
-    for k in sorted([k for k in meta if k.endswith("_DIR")], key=len, reverse=True):
-        out = out.replace("$" + k, str(meta[k]))
-    out = out.replace("$MODEL_DIR", md).replace("$HOME", home)
-    return out if "$" not in out else out
-
-
 # Per task, the files serve/percept.sh's NEED= list refuses without. Kept here as data because the page
 # must not re-derive them from a shell at run time -- it parses the launcher instead -- and because the
 # L2 tasks (asr, tts) are exactly the ones a missing vocoder breaks silently.
@@ -148,26 +127,25 @@ def _load_percept_stats():
 
 STATS = _load_percept_stats()
 
-TASK_FILES = {
-    "diarize": (("SEG_MODEL", "segmentation-3.0.onnx"), ("SPK_MODEL", "campplus.onnx")),
-    "asr": (("ASR_MODEL", "sense-voice-zh-en-ja-ko-yue-int8/model.int8.onnx"),
-            ("ASR_TOKENS", "sense-voice-zh-en-ja-ko-yue-int8/tokens.txt")),
-    # optional files: the zh accuracy profile and the punctuation pass are flags, not required state -- a
-    # missing one is a capability the box does not have today, never a broken task.
-    "asr?": (("FIRERED_MODEL", "fire-red-asr2-ctc-zh_en-int8/model.int8.onnx"),
-             ("FIRERED_TOKENS", "fire-red-asr2-ctc-zh_en-int8/tokens.txt"),
-             ("PUNCT_MODEL", "punct-ct-transformer-zh-en-vocab272727-int8/model.int8.onnx")),
-    # AED is its own optional group because ASR_ENGINE=auto escalates into it: the page has to be able to say
-    # "auto 会升级" or "auto 不会升级", and lumping it in with the punctuation model hides which part is absent.
-    "asr-aed?": (("ASR_ENCODER", "fire-red-asr2-zh_en-int8/encoder.int8.onnx"),
-                 ("ASR_DECODER", "fire-red-asr2-zh_en-int8/decoder.int8.onnx"),
-                 ("AED_TOKENS", "fire-red-asr2-zh_en-int8/tokens.txt")),
-    "tts": (("TTS_ACOUSTIC", "matcha-icefall-zh-baker/model-steps-3.onnx"),
-            ("TTS_VOCODER", "vocos-22khz-univ.onnx"),
-            ("TTS_TOKENS", "matcha-icefall-zh-baker/tokens.txt"),
-            ("TTS_LEXICON", "matcha-icefall-zh-baker/lexicon.txt")),
-}
 
+def _load_percept_models():
+    """The file table and the launcher-default parse live in one file (serve/lib/percept-models.py): the layer's
+    own page, the About page's call instructions and the Monitor's card all answer "does this box have it", and
+    three copies of that table is three claims about what serve/percept.sh refuses on."""
+    spec = importlib.util.spec_from_file_location("percept_models",
+                                                  Path(__file__).resolve().parent / "lib" / "percept-models.py")
+    if spec is None:
+        return None
+    m = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(m)
+        return m
+    except Exception:
+        return None
+
+
+MODELS = _load_percept_models()
+TASK_FILES = MODELS.TASK_FILES if MODELS else {}
 
 def _by_task(txt):
     """`diarize 48-63 · asr 64-79 ...` back into a dict -- built once in main() from the launcher."""
@@ -177,6 +155,11 @@ def _by_task(txt):
         if k and v:
             out[k] = v
     return out
+
+
+def expand(p, meta):
+    """Delegated to the shared table; the local name stays because inventory() below reads through it."""
+    return MODELS.expand(p, meta) if MODELS else str(p)
 
 
 def inventory(meta):
@@ -200,20 +183,10 @@ def inventory(meta):
             inv[var] = {"path": str(p), "mb": round(p.stat().st_size / 1e6, 1)}
         except OSError:
             inv[var] = {"path": str(p), "mb": None}
-    # per-task inventory: same defaults the launcher falls back to, resolved through expand() the same way
-    inv["tasks"] = {}
-    for task, specs in TASK_FILES.items():
-        rows, mb, miss = [], 0.0, 0
-        for var, default in specs:
-            p = Path(expand(meta.get(var) or (Path(expand(meta.get("MODEL_DIR", ""), meta)) / default), meta))
-            try:
-                sz = p.stat().st_size / 1e6
-                mb += sz
-                rows.append((p.name, round(sz, 1)))
-            except OSError:
-                miss += 1
-                rows.append((p.name, None))
-        inv["tasks"][task] = {"mb": round(mb, 1), "missing": miss, "files": rows}
+    # per-task inventory: the shared table, resolved through the same expand() the launcher's shell would do
+    inv["tasks"] = MODELS.model_inventory(meta) if MODELS else {}
+    if not MODELS:
+        inv["models_error"] = "serve/lib/percept-models.py did not load"
     onl = set(online_cpus())
     pinned = list(cpus_in(meta.get("CORES", "48-63")))
     # None (rendered "-") where /sys has no online list -- a dev box -- rather than claiming every
@@ -384,44 +357,11 @@ def main():
     STATE["journal"] = a.journal or str(here.parent / ".r9700-state" / "percept-runs.jsonl")
     src = Path(a.launcher) if a.launcher else here / "percept.sh"
     try:
-        meta = {}
-        for k, v in re.findall(r"\$\{([A-Z_]+)(?::-|\?=)([^}]*)\}", src.read_text(errors="replace")):
-            # First assignment wins: the launcher's case block gives several tasks the SAME variable name
-            # (ASR_MODEL_DIR in the sensevoice branch and again in the firered one), and "last wins" made
-            # the page report the default profile's models as missing because it had unfolded the accuracy
-            # profile's directory.
-            if k in meta:
-                continue
-            if k in ("TASK", "CORES", "THREADS", "MEM_FLOOR", "MODEL_DIR", "SHERPA_BIN", "SHERPA_HOME",
-                     "SEG_MODEL", "SPK_MODEL", "JOURNAL", "ASR_MODEL_DIR", "ASR_MODEL", "ASR_TOKENS",
-                     "VAD_MODEL", "TTS_MODEL_DIR", "TTS_ACOUSTIC", "TTS_VOCODER", "TTS_TOKENS",
-                     "TTS_LEXICON", "SID", "OUT"):
-                v = v.strip().strip('"')
-                # THREADS defaults to the nested ${N_ONLINE:-8} form; the regex cannot finish it and the
-                # real number is the online-cpu guard, so render the intent instead of the truncated text.
-                if k == "THREADS" and (not v or "${" in v):
-                    v = "(在线核数)"
-                meta[k] = v
+        # the launcher's own defaults, unfolded by the shared reader (first assignment wins, cores per task)
+        meta = MODELS.launcher_defaults(src) if MODELS else {}
         # resolved at startup from --journal/default and what the server actually tails; the $( ) form in
         # the source would render as an expanded-looking literal in the recipe card.
         meta["JOURNAL"] = STATE["journal"]
-        # CORES now defaults to $DEF_CORES, which the launcher sets per task inside its case block -- the
-        # page reads those too, because "绑核" for this layer is a per-task question (48-63 diarize,
-        # 64-79 asr/tts) and rendering the literal "$DEF_CORES" would be the page inventing a blank.
-        text = src.read_text(errors="replace")
-        by_task = {}
-        for task in ("diarize", "asr", "tts", "align"):
-            # plain search, not one greedy regex: the answer is the first DEF_CORES after THIS task's
-            # label, and a `.*` in between happily walks to the next task's range and reports it.
-            at = re.search(r"^\s+" + task + r"\)\s*$", text, re.M)
-            if not at:
-                continue
-            nxt = re.search(r"\bDEF_CORES=(\S+)", text[at.end():])
-            if nxt:
-                by_task[task] = nxt.group(1)
-        if by_task:
-            meta["CORES_BY_TASK"] = " · ".join(f"{k} {v}" for k, v in by_task.items())
-            meta.setdefault("CORES", by_task.get("diarize", "48-63"))
         STATE["meta"] = meta
     except OSError:
         pass

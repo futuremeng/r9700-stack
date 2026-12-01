@@ -606,7 +606,13 @@ core and memory guards), and the Monitor on the engine's port (`:8181`) now carr
 profile answered in the last 24 h, how many times `ASR_ENGINE=auto` paid for a second decode, which way the VAD rule
 went, and which language the recognizer claimed. The ledger is the layer's only live surface (it holds nothing
 between files), so that arithmetic exists once (`serve/lib/percept-stats.py`) and both pages read it from there; the
-meeting recipe follows the same rule, one source (`serve/lib/asr-auto.py --recipe`) rendered per surface.
+meeting recipe follows the same rule, one source (`serve/lib/asr-auto.py --recipe`) rendered per surface. **The About page now says how to call it too.** The engine, the embedder and the reranker get curl blocks; this
+family has no port, so six copy blocks sit under those: diarize (with the clustering flag and both measured
+outcomes), the default ASR row (the VAD rule, `PUNCT=0`), the hard-cases row (`aed`, with the two measured losers
+`firered` and `auto` beside it), TTS, the whole meeting recipe, and one block of every knob — each with its measured
+cost in the comments. The commands live in `serve/lib/percept-usage.py` and the table of which weights are present in
+`serve/lib/percept-models.py`, read by `:8094`, by About, and by the Monitor's card; a group this box lacks is stated
+inside its own command block.
 
 That pipe is also the only thing on the topology that ever holds a request *and* its answer, which is why the
 Monitor's per-request body capture hangs off it: `GATEWAY_CAPTURE=<bytes>` plus the request header

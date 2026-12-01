@@ -1047,6 +1047,52 @@ def _load_percept_stats():
 
 PERCEPT_STATS = _load_percept_stats()
 
+# The usage strings (serve/lib/percept-usage.py) answer the question the About page used to leave unanswered: the
+# engine, the embedder and the reranker all take curl, and the perception layer takes a launcher. The commands and
+# the measured costs live in that file, so the page cannot drift from them, and they are Latin because the web
+# assets ship a Latin font subset (tests/test_webui.py checks the glyphs the pages emit).
+PERCEPT_USAGE = None
+PERCEPT_SH = Path(__file__).resolve().parent / "percept.sh"
+_PERCEPT_DEF = {"mtime": None, "meta": {}}
+
+
+def _load_percept_usage():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "percept_usage", Path(__file__).resolve().parent / "lib" / "percept-usage.py")
+    if spec is None:
+        return None
+    m = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(m)
+        return m
+    except Exception:                                             # noqa: BLE001
+        return None
+
+
+PERCEPT_USAGE = _load_percept_usage()
+
+
+def percept_defaults():
+    """serve/percept.sh's own defaults, re-read when the launcher changes, with the machine-local file's values
+    laid on top -- the launcher sources that file at run time, and SHERPA_HOME lives there, so a page that read
+    only the launcher's fallbacks would say the runtime is missing on a box that has it."""
+    if PERCEPT_USAGE is None or getattr(PERCEPT_USAGE, "MODELS", None) is None:
+        return {}
+    try:
+        mt = PERCEPT_SH.stat().st_mtime
+    except OSError:
+        mt = None
+    if mt != _PERCEPT_DEF["mtime"] or not _PERCEPT_DEF["meta"]:
+        _PERCEPT_DEF.update(mtime=mt, meta=PERCEPT_USAGE.MODELS.launcher_defaults(PERCEPT_SH))
+    meta = dict(_PERCEPT_DEF["meta"])
+    local = env_file(os.environ.get("LOCAL_ENV")
+                     or str(Path.home() / ".config" / "r9700-stack" / "native.env"))
+    for k in ("SHERPA_HOME", "SHERPA_BIN", "MODEL_DIR", "MEM_FLOOR"):
+        if local["vars"].get(k):
+            meta[k] = local["vars"][k]
+    return meta
+
 
 def perception_view(now=None):
     """The perception layer's ledger, summarized for the Monitor. Empty-with-a-reason beats a card of em-dashes:
@@ -1057,6 +1103,16 @@ def perception_view(now=None):
     view = PERCEPT_STATS.summarize(PERCEPT_STATS.read_journal(PERCEPT_JOURNAL, 200), now)
     view["journal"] = PERCEPT_JOURNAL
     view["page"] = PERCEPT_PAGE or None
+    # The call instructions ride the same payload the About page already fetches. Model sizes come from stat()
+    # through the shared file table, so a model fetched after this serve started changes the page instead of
+    # turning it into a stale claim; a group that is absent is stated inside its own command block, because a
+    # command that would refuse, printed without a word, reads as a broken box rather than a missing capability.
+    if PERCEPT_USAGE is not None and getattr(PERCEPT_USAGE, "MODELS", None) is not None:
+        meta = percept_defaults()
+        inv = PERCEPT_USAGE.MODELS.model_inventory(meta)
+        view["usage"] = [{"id": i, "caption": c, "cmd": t} for i, c, t in PERCEPT_USAGE.blocks(inv)]
+        view["model_rows"] = [{"label": l, "value": v} for l, v in PERCEPT_USAGE.model_rows(inv)]
+        view["summary"] = PERCEPT_USAGE.summary(PERCEPT_JOURNAL, inv, meta)
     return view
 
 # The webhook's wire format is not reimplemented here: setup.py raises the alert and this process configures and

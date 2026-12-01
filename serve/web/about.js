@@ -360,6 +360,47 @@ function render() {
   $("curl-rerank").textContent = curlRerank;
   document.querySelector("[data-copy-target=curl-embed]").dataset.copy = curlEmbed;
   document.querySelector("[data-copy-target=curl-rerank]").dataset.copy = curlRerank;
+  // The perception layer takes a launcher, not a request, so its call instructions arrive as strings in the
+  // payload instead of being written here: the commands, the measured costs and the "this box does not have that
+  // model" notes all come from serve/lib/percept-usage.py, next to the file table that stats which weights exist.
+  // Typing them into this file would make the page a second claim about what serve/percept.sh takes.
+  const per = s.perception || null;
+  const pblk = (id) => (per && (per.usage || []).find((x) => x.id === id)) || null;
+  const pcmd = (id) => { const b = pblk(id); return b ? b.cmd : ""; };
+  const pcap = (id) => { const b = pblk(id); return b ? b.caption : ""; };
+  col("percept-card", !!(per && (per.usage || []).length));
+  // one literal line per target, exactly as the curl buttons above: a wiring built from a loop hides a dead
+  // Copy button from every checker, and a dead button is invisible on screen.
+  $("sh-diar").textContent = pcmd("sh-diar");
+  document.querySelector("[data-copy-target=sh-diar]").dataset.copy = pcmd("sh-diar");
+  text("cap-sh-diar", pcap("sh-diar"));
+  $("sh-asr").textContent = pcmd("sh-asr");
+  document.querySelector("[data-copy-target=sh-asr]").dataset.copy = pcmd("sh-asr");
+  text("cap-sh-asr", pcap("sh-asr"));
+  $("sh-aed").textContent = pcmd("sh-aed");
+  document.querySelector("[data-copy-target=sh-aed]").dataset.copy = pcmd("sh-aed");
+  text("cap-sh-aed", pcap("sh-aed"));
+  $("sh-tts").textContent = pcmd("sh-tts");
+  document.querySelector("[data-copy-target=sh-tts]").dataset.copy = pcmd("sh-tts");
+  text("cap-sh-tts", pcap("sh-tts"));
+  $("sh-meeting").textContent = pcmd("sh-meeting");
+  document.querySelector("[data-copy-target=sh-meeting]").dataset.copy = pcmd("sh-meeting");
+  text("cap-sh-meeting", pcap("sh-meeting"));
+  $("sh-flags").textContent = pcmd("sh-flags");
+  document.querySelector("[data-copy-target=sh-flags]").dataset.copy = pcmd("sh-flags");
+  text("cap-sh-flags", pcap("sh-flags"));
+  const psm = (per && per.summary) || {};
+  facts($("facts-percept"), [
+    ["Weights", psm.model_dir || null, true],
+    ["Installed", psm.model_mb_total
+      ? `${psm.model_mb_total.toLocaleString("en-US")} MB in ${(per.model_rows || []).length} groups` : null],
+    ["Absent", psm.missing && psm.missing.length ? psm.missing.join(", ") : "nothing: every group is present"],
+    ["Cores", psm.cores || null],
+    ["Runtime", psm.sherpa_home || null, true],
+  ].concat(((per && per.model_rows) || []).map((r) => [r.label, r.value])).concat([
+    ["Ledger", ((per && per.journal) || psm.journal) || null, true],
+    ["Its own page", (per && per.page) || null, true],
+  ]));
   // LiteLLM in the two shapes people actually use it: a proxy config, and a direct call. The `openai/` prefix is
   // what makes it treat this as an OpenAI-compatible endpoint, and the key is never inlined, only named. Since
   // 2026-11-15 this one port answers three families, so the config lists three deployments -- and the two lines a

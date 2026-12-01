@@ -229,6 +229,59 @@
         The API key is never printed here: if the serve has one, name it in the environment.</p>
     </section>
 
+  <!-- The perception layer (diarize / asr / tts / align) is the one family on this box that takes no request: it
+       is a launcher that pins cores, mmaps its models, refuses when memory is under the floor, and appends one row
+       per run to a ledger. The curl blocks above cannot answer "how do I run the models this box has", which is why
+       this card exists. The commands and the measured costs are NOT typed here: they come from
+       serve/lib/percept-usage.py, beside the file table that knows which weights are present, so the page cannot
+       drift from the launcher. Latin strings only -- the body font ships a Latin subset, and tests/test_webui.py
+       fails the build over a glyph it cannot draw. -->
+  <section class="card c-percept" id="percept-card" hidden>
+    <h2>Perception layer — diarize / asr / tts <span class="small">(CPU, on demand, no port)</span></h2>
+    <p class="small note">Nothing here is an endpoint. <code>serve/percept.sh</code> is the entry point, and every
+      knob is an environment variable. Run the blocks below from the repository root. The costs in the comments are
+      measured on this box; the whole account, including what each measurement cost and what it did not settle, is
+      <code>serve/cpu-sidecars.md</code>.</p>
+    <div class="code-grid">
+      <div class="code-col">
+        <div class="label code-cap" id="cap-sh-diar">Speaker diarization</div>
+        <div class="code-block"><pre class="code" id="sh-diar"></pre>
+          <button class="st-btn st-btn--copy" data-copy-target="sh-diar">Copy</button></div>
+      </div>
+      <div class="code-col">
+        <div class="label code-cap" id="cap-sh-asr">ASR, default profile</div>
+        <div class="code-block"><pre class="code" id="sh-asr"></pre>
+          <button class="st-btn st-btn--copy" data-copy-target="sh-asr">Copy</button></div>
+      </div>
+      <div class="code-col">
+        <div class="label code-cap" id="cap-sh-aed">ASR, the hard-cases profile</div>
+        <div class="code-block"><pre class="code" id="sh-aed"></pre>
+          <button class="st-btn st-btn--copy" data-copy-target="sh-aed">Copy</button></div>
+      </div>
+      <div class="code-col">
+        <div class="label code-cap" id="cap-sh-tts">TTS</div>
+        <div class="code-block"><pre class="code" id="sh-tts"></pre>
+          <button class="st-btn st-btn--copy" data-copy-target="sh-tts">Copy</button></div>
+      </div>
+      <div class="code-col">
+        <div class="label code-cap" id="cap-sh-meeting">A meeting, as a searchable record</div>
+        <div class="code-block"><pre class="code" id="sh-meeting"></pre>
+          <button class="st-btn st-btn--copy" data-copy-target="sh-meeting">Copy</button></div>
+      </div>
+      <div class="code-col">
+        <div class="label code-cap" id="cap-sh-flags">Knobs and guards</div>
+        <div class="code-block"><pre class="code" id="sh-flags"></pre>
+          <button class="st-btn st-btn--copy" data-copy-target="sh-flags">Copy</button></div>
+      </div>
+    </div>
+    <dl class="facts" id="facts-percept"></dl>
+    <p class="small note">Which ASR row to ask for is a measured choice, not a preference: the profiles differ by
+      7-25 points of character error per accent group on real audio, and the meeting recipe's two flags are silent
+      when forgotten (a light clustering threshold answered 70 clusters for 6 speakers; the light ASR row answered
+      nothing at all for part of the slices). The layer's own page shows the ledger, the model inventory and the
+      guards; the Monitor's perception card shows which profile answered in the last 24 h.</p>
+  </section>
+
     <section class="card c-alert" id="alert-card" hidden>
       <span class="card-title">Alerts</span>
       <dl class="facts" id="facts-alert"></dl>

@@ -118,6 +118,19 @@ truncation case explicit, since the launcher appends with `>>` and a half-writte
 exceptional (the reader skips it and keeps the rows before it). The card links to this page for inventory and
 guards, with the URL built from the port map (`PERCEPT_PAGE`) rather than guessed.
 
+**How to call the layer, on the About page** (`:8181/about`). The engine, the embedder and the reranker are all
+reachable over HTTP, so About hands the reader a curl. The perception layer has no port, so until now the page had
+nothing to say about the models this box actually has — and the commands are not guessable (`TASK=asr ASR_ENGINE=aed
+INPUT=clip.wav`), least of all which of the four ASR rows to ask for. Six copy-paste blocks now sit under the curl
+blocks: diarize (with the clustering flag), asr default (with the VAD rule and `PUNCT=0`), the hard-cases row (`aed`,
+and the two measured losers next to it), TTS, the meeting recipe end to end, and one block of knobs. They come from
+`serve/lib/percept-usage.py`; the file table that knows which weights are present is `serve/lib/percept-models.py`.
+Both are read by three surfaces — the layer's own page, the About page, and the Monitor's card — because a table
+typed twice is two claims about what `serve/percept.sh` refuses on. Two checks keep the direction honest:
+`tests/render-about.mjs` rejects the rendered page if the knobs block names a variable the launcher does not read,
+and `tests/test_webui.py` fails if the page types a command of its own or if any of those runtime strings needs a
+glyph the Latin font subset lacks (the TTS example is a placeholder for exactly that reason).
+
 One rule that surfaced while wiring the card and was caught by `tests/test_webui.py`: the Monitor's web assets are
 **Latin-only** — the body font ships a Latin subset, so a CJK string in `serve/web/monitor.js` or `monitor.html`
 draws a missing-glyph box. The ledger's own page (this one) is Chinese and uses system fonts, so the shared module

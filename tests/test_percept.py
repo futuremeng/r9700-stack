@@ -312,6 +312,56 @@ with tempfile.TemporaryDirectory() as td:
     ck("a half-written last row is skipped, and the good rows before it survive",
        len(ps.read_journal(os.path.join(td, "led.jsonl"))) == 1, ps.read_journal(os.path.join(td, "led.jsonl")))
 
+    print("--- what the layer needs on disk, and how to call it, are each one file")
+    import importlib.util as _ilu2
+    def _loadlib(name):
+        sp = _ilu2.spec_from_file_location(name.replace("-", "_"), os.path.join(ROOT, "serve", "lib", name))
+        mm = _ilu2.module_from_spec(sp)
+        sp.loader.exec_module(mm)
+        return mm
+    pm = _loadlib("percept-models.py")
+    real = os.path.join(ROOT, "serve", "percept.sh")
+    d = pm.launcher_defaults(real)
+    ck("the launcher's own defaults unfold from its source (no second table to keep current)",
+       d.get("MODEL_DIR") and d.get("MEM_FLOOR") and "CORES_BY_TASK" in d, str(sorted(d))[:200])
+    ck("FIRST assignment wins: ASR_MODEL_DIR is set in several case branches, and the default profile is the first",
+       "sense-voice" in d["ASR_MODEL_DIR"], d["ASR_MODEL_DIR"])
+    ck("cores are per task, read from the branch they belong to (a greedy regex reports the NEXT task's range)",
+       d["CORES_BY_TASK"].split("·")[0].strip().startswith("diarize")
+       and d["CORES_BY_TASK"].split("·")[1].strip().startswith("asr"), d["CORES_BY_TASK"])
+    fake = {"MODEL_DIR": os.path.join(td, "nothing-here")}
+    inv = pm.model_inventory(fake)
+    ck("an empty model dir is reported as missing files, per group, with the paths it looked at",
+       inv["diarize"]["missing"] == 2 and inv["asr"]["missing"] == 2
+       and inv["asr-aed?"]["missing"] == 3 and os.path.join(td, "nothing-here") in inv["asr"]["files"][0][2],
+       {k: v["missing"] for k, v in inv.items()})
+    ck("nested model dirs unfold ($TTS_MODEL_DIR is written as $MODEL_DIR/...)",
+       pm.expand("$TTS_MODEL_DIR/tokens.txt",
+                 {"MODEL_DIR": "/x/models/percept", "TTS_MODEL_DIR": "$MODEL_DIR/matcha-icefall-zh-baker"})
+       == "/x/models/percept/matcha-icefall-zh-baker/tokens.txt",
+       pm.expand("$TTS_MODEL_DIR/tokens.txt", {"MODEL_DIR": "/x/models/percept",
+                                               "TTS_MODEL_DIR": "$MODEL_DIR/matcha"}))
+    pu = _loadlib("percept-usage.py")
+    ids = [b[0] for b in pu.blocks()]
+    ck("the usage blocks are a fixed set of ids, because the About page's Copy buttons are wired one literal line each",
+       ids == ["sh-diar", "sh-asr", "sh-aed", "sh-tts", "sh-meeting", "sh-flags"], ids)
+    meet = [c for i, _cap, c in pu.blocks() if i == "sh-meeting"][0]
+    ck("the meeting block is built from the same constants the Chinese recipe sentence is",
+       pu.ASR_AUTO.MEETING_DIAR_EXTRA in meet and pu.ASR_AUTO.MEETING_ASR_ENGINE in meet, meet[:160])
+    ck("a group this box does not have is stated inside its own block, not hidden from it",
+       "NOT on this box" in [c for i, _cap, c in pu.blocks({"asr-aed?": {"mb": 0.0, "missing": 3}})
+                             if i == "sh-aed"][0],
+       [c[:80] for i, _cap, c in pu.blocks({"asr-aed?": {"mb": 0.0, "missing": 3}}) if i == "sh-aed"])
+    ck("and the usage text stays inside the Latin subset the web font ships (the page cannot draw CJK)",
+       all(ord(ch) <= 0x00FF or ord(ch) in {0x2014, 0x201C, 0x201D, 0x2026, 0x2192, 0x2248}
+           for _i, cap, cmd in pu.blocks() for ch in cap + cmd),
+       sorted({ch for _i, cap, cmd in pu.blocks() for ch in cap + cmd if ord(ch) > 0x00FF})[:8])
+    ck("the file table is the launcher's NEED list, not a list this test invented",
+       set(pm.TASK_FILES) == {"diarize", "asr", "asr?", "asr-aed?", "tts"}
+       and all(any(var in open(real, encoding="utf-8").read() for var, _d in specs)
+               for specs in pm.TASK_FILES.values() for var, _d in specs),
+       sorted(pm.TASK_FILES))
+
     print("--- the auto rule is a file with a table in it, not a hunch inside a shell script")
     import importlib.util
     spec = importlib.util.spec_from_file_location("asr_auto", os.path.join(ROOT, "serve", "lib", "asr-auto.py"))

@@ -3449,6 +3449,35 @@ _SAFE = {cp for cp in _cps if cp <= 0x00FF} | {0x2014, 0x201C, 0x201D, 0x2026, 0
 ck("every glyph the pages emit is one their fonts actually have (U+24D8 came back as a missing-glyph box)",
    _cps <= _SAFE, sorted("U+%04X" % cp for cp in _cps - _SAFE))
 
+# --- what the About page may say about the family that has no port ---------------------------------------
+# The perception layer takes a launcher, not a request, so the About page's answer is a set of commands. Those
+# strings arrive at runtime from serve/lib/percept-usage.py, which means the static glyph check above cannot see
+# them -- it scans the asset files, not the payload. So the same rule is applied to the strings themselves, and the
+# direction of the wiring is pinned: the page renders the module's blocks and does not type its own commands.
+ck("the perception commands are the module's, not typed into the page (a command typed here is a second claim "
+   "about what serve/percept.sh takes)",
+   getattr(W, "PERCEPT_USAGE", None) is not None and "TASK=diarize" not in abjs and "ASR_ENGINE=" not in abjs,
+   sorted(x for x in ("TASK=diarize", "ASR_ENGINE=") if x in abjs))
+_pb = W.PERCEPT_USAGE.blocks() if getattr(W, "PERCEPT_USAGE", None) else []
+ck("every block the module emits has a column, a caption and a Copy button in the markup",
+   bool(_pb) and all(f'id="{i}"' in abhtml and f'data-copy-target="{i}"' in abhtml and f'id="cap-{i}"' in abhtml
+                     for i, _c, _t in _pb), str([b[0] for b in _pb]))
+# The rule the check above encodes: everything below U+0100 is in the shipped subset, and the handful above it
+# (em dash, curly quotes, ellipsis, arrow, almost-equal) is what the pages already render. _SAFE cannot be reused
+# here -- it is the set the ASSET files happen to contain, not the set the font has, and a runtime string is
+# allowed to use an ASCII letter that no asset happens to use.
+_EXTRA = {0x2014, 0x201C, 0x201D, 0x2026, 0x2192, 0x2248}
+_pglyph = {ord(c) for _, cap, cmd in _pb for c in cap + cmd}
+ck("and every one of those runtime strings is a glyph the page's Latin subset can draw",
+   all(cp <= 0x00FF or cp in _EXTRA for cp in _pglyph),
+   sorted("U+%04X" % cp for cp in _pglyph if cp > 0x00FF and cp not in _EXTRA))
+ck("the module reads its flags from the same constants the Chinese recipe is built from",
+   (getattr(W, "PERCEPT_USAGE", None) and getattr(W.PERCEPT_USAGE, "ASR_AUTO", None) is not None)
+   and all(W.PERCEPT_USAGE.ASR_AUTO.MEETING_ASR_ENGINE in cmd and W.PERCEPT_USAGE.ASR_AUTO.MEETING_DIAR_EXTRA in cmd
+           for i, _c, cmd in _pb if i == "sh-meeting"), str([b[2][:60] for b in _pb if b[0] == "sh-meeting"]))
+ck("the About markup carries the facts list the layer's identity lives in (weights, ledger, cores)",
+   'id="facts-percept"' in abhtml and 'facts($("facts-percept")' in abjs, "no facts-percept row wired")
+
 # --- which build is this page? ---------------------------------------------------------------------------
 # "Is the live serve the new one?" used to cost an ssh and a look at the launch log. The header answers it, and
 # About lists it as a fact, so the answer survives into a screenshot and into a bug report.

@@ -52,7 +52,14 @@ RECOMMEND_LONG = ("场景建议（真实音频实测）：干净/近场用 sense
 # The two flags a real meeting needs, in the same one place: forgetting either is silent (0.5 answers 70
 # clusters for 6 speakers; the light profile answers nothing at all for part of the slices), so both STATUS and
 # the Monitor page print them rather than leaving them in a file nobody opens at 2 a.m.
-RECIPE_MEETING = ("会议实测配方: DIAR_EXTRA=--clustering.cluster-threshold=0.9 + ASR_ENGINE=aed "
+# The VALUES first, as data, because the same two flags get spelled in three languages now: the Chinese sentence
+# below (STATUS, :8094), and the Latin command blocks on the About page (serve/lib/percept-usage.py -- the web
+# assets ship a Latin font subset, so they cannot print the sentence). One pair of constants, two renderings;
+# a copied flag in two files is a flag that changes in one of them.
+MEETING_DIAR_EXTRA = "--clustering.cluster-threshold=0.9"
+MEETING_ASR_ENGINE = "aed"
+
+RECIPE_MEETING = (f"会议实测配方: DIAR_EXTRA={MEETING_DIAR_EXTRA} + ASR_ENGINE={MEETING_ASR_ENGINE} "
                   "+ tools/meeting-record.py（默认按段内静音把长段切到 20 s 以内）")
 
 if __name__ == "__main__":
