@@ -75,6 +75,7 @@
 
   <div class="band" id="band-now">
     <h2>Now</h2><span class="small">what the engine is doing this second — counters, rates over the window you pick, and the CPU serves sharing the port</span>
+    <span class="small" id="band-now-side" hidden></span>
   </div>
   <!-- row 1: the engine's own counters, from GET /metrics, differenced over the poll window -- the pool, the
        stream count, the generation rate, and what speculation is accepting. -->
@@ -91,16 +92,23 @@ old progress bar's warning: warn past 85%, danger past 95%."></div>
     <div class="card">
       <div class="label">Requests</div>
       <div class="value value--sm"><span id="running">0</span><span class="unit">running</span></div>
-      <div class="small" id="waiting" title="The engine's waiting queue, split by reason when it publishes them:
+      <div class="sparkline" id="run-spark" title="Requests in flight over the last 90 polls, autoscaled to its own
+min and max (unlike the KV card, which is drawn on a fixed 0-100% axis because a pool HAS a 100%). A flat line at
+zero is this box at idle; the shape is what tells you whether a stall is a queue or a gap in traffic."></div>
+      <div class="small slot" id="waiting" title="The engine's waiting queue, split by reason when it publishes them:
 'scheduling capacity' = it wants a slot in the schedule (blocks, or the token budget of the step); 'deferred' = a
 transient constraint (LoRA budget, KV transfer, blocked status). The two sum to the total.">0 waiting · 0
 preempted</div>
+      <div class="small slot" id="req-rate">—</div>
     </div>
     <div class="card">
       <div class="label">Generation</div>
       <div class="value value--sm"><span id="gen-toks">—</span><span class="unit">tok/s</span></div>
-      <div class="small" id="prompt-toks">—</div>
-      <div class="small" id="step-size" title="vllm:iteration_tokens_total, whose own HELP text says 'number of tokens
+      <div class="sparkline" id="nowgen-spark" title="Generated tokens per second over the last 90 polls, autoscaled.
+The four-up card is the NOW question ("how fast is it writing now"); the same series drawn across the whole hour is
+in the Recent band, where the axis is the window rather than the ring."></div>
+      <div class="small slot" id="prompt-toks">—</div>
+      <div class="small slot" id="step-size" title="vllm:iteration_tokens_total, whose own HELP text says 'number of tokens
 per engine_step' but which does not behave like that at 0.32.0: it observes computed prompt tokens + generation
 tokens, and measured here one 4,893-token prompt produced 2 observations (one of 4,893, one of 4) and one
 29,969-token prompt produced 3 (one of 29,969, two of 1-4). So a chunked prefill is credited whole in one
@@ -111,8 +119,11 @@ a chunk size.">—</div>
     <div class="card">
       <div class="label">Speculation</div>
       <div class="value value--sm"><span id="accept">—</span><span class="unit">accepted</span></div>
-      <div class="small" id="drafts">—</div>
-      <div class="small" id="per-draft" title="spec_decode_num_accepted_tokens_total /
+      <div class="sparkline" id="spec-spark" title="Draft tokens per engine step over the last 90 polls, autoscaled.
+With MTP=2 the series cannot exceed 2.0 per step; a step at zero is a step that drafted nothing (nothing to
+speculate on, or the drafter was skipped), which is why the line is drawn even while the accept rate reads —"></div>
+      <div class="small slot" id="drafts">—</div>
+      <div class="small slot" id="per-draft" title="spec_decode_num_accepted_tokens_total /
 spec_decode_num_drafts_total: how many draft tokens one step got accepted. With MTP=2 the ceiling is 2.0 -- a
 number above it means the two counters are not the pair this line thinks they are.">—</div>
     </div>
@@ -170,7 +181,10 @@ sidecar has only been up a few minutes - the label says what was averaged.">1 h<
        (notes/load-oom-svm-wedge.md); the memory half of each card is still read against the card grid, which
        stays on the Hardware screen. Built from GET /api/sidecars, which only the gateway answers -- the page is
        also reachable on the engine's own port, where that route does not exist, and there the section hides
-       itself. -->
+       itself -- with a line in the band saying why, rather than a row that simply is not there. Since 2026-12-01
+       the webui sidecar answers it too (serve/webui.py, through serve/lib/fleet.py, the same read the door uses):
+       a Monitor opened on this port used to take a 404 from /api/sidecars and /api/gate on every tick and hide the
+       band on the one machine where those serves are running. -->
   <section class="grid grid--4 sidecars scr-now" id="sidecars" hidden>
 
     <div class="card" id="embed-card">
@@ -188,6 +202,10 @@ sidecar has only been up a few minutes - the label says what was averaged.">1 h<
       <div class="small slot" id="rerank-mem">—</div>
     </div>
   </section>
+  <!-- NOT inside the section above: it is a grid child, and a grid child changes how many columns auto-fit creates.
+       Measured with it inside: the row's tracks went 661/661 (two cards, two collapsed) to 323.5 x4 with two cards
+       filled and two empty -- the explanation itself opened the hole it was describing. -->
+  <div class="small" id="sidecars-extra" hidden></div>
 
   <!-- The perception layer (diarize / asr / tts) is on demand: nothing resident between files, so there is no
        port to poll and its live numbers ARE its run ledger. It rides /api/status -- the payload this page already
@@ -200,12 +218,29 @@ sidecar has only been up a few minutes - the label says what was averaged.">1 h<
        tests/test_webui.py is what keeps that true. -->
   <section class="grid grid--4 perception scr-now" id="perception" hidden>
     <div class="card" id="percept-card">
-      <div class="label"><span class="dot" id="percept-dot"></span><span id="percept-name">Perception</span> · CPU, on demand
+      <div class="label"><span class="dot" id="percept-dot"></span><span id="percept-name">Perception</span>
         <a class="small" id="percept-link" href="#" hidden>live page</a></div>
       <div class="value" id="percept-day">—<span class="unit">runs / 24 h</span></div>
       <div class="small slot slot--lead" id="percept-last">—</div>
-      <div class="small slot" id="percept-engine">—</div>
+      <div class="small slot" id="percept-fail">—</div>
+    </div>
+    <div class="card" id="percept-speed-card">
+      <div class="label">Perception · speed</div>
+      <div class="value" id="percept-rt">—<span class="unit">× audio, mean 24 h</span></div>
+      <div class="small slot slot--lead" id="percept-rt-last">—</div>
+      <div class="small slot" id="percept-tasks">—</div>
+    </div>
+    <div class="card" id="percept-engine-card">
+      <div class="label">Perception · ASR</div>
+      <div class="value" id="percept-engines">—<span class="unit">asr runs / 24 h</span></div>
+      <div class="small slot slot--lead" id="percept-engine">—</div>
       <div class="small slot" id="percept-cost">—</div>
+    </div>
+    <div class="card" id="percept-rules-card">
+      <div class="label">Perception · rules</div>
+      <div class="value" id="percept-vad">—<span class="unit">runs skipped the VAD</span></div>
+      <div class="small slot slot--lead" id="percept-vad-note">—</div>
+      <div class="small slot" id="percept-langs">—</div>
     </div>
   </section>
 
@@ -251,6 +286,7 @@ sidecar has only been up a few minutes - the label says what was averaged.">1 h<
 
   <div class="band" id="band-recent">
     <h2>Recent</h2><span class="small">the last hour of this launch — waveforms, the last request, and the means the engine only reports as averages</span>
+    <span class="small" id="band-recent-gate" hidden></span>
   </div>
 
   <!-- Context size: how big the contexts in view are, and how much of them the engine had to COMPUTE. This card
@@ -383,6 +419,7 @@ bars are a report: nothing acts on them."></div>
       <div class="label" id="gate-holds-label">Holds at the door</div>
       <div class="value value--sm"><span id="gate-held">—</span><span class="unit" id="gate-held-unit">held</span></div>
       <div class="small slot" id="gate-counters">—</div>
+      <div class="small slot" id="gate-flow">—</div>
       <div class="small slot" id="gate-ceil" title="Under GATE_POLICY=observe (shipped) this line is the door's own
 duty cycle: how much of the history ring had its harm signal on, and how long the current unbroken span is. The
 strip cannot say \"it is effectively permanently shut\" and on 2026-11-16 that was the finding. Under
@@ -492,7 +529,7 @@ gate's own state.">—</div>
         <div id="selection" hidden>
           <div class="row"><div id="detail-title" class="detail-title"></div><span id="detail-status" class="tag"></span></div>
           <div class="small" id="detail-time"></div>
-          <div class="facts">
+          <div class="facts" id="req-facts">
             <div class="fact"><span>Wall-clock (queue included)</span><b id="detail-wall">—</b></div>
             <div class="fact"><span>First token</span><b id="detail-first">—</b></div>
             <div class="fact"><span>Queue wait</span><b id="detail-queue">—</b></div>

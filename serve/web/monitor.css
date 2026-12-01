@@ -108,10 +108,22 @@ section.sidecars{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
 /* Same for the admission gate: the row is the gate's state and its hold counter, two cards, and at 4-up it left
    half the row empty -- which on this page reads as a serve missing, not as a row that holds two things. The
    floor is wider than the sidecars' because both gate cards carry a sparkline and a 24-character slot line each. */
+/* The requests panel's facts: ten items in three columns leave the last row with ONE item (measured rows of
+   744.9 / 744.9 / 744.9 / 248.3 px filled out of 1292). The odd item spans the row. Under the narrower breakpoint
+   the grid is two columns, and ten divides by two exactly, so no span is needed there. */
+#req-facts>:last-child:nth-child(3n+1){grid-column:1/-1}
+/* The sidecar row's "not drawn here" line spans the row. It is a child of the grid, so left alone it takes a COLUMN
+   (measured: the row became 436/436/436 and the note read as a third serve whose card was empty) -- which is exactly
+   the mistake this line exists to correct. */
+#sidecars-extra{display:block;margin:-10px 0 0;color:var(--st-ink-muted)}
+#sidecars-extra[hidden]{display:none}
 section.gate{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
 /* The perception row holds one card today (the layer is one ledger, not one card per serve), so at 4-up it would
    leave three empty cells -- which on this page reads as a serve missing, not as a row that holds one thing. */
-section.perception{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
+/* The perception row is a normal four-up row again. It needed this override when the row held ONE card: a lone card
+   inside a fixed 4-column grid stretched to the full 1336px (measured tracks [1336,0,0,0]), and one number with
+   three lines in it read as three missing serves. Fixed by giving the row the four cards the ledger already
+   supports (runs / speed / which ASR answered / which rules fired) rather than by teaching the grid to hide a hole. */
 
 /* The full account, opened from a short link's badge. It is a pinned block of real text (selectable, copyable)
    rather than a table, because the person who opens it is about to paste it somewhere. */

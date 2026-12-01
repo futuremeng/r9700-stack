@@ -2381,3 +2381,37 @@ block for the CPU serves (recorded in `tests/test_webui.py`, and the grid would 
 them); and the label shortening changed wording the render harnesses match on, so those checks follow the words
 ("Behind this URL", "Dials upstream", "The serve accepts") rather than the intent -- a rename has to touch both
 sides, which is the same coupling the percept captions have.
+
+## The Monitor's layout pass, and the hole that was a missing route (2026-12-01)
+
+Measured first, with `tests/measure-monitor.mjs` (optional, like the About tool): per section, the grid tracks, each
+card's box, the y of every slot, wrapped slot counts, and how far the content reaches inside a stretched card. Five
+questions -- hole in a row, ragged slot ladder, wrapped slot, mostly-empty card, page error.
+
+The largest defect was invisible in the layout: the page polls `/api/sidecars` and `/api/gate`, and only the door
+answered them. A Monitor at the page port took a 404 from each every tick (six in three polls) and hid both bands --
+on a box running embed, rerank and the door. That is why the "CPU serves" row looked like a design choice: it was a
+missing route. `serve/lib/fleet.py` now owns the read (concurrent fan-out to the watchers, off the event loop, a dead
+watcher becoming an entry with an error; `mirror_url` for the gate, because the gate's counters are in the door's
+process); `serve/webui.py` answers both routes from `R9K_FLEET` / `R9K_GATE_URL` built by `serve/webui.sh` out of
+`r9k_sidecar_state`; `serve/gateway.py` calls the same module. Unconfigured means unanswered: an empty list and no
+route look identical to a card and mean opposite things to an operator. The page backs off an absent route (30 s)
+and writes the reason into the band instead of hiding silently.
+
+Layout, measured before -> after at 1400 px:
+- perception row: one card `tracks=[1336,0,0,0]` -> four cards at 323.5 px, identical ladders, no grid override;
+- Now row: three cards 62% filled (the KV waveform set the row height) -> every card has a waveform from the same
+  history ring, anchored at 0; fill 88/87/87/88;
+- five `.small` lines without the `.slot` class wrapped ("Generation" two lines at 1100 px) -> all `.slot`, one rule;
+- requests panel facts `rows=[3,3,3,1]`, last row 248 px of a 765 px area -> the odd last fact spans the row.
+
+Two self-inflicted catches worth keeping: the "+1 watcher not drawn here" line was first put INSIDE the sidecar
+section, and a grid child changes how many tracks `auto-fit` creates -- the row went from `661/661` to `323.5 x4`
+with two columns empty, i.e. the explanation opened the hole it was describing. And matching payload entries by index
+would repaint the embed card with the perception watcher's numbers the day a watcher is added: entries are matched by
+the route they front.
+
+Open, said plainly: the gate row's second card is 72% filled (no per-poll holds series exists to draw, so the line
+added there is `inflight / polls / prem` from the door's own gauges); the door's switch to `fleet.py` lands at its
+next restart, the running process still carries the inline fetch; and several pre-existing labels wrap at the 248px
+four-up width between 980 and ~1212px, which this pass did not attempt.

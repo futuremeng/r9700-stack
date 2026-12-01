@@ -1125,6 +1125,28 @@ def _load_percept_stats():
 
 PERCEPT_STATS = _load_percept_stats()
 
+
+def _load_fleet():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "fleet", Path(__file__).resolve().parent / "lib" / "fleet.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+FLEET = _load_fleet()
+# Who the CPU serves are, as "name=url" entries pointing at each watcher's own state.json. The shell owns the port
+# map (serve/lib/ports.sh), so webui.sh hands this over rather than this file guessing numbers: an unset spec means
+# this port has nothing to say about sidecars, and /api/sidecars stays unanswered (404) rather than answering an
+# empty list -- an empty list and no route look the same to a card and mean opposite things to an operator.
+FLEET_SPEC = [e for e in os.environ.get("R9K_FLEET", "").replace(",", " ").split() if e]
+# The admission gate's counters live in the door's process (serve/gateway.py). A port that does not run the gate
+# mirrors the door's answer or says nothing; it does not reconstruct a gate it is not running.
+GATE_URL = os.environ.get("R9K_GATE_URL", "").strip()
+FLEET_CACHE = FLEET.SyncCache(float(os.environ.get("R9K_FLEET_TTL", "1.5")))
+GATE_CACHE = FLEET.SyncCache(float(os.environ.get("R9K_GATE_TTL", "1.5")))
+
 # The usage strings (serve/lib/percept-usage.py) answer the question the About page used to leave unanswered: the
 # engine, the embedder and the reranker all take curl, and the perception layer takes a launcher. The commands and
 # the measured costs live in that file, so the page cannot drift from them, and they are Latin because the web
@@ -3427,6 +3449,23 @@ class Hub:
                     "source": "engine" if self.eng is not None else "relay"}
         if path == "/api/host":
             return self.host
+        if path == "/api/sidecars":
+            # The row the page calls "the CPU serves sharing the port". Measured on this box before this branch
+            # existed: a Monitor on the webui port polled /api/sidecars and /api/gate three times and took SIX 404s,
+            # so the band stayed hidden on the one machine where embed, rerank and the door are all running. One
+            # authority for the read (serve/lib/fleet.py, which the door uses too), cached behind a TTL so N tabs do
+            # not buy N watcher fan-outs.
+            if not FLEET_SPEC:
+                return None
+            body = FLEET_CACHE.get(lambda: FLEET.fetch_states_sync(FLEET_SPEC))
+            return json.loads(body.decode("utf-8", "replace")) if body else None
+        if path == "/api/gate":
+            if not GATE_URL:
+                return None
+            body = GATE_CACHE.get(lambda: FLEET.mirror_url(GATE_URL))
+            if body is None:
+                return None                                      # no door answering: the strip hides, it does not guess
+            return json.loads(body.decode("utf-8", "replace"))
         if path == "/api/notify":
             # The masked channel, the last send attempt, and the token the About page's form must echo. The token is
             # handed to any client that can load the page on purpose (see H.notify_write for what it does and does

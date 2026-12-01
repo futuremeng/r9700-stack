@@ -910,47 +910,27 @@ def capture_page(writer, q):
     return True
 
 
-def _state_fetch(url):
-    """One watcher's state.json. Blocking on purpose, and always called through a thread: this runs inside an
-    async handler, and a blocking read here parks the whole event loop. Measured on 2026-11-15 with three
-    concurrent /api/sidecars polls running (a Monitor tab polls every 2 s): streamed chat chunks arrived in
-    bursts -- median gap between chunks 0.0 ms instead of ~13 -- while the engine itself was decoding at its
-    normal rate. The hop was not slow; the page's own poll was holding the pipe shut."""
-    with urllib.request.urlopen(url, timeout=4) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+# The watcher fan-out lives in serve/lib/fleet.py, because this is no longer the only port that answers
+# /api/sidecars: the webui sidecar (serve/webui.py) answers it too, and a Monitor that had to know WHICH port is
+# answering in order to get the same numbers is two claims about the CPU serves. What stays here is the door's own
+# shape -- the SIDECAR_STATE list it was launched with, and the single-flight cache in front of the fan-out.
+import importlib.util
+_fleet_spec = importlib.util.spec_from_file_location(
+    "r9k_fleet", os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib", "fleet.py"))
+fleet = importlib.util.module_from_spec(_fleet_spec)
+_fleet_spec.loader.exec_module(fleet)
 
 
 def _state_pairs():
-    out = []
-    for i, e in enumerate(SIDECAR_STATE, 1):
-        if "://" in e and "=" in e and e.index("=") < e.index("://"):
-            name, url = e.split("=", 1)
-        else:
-            name, url = f"sidecar{i}", e
-        out.append((name, url))
-    return out
+    return fleet.state_pairs(SIDECAR_STATE)
 
 
 async def _fetch_states():
-    """Fetch every watcher's state.json CONCURRENTLY and off the loop, and encode the blob once.
-
-    The concurrency matters: each watcher answers in ~0.2 s, so serially this was the slowest thing the gateway
-    answers (0.42 s for two). Off the loop matters more -- it used to call urllib straight from an async
-    handler, which parked the whole front door for the duration."""
-    pairs = _state_pairs()
-    got = await asyncio.gather(*[asyncio.to_thread(_state_fetch, u) for _, u in pairs],
-                               return_exceptions=True)
-    out = []
-    for (name, url), d in zip(pairs, got):
-        if isinstance(d, Exception):                                # a dead sidecar is data, not a 500
-            d = {"error": f"{type(d).__name__}: {d}", "health": None, "rates": {}, "host": {}, "serve": {}}
-        d["name"], d["url"] = name, url
-        out.append(d)
-    return json.dumps({"sidecars": out, "at": time.time()}).encode()
+    return await fleet.fetch_states(SIDECAR_STATE)
 
 
-SC = {"body": None, "t": 0.0, "task": None}
 SC_TTL = float(os.environ.get("SIDECAR_TTL", "1.5"))
+SC = fleet.Cache(SC_TTL)        # single flight + TTL; the reasoning is recorded in serve/lib/fleet.py
 
 
 async def sidecars(writer):
@@ -966,17 +946,7 @@ async def sidecars(writer):
     multiplier behind a fork storm inside the watcher (its own per-request pgrep, fixed there too) that left 6
     of 12 polls unanswered. The shield keeps one client aborting from cancelling the fetch the other clients
     are waiting on."""
-    now = time.time()
-    if SC["body"] is not None and now - SC["t"] < SC_TTL:
-        body = SC["body"]
-    else:
-        if SC["task"] is None or SC["task"].done():
-            SC["task"] = asyncio.create_task(_fetch_states())
-        try:
-            body = await asyncio.shield(SC["task"])
-            SC["t"], SC["body"] = time.time(), body
-        except Exception:                                          # noqa: BLE001 -- stale beats absent
-            body = SC["body"] or b'{"sidecars": [], "at": 0}'
+    body = await SC.get(_fetch_states) or b'{"sidecars": [], "at": 0}'
     writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
                  b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
     await writer.drain()

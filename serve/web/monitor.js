@@ -881,6 +881,21 @@ function renderStatus(s) {
   // The KV pool's own waveform lives on its card, not here: its axis is 0..100 (a quarter-full pool is a
   // quarter of the box), which would flatten every other series if it shared the trends row's scale.
   spark($("kv-spark"), hist.map((h) => h.kv_used_pct), { baseLo: 0, baseHi: 100 });
+  // Three more waveforms on the same ring. The row's cards used to be label+value+slots while only the KV card had
+  // a waveform: the waveform set the row height (measured 172.6px) and the other three cards were 62% filled -- a
+  // hole inside the card. All three series are already in the ring (running, gen_tok_s, drafts_per_step), and each
+  // is anchored at 0 with the ring's own peak on top, so a sliver reads as a sliver rather than as a stock chart.
+  const anchor = (vals) => ({ baseLo: 0, baseHi: Math.max(1, ...vals.filter(isnum).map(Math.abs)) });
+  spark($("run-spark"), hist.map((h) => h.running), anchor(hist.map((h) => h.running)));
+  spark($("nowgen-spark"), hist.map((h) => h.gen_tok_s), anchor(hist.map((h) => h.gen_tok_s)));
+  spark($("spec-spark"), hist.map((h) => h.drafts_per_step), anchor(hist.map((h) => h.drafts_per_step)));
+  {
+    const rpm = hist.map((h) => h.requests_per_min).filter(isnum);
+    slot("req-rate", rpm.length ? `${dnum(rpm[rpm.length - 1], 1)}/min at the end of the ring`
+                                : "no request counter in this ring",
+         "requests per minute, from the engine's own request counter over each poll span -- the ring behind the"
+         + ` waveform above, ${rpm.length} of ${hist.length} points carrying a number`);
+  }
   $("kv-spark").dataset.tone = kv > 95 ? "danger" : kv > 85 ? "warn" : "ok";
   slot("kv-note1", isnum(live.kv_tokens)
     ? `${dnum(live.kv_tokens)} tok \u00b7 ${kv.toFixed(0)}%`
@@ -1302,19 +1317,47 @@ const SIDECAR_CARDS = [
    "rerank-args", "rerank-slots", "rerank-mem"],
 ];
 
+// Two routes on this page are OPTIONAL: /api/sidecars and /api/gate. Whether they exist depends on which process is
+// answering (the door and the webui sidecar answer both; the engine's own port answers neither, because that page is
+// a plugin inside the serve). Measured before this block existed: a Monitor on the webui port asked for both every
+// tick and took a 404 from each -- six 404s in three polls, in a browser console nobody reads, while the rows they
+// feed stayed hidden with no reason given. So: back off for 30 s after an absent route (a door started later comes
+// back without a page reload), and say in the band WHY the row is missing.
+const ROUTE_BACKOFF = new Map();                       // path -> epoch ms when it is worth asking again
+function routeBackedOff(path) { const t = ROUTE_BACKOFF.get(path); return !!t && Date.now() < t; }
+function routeAbsent(path) { ROUTE_BACKOFF.set(path, Date.now() + 30000); }
+function routeHere(path) { ROUTE_BACKOFF.delete(path); }
+
 async function paintSidecars() {
+  const note = $("band-now-side");
+  if (routeBackedOff("/api/sidecars")) return;         // asked recently, this port does not answer
   let list = [];
   try {
     const d = await api("/api/sidecars");
+    routeHere("/api/sidecars");
     list = (d && d.sidecars) || [];
+    if (note) note.hidden = true;
   } catch (e) {
-    list = [];                                    // no gateway on this port (or it is not answering)
+    routeAbsent("/api/sidecars");
+    list = [];                                        // this port answers no /api/sidecars at all
+    if (note) { note.hidden = false
+                ; note.textContent = "no sidecar row here: this port answers no /api/sidecars "
+                                    + "(the door and the page sidecar do; the engine's own port answers neither)"
+                                    + " — asking again in 30 s"; }
   }
   const sec = $("sidecars");
+  const extra = $("sidecars-extra");
   if (!list.length) { sec.hidden = true; return; }
   sec.hidden = false;
+  const byRoute = (want) => list.find((x) => (x.name || "").includes(want))
+                        || list.find((x) => (x.url || "").includes(want));
   SIDECAR_CARDS.forEach(([card, dot, name, rate, args, slots, mem], i) => {
-    const s = list[i];
+    // Matched by the route the watcher was registered under (r9k_sidecar_state in serve/lib/ports.sh names every
+    // entry after the route it fronts), not by index: an index turns the row into a claim about ORDER, and adding a
+    // watcher to the map -- the perception layer's arrived without anything moving here -- would silently repaint
+    // the embed card with someone else's numbers.
+    const want = ["embed", "rerank"][i];
+    const s = byRoute(want) || list[i];
     if (!s) { $(card).hidden = true; return; }
     $(card).hidden = false;
     const r = s.rates || {}, v = s.serve || {}, h = s.host || {};
@@ -1337,6 +1380,13 @@ async function paintSidecars() {
          + "is reclaimable page cache, the KV pool is anon and lands in Committed_AS -- the 2026-11-01 red line "
          + "(notes/load-oom-svm-wedge.md)");
   });
+  const drawn = SIDECAR_CARDS.map((_, i) => byRoute(["embed", "rerank"][i])).filter(Boolean);
+  const undrawn = list.filter((x) => !drawn.includes(x));
+  if (undrawn.length) {
+    extra.hidden = false;
+    text("sidecars-extra", `+${undrawn.length} watcher reported and is not drawn here: `
+         + `${undrawn.map((x) => x.name || x.url).join(", ")} -- its own row above draws that layer`);
+  } else { extra.hidden = true; }
 }
 
 // -- the perception layer (diarize / asr / tts) ----------------------------------------------------------------
@@ -1361,18 +1411,38 @@ function paintPerception(per) {
     return;
   }
   const last = per.last || {};
+  // Four cards, the page's own 4-up idiom. This row used to be ONE card across the whole 1336px grid (measured
+  // tracks [1336,0,0,0]): one number, three lines, and the right two thirds of the Now band empty. Every field
+  // below already arrives on /api/status from serve/lib/percept-stats.py -- the split is a layout of data the page
+  // already had, not a new endpoint.
   text("percept-day", String(per.runs_24h || 0));
   if (per.fail_24h) $("percept-dot").className = "dot dot--off";
   else if (!per.runs_24h) $("percept-dot").className = "dot dot--warn";
   else $("percept-dot").className = "dot dot--live";
   slot("percept-last",
        `${last.task || "never run here"} \u00b7 ${isnum(last.audio_s) ? dnum(last.audio_s, 1) : "\u2014"} s audio`
-       + ` / ${isnum(last.wall_s) ? dnum(last.wall_s, 1) : "\u2014"} s`
-       + ` \u00b7 rt ${isnum(per.rt_last) ? dnum(per.rt_last, 1) : "\u2014"}\u00d7`,
-       `last serve/percept.sh: ${last.input || "no input recorded"} (rc ${last.rc === undefined ? "?" : last.rc})`
-       + `; ${per.fail_24h} failed run(s) in 24 h`);
+       + ` / ${isnum(last.wall_s) ? dnum(last.wall_s, 1) : "\u2014"} s wall`,
+       `last serve/percept.sh: ${last.input || "no input recorded"} (rc ${last.rc === undefined ? "?" : last.rc})`);
+  slot("percept-fail", `${per.fail_24h || 0} failed \u00b7 ${per.runs_total || 0} since the ledger opened`,
+       "failures in the last 24 h and every run this ledger has ever recorded; a nonzero failure count is the"
+       + " layer refusing (missing model, unpinned core, MEM_FLOOR) rather than the box being broken");
+
+  text("percept-rt", isnum(per.rt_mean_24h) ? dnum(per.rt_mean_24h, 1) : "\u2014");
+  slot("percept-rt-last", `last run rt ${isnum(per.rt_last) ? dnum(per.rt_last, 1) : "\u2014"}\u00d7`,
+       "rt = wall seconds per second of audio, summed over the 24 h window rather than averaged per run, so a 4 s"
+       + " clip cannot outweigh a 39-minute meeting. The profiles are measured at 5-7x (sensevoice), 2x (firered)"
+       + " and 1.3-1.5x (aed) on real audio -- the accuracy profile costs CPU on purpose");
+  const tasks = Object.entries(per.per_task || {}).sort((a, b) => (b[1].runs_24h || 0) - (a[1].runs_24h || 0));
+  slot("percept-tasks", tasks.length ? tasks.map(([k, v]) => `${k} ${v.runs_24h}`).join(" \u00b7 ")
+                                     : "no task ran in 24 h",
+       "runs per task, 24 h: " + (tasks.map(([k, v]) => `${k} last rt `
+         + `${isnum(v.last_rt) ? v.last_rt.toFixed(1) : "\u2014"}\u00d7`).join("; ") || "empty")
+       + " -- diarize is the pinned 48-63 range, asr/tts/align 64-79 (serve/percept.sh)");
+
   const eng = Object.entries(per.per_engine || {}).sort((a, b) => b[1].runs - a[1].runs)
         .map(([k, v]) => [k === "unknown" ? "not recorded" : k, v]);
+  const asrRuns = eng.reduce((n, [, v]) => n + (v.runs || 0), 0);
+  text("percept-engines", String(asrRuns));
   slot("percept-engine", eng.length ? eng.map(([k, v]) => `${k} ${v.runs}`).join(" \u00b7 ")
                                     : "no asr run in 24 h",
        "runs per engine, 24 h: " + eng.map(([k, v]) => `${k} ${v.runs} (fails ${v.fails}, rt `
@@ -1380,13 +1450,23 @@ function paintPerception(per) {
        + " \u2014 the profiles differ by 7-25 CER points per accent group on real audio, so which one answered "
        + "is not a detail");
   const vs = per.vad_24h || {};
-  slot("percept-cost", `auto escalated ${per.escalated_24h || 0} \u00b7 vad off ${vs["0"] || 0}`
-       + ` / vad on ${vs["1"] || 0}`
-       + ((per.langs_24h || []).length ? ` \u00b7 tags ${per.langs_24h.map(([t, n]) => `${t}\u00d7${n}`).join(" ")}` : ""),
-       "escalated = a second decode: measured on this box, the light profile tags Chinese audio yue without"
-       + " exception, so auto escalates always (a diagnostic, not a saving); the VAD choice is worth 40 CER points"
-       + " on meeting slices; the tags are the recognizer's own claim -- a wrong one was the diagnosis for the"
-       + " far-field speaker");
+  slot("percept-cost", `${(per.per_engine || {}).aed ? `aed rt ${(per.per_engine.aed.last_rt || 0).toFixed(1)}\u00d7` : "no aed run"}`
+       + ` \u00b7 auto escalated ${per.escalated_24h || 0}`,
+       "aed is the profile to ask for on meeting/far-field/accented audio (7.4% CER vs 15.1% for the default on"
+       + " real KeSpeech audio, ~4x the CPU); escalated = a second decode, and the auto rule was measured to fire on"
+       + " everything this box feeds it, so the counter is a cost readout, not a feature");
+  const skipped = vs["0"] || 0, totalVad = (vs["0"] || 0) + (vs["1"] || 0);
+  text("percept-vad", String(skipped));
+  slot("percept-vad-note", `${skipped} of ${totalVad} asr runs \u00b7 ${Object.keys(vs).length - (vs["?"] ? 1 : 0)} decided`,
+       "the VAD rule: input <= 30 s is treated as already segmented and decoded WITHOUT the VAD. On far-field"
+       + " meeting slices that choice is worth 40 CER points (65.4% with the VAD, 25.6% without) -- it was the"
+       + " wall, not the model. `?` rows predate the field being recorded"
+       + (per.engine_field_rows_24h ? ` (${per.engine_field_rows_24h} row(s) in 24 h without an engine field)` : ""));
+  slot("percept-langs", (per.langs_24h || []).length
+       ? `tags ${per.langs_24h.map(([t, n]) => `${t}\u00d7${n}`).join(" ")}`
+       : "no language tag recorded",
+       "the recognizer's own claim about what language it heard -- on this runtime SenseVoice tags Chinese audio"
+       + " yue without exception, which is the diagnosis behind the auto rule being measured and rejected");
   const link = $("percept-link");
   if (per.page) { link.hidden = false; link.href = per.page;
                   link.title = `the layer's own page: runtime, model inventory, guards (${per.page})`; }
@@ -1561,8 +1641,17 @@ function paintWatchdog(s) {
 }
 
 async function paintGate() {
+  const gnote = $("band-recent-gate");
+  if (routeBackedOff("/api/gate")) return;
   let g = null;
-  try { g = await api("/api/gate"); } catch (e) { g = null; }        // no gateway on this port
+  try { g = await api("/api/gate"); routeHere("/api/gate");
+        if (gnote) gnote.hidden = true; }
+  catch (e) {
+    g = null; routeAbsent("/api/gate");                              // no door on this port
+    if (gnote) { gnote.hidden = false
+                 ; gnote.textContent = "no gate row here: this port answers no /api/gate, and a port that does not"
+                                      + " run the door does not get to describe it — asking again in 30 s"; }
+  }
   const sec = $("gate");
   if (!g || !g.config) {
     sec.hidden = true;
@@ -1678,6 +1767,15 @@ async function paintGate() {
   // GATE_SMALL_BYTES, i.e. a long PROMPT -- was 94.8% served from the prefix cache and cost 7-37 s apiece, while
   // the four rows that actually filled the pool declared ~1.2 KB each and passed the size test. "big" is a declared
   // size CLASS, not a pool cost, and the gloss says so out loud.
+  // The row's second card used to be 61% filled: the first card carries the gate's waveform, which sets the row
+  // height, and this card had no line of its own to reach the bottom. The blob publishes no per-poll HOLDS series
+  // (its hist is the harm signal, drawn on the other card), so what fills the space is a line of counters the door
+  // already answers with -- not a chart invented to fill space.
+  slot("gate-flow", `inflight ${dnum(g.inflight ?? 0)} \u00b7 polls ${dnum(g.polls ?? 0)}`
+       + ` \u00b7 prem ${dnum((g.gauges || {}).prem ?? 0)}`,
+       "the door's own gauges at its last poll: requests in flight through it, polls taken since it started, and"
+       + " the engine's preemption counter it reads as a harm signal (GATE_KV_HIGH / the preemption rule in"
+       + " serve/gateway.py)")
   slot("gate-counters", OBS
        ? `big ${dnum(n.declared_big ?? 0)} \u00b7 small ${dnum(n.declared_small ?? 0)}`
        : hasSmall ? `expired ${dnum(n.expired || 0)} \u00b7 small ${dnum(n.small_passed)}`

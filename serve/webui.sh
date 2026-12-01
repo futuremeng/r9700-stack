@@ -46,6 +46,14 @@ fi
 # inventory and guards.
 PWP=$(r9k_port PERCEPT_WATCH)
 export PERCEPT_PAGE=${PERCEPT_PAGE:-http://127.0.0.1:$PWP/monitor}
+# The CPU serves this page should be able to talk about, and the door that fronts them -- both from the SAME map the
+# door builds its own SIDECAR_STATE from (r9k_sidecar_state in serve/lib/ports.sh), so the Monitor cannot disagree
+# with the launcher about which socket is whose. Before this, a Monitor on this port polled /api/sidecars and
+# /api/gate, took a 404 from each on every tick, and hid the whole "CPU serves" band on the box where those serves
+# are running. Unset here means "this port has nothing to say", and the routes stay unanswered rather than answering
+# an empty list.
+export R9K_FLEET=${R9K_FLEET:-$(r9k_sidecar_state)}
+export R9K_GATE_URL=${R9K_GATE_URL:-http://127.0.0.1:$(r9k_port DOOR)/api/gate}
 UP=${UPSTREAM:-http://127.0.0.1:$PORT}
 DIR=$(dirname "$(realpath "$0")")
 LOG=${WEBUI_LOG:-$HOME/r9700-webui-$WPORT.log}

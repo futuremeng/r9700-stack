@@ -1,5 +1,61 @@
 # Changelog
 
+## the Monitor page gets re-laid out, and the biggest hole was a band that was not there at all
+
+Asked to tidy the Monitor the same way the About page was tidied, the first act was to measure it in a browser
+(`tests/measure-monitor.mjs`, optional like the About tool) rather than read the stylesheet. Five questions, each
+answered with boxes: does a grid row leave a hole, do sibling cards' slot ladders land on the same y, does any slot
+wrap, is any card mostly empty, and does the page error.
+
+**The hole was not a card: it was a whole band.** The page polls `/api/sidecars` and `/api/gate`, and only
+`serve/gateway.py` answered them. A Monitor on this box's page port asked for both every tick and took a 404 from
+each -- **six 404s in three polls, in a console nobody reads**, while the "CPU serves sharing the port" row stayed
+hidden and the gate strip too. On the machine where embed, rerank and the door are all running. So:
+
+- `serve/lib/fleet.py` is the read: fan out to the watchers' `state.json` concurrently and off the loop, a dead
+  watcher becoming an **entry with an error** rather than a missing row; `mirror_url()` for the gate, because the
+  gate's counters live in the door's process and a port that does not run the door does not get to describe it;
+- `serve/webui.py` answers both routes (fed by `R9K_FLEET` / `R9K_GATE_URL`, which `serve/webui.sh` builds from
+  `r9k_sidecar_state` and `r9k_port DOOR` -- the same map the door builds its own list from); nothing configured
+  means the routes stay unanswered, because an empty list and no route look the same to a card and mean opposite
+  things to an operator;
+- `serve/gateway.py` now calls the same module (`fleet.state_pairs / fetch_states / Cache`), so the door and the
+  page sidecar cannot drift into two claims about the CPU serves;
+- the page backs off a route that is absent (retry in 30 s) and, while it is absent, **says why the row is missing**
+  in the band above where the row would have been.
+
+Measured after: `/api/sidecars` and `/api/gate` answer 200 at :8181, the sidecar row appears (two cards at 661 px,
+ladders identical), and the browser console is clean -- `errors: none` at 1400, 1100, 980 and 820 px.
+
+**Four layout findings, all measured:**
+
+| what the browser said | what it now is |
+|---|---|
+| the perception row was **one card across 1336 px** (tracks `[1336,0,0,0]`): one number, three lines, the right two thirds of the Now band empty | four 323.5 px cards -- runs / speed / which ASR answered / which rules fired -- from fields `/api/status` already carries; the `section.perception` auto-fit override is gone |
+| the Now row's cards were **62% filled**: only the KV card had a waveform, and it set the row height (172.6 px) | every card has a waveform from the same history ring (`running`, `gen_tok_s`, `drafts_per_step`), each anchored at 0 so a sliver reads as a sliver; fill 88/87/87/88 |
+| five slot lines in that row were `.small` **without** `.slot`, so they wrapped ("Generation" came out two lines tall at 1100 px and shifted its ladder) | all `.slot`: the page's own rule -- a fixed line that ellipsizes -- now holds for every card in a 4-up row |
+| the requests panel's ten facts in three columns ended in a **248 px row inside a 765 px area** | `#req-facts>:last-child:nth-child(3n+1){grid-column:1/-1}` -- the odd item spans the row |
+
+Two things the measurements caught in my own fixes: putting the sidecar row's "+1 watcher not drawn here" line **inside**
+the section turned the row from `661/661` into `323.5 ×4` with two columns empty -- the explanation opened the hole it
+was describing, so it lives outside the grid now; and the line matches payload entries **by the route they front**,
+not by index, because the perception watcher arrived in the list without anything moving in the page and an index
+turns a row into a claim about order.
+
+Honest edges, still open: the gate row's second card is 72% filled rather than 100% -- the first card carries the
+gate's waveform and the blob publishes no per-poll *holds* series, so the line that fills the space is a line of
+counters the door already answers with (`inflight / polls / prem`), not a chart invented to fill space; the door's
+own use of `fleet.py` lands at its next restart (the running process still has the old inline fetch); and labels in
+other rows ("Decode · total this launch", "Hardware: page faults ...") wrap at the 248 px four-up width between 980
+and ~1212 px -- pre-existing, recorded, not touched here.
+
+New pins in `tests/test_webui.py`: the entry grammar and the failure-is-an-entry rule; `mirror_url` returning None
+rather than synthesizing a gate; three polls collapsing into one fan-out; the sidecar answering both routes and
+staying unanswered when unconfigured; the door delegating to `fleet` (with its old inline `urllib` fetch asserted
+absent); the route backoff and the two band notes; four perception cards with no grid override; three new
+waveforms; the five `.slot` classes; the extra-watcher line outside the grid; the facts span rule.
+
+
 ## the Alerts card sat in half a row because a CSS comment was written with `#`, and the rest of the page had two standards for one thing
 
 Asked why the About page still read as untidy after the perception card was fixed, the answer was two independent

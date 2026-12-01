@@ -1869,7 +1869,7 @@ ck("observe mode still relays", "data: [DONE]" in body.decode())
 ck("observe mode records nothing", call(port2, "/api/requests")[1]["requests"] == [])
 ck("observe mode says so", call(port2, "/api/status")[1]["mode"] == "observe")
 
-_, srv3, port3 = sidecar("proxy", key="sekret")
+hub3, srv3, port3 = sidecar("proxy", key="sekret")
 try:
     call(port3, "/api/status")
     ck("keyed sidecar refuses unkeyed /api", False)
@@ -4107,6 +4107,11 @@ _slot_html = {m.group(2) for m in re.finditer(r'class="([^"]*)"[^>]*?\bid="([^"]
               if "slot" in m.group(1).split()}
 _slot_js = set(re.findall(r'slot\("([^"]+)"', _mjs2)) | {
     x for pair in re.findall(r'trend\("[^"]+", "([^"]+)", "([^"]+)"', _mjs2) for x in pair}
+# text() counts as writing a slot: the engine row's four slot lines (waiting, prompt-toks, step-size, drafts,
+# per-draft) were marked up as .small WITHOUT the slot class, so the row had three fixed lines and two that could
+# wrap -- and at 1100px "Generation" came out two lines tall. Making them .slot is what makes the page's own rule
+# ("a slot is a fixed line that never wraps: it ellipsizes") true for every card in a 4-up row; these lines were
+# always written, just by text() rather than slot().
 # The sidecar cards are filled from a literal table of ids rather than from top-level slot("id") calls, because
 # one row of the table is one card and the payload entries arrive in order. The table is still literal text in
 # the JS, so this check keeps its teeth: a slot in the markup that no table row names is still "never written".
@@ -4116,8 +4121,15 @@ if _tab:
     _slot_js |= {x for x in re.findall(r'"([a-z0-9-]+)"', _tab.group(1)) if x in _slot_html}
 ck("every slot the page writes is declared in the markup (an undeclared one silently stops rendering)",
    _slot_js <= _slot_html, f"missing from HTML: {sorted(_slot_js - _slot_html)}")
+# text() counts as writing a slot too. The engine row's four slot lines (waiting, prompt-toks, step-size, drafts,
+# per-draft) were marked up as .small WITHOUT the slot class, so that row had three fixed lines and two that could
+# wrap -- and at 1100px "Generation" came out two lines tall, breaking the ladder of the whole row. Marking them
+# .slot makes the page's own rule ("a slot is a fixed line that never wraps: it ellipsizes") true for every card in
+# a 4-up row; they were always written, just by text() rather than slot(). The declared-in-markup check above stays
+# narrow on purpose: a text() target is usually a value, not a slot.
+_slot_written = _slot_js | set(re.findall(r'text\("([^"]+)"', _mjs2))
 ck("and every slot in the markup is written (a stale one shows a dash forever)",
-   _slot_html <= _slot_js, f"never written: {sorted(_slot_html - _slot_js)}")
+   _slot_html <= _slot_written, f"never written: {sorted(_slot_html - _slot_written)}")
 ck("a slot is one line: nowrap, ellipsis, tabular digits",
    ".slot{" in _wc and all(x in _wc.split(".slot{")[1][:260]
                            for x in ("white-space:nowrap", "text-overflow:ellipsis",
@@ -4243,6 +4255,118 @@ ck("it goes out on fd 2 as well as through a logger, and the logger is bound on 
    "version bound it only in the `except` arm, so the report printed nothing at all for an hour",
    "_os.write(2," in PLG and "_R9700_LOG.info(_R9700_MSG)" in PLG
    and sum(1 for ln in PLG.splitlines() if ln.strip().startswith("_R9700_LOG = ")) == 2)
+
+
+# --------------------------------------------------------------------------------  the fleet routes
+# /api/sidecars and /api/gate used to be answered by the door ONLY. Measured on this box: a Monitor opened on the
+# webui port asked for both every tick, took a 404 from each (six in three polls), and hid the "CPU serves" band on
+# the machine where those serves are running. So the sidecar answers them too -- and the read has to stay ONE
+# implementation, shared with the door.
+import http.server, importlib.util as _ilu
+_gw_src = (Path(ROOT) / "serve" / "gateway.py").read_text(encoding="utf-8")
+_fleet_spec = _ilu.spec_from_file_location("fleet_under_test", Path(ROOT) / "serve" / "lib" / "fleet.py")
+FL = _ilu.module_from_spec(_fleet_spec)
+_fleet_spec.loader.exec_module(FL)
+
+ck("the entry grammar is one function, not a copy per port (name before the ://, bare urls numbered)",
+   FL.state_pairs(["embed=http://127.0.0.1:1/x", "http://127.0.0.1:2/y", ""])
+   == [("embed", "http://127.0.0.1:1/x"), ("sidecar2", "http://127.0.0.1:2/y")],
+   FL.state_pairs(["embed=http://127.0.0.1:1/x", "http://127.0.0.1:2/y", ""]))
+ck("a url carrying a query string still splits on the FIRST = before the ://",
+   FL.state_pairs(["a=b=http://127.0.0.1:1/s?x=1"]) == [("a", "b=http://127.0.0.1:1/s?x=1")],
+   FL.state_pairs(["a=b=http://127.0.0.1:1/s?x=1"]))
+
+
+class _Watcher(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_a):
+        pass
+
+    def do_GET(self):
+        body = ({"health": 200, "rates": {"rate": 12.0}, "serve": {"threads": 16}, "host": {"embed_rss_kb": 4096}}
+                if self.path.endswith("/state.json") else {"closed": False, "config": {"policy": "observe"}})
+        raw = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+_wsrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Watcher)
+threading.Thread(target=_wsrv.serve_forever, daemon=True).start()
+_wp = _wsrv.server_address[1]
+ck("a watcher that is down becomes an ENTRY in the blob, not an exception and not a missing card",
+   json.loads(FL.fetch_states_sync([f"dead=http://127.0.0.1:1/nope"])).get("sidecars", [{}])[0].get("error"),
+   "the row still renders, with the failure inside it")
+_d = json.loads(FL.fetch_states_sync([f"embed=http://127.0.0.1:{_wp}/state.json",
+                                      f"dead=http://127.0.0.1:1/nope"]))
+ck("and one live watcher beside a dead one still reports its own numbers",
+   len(_d["sidecars"]) == 2 and _d["sidecars"][0]["health"] == 200 and "error" in _d["sidecars"][1],
+   [x.get("name") for x in _d["sidecars"]])
+ck("mirror_url answers None for a door that is not there -- a port that does not run the gate does not invent one",
+   FL.mirror_url(f"http://127.0.0.1:1/api/gate") is None, "None, not a synthesized gate")
+_calls = []
+_c = FL.SyncCache(0.05)
+for _ in range(3):
+    _b = _c.get(lambda: (_calls.append(1) or b"x"))
+ck("the TTL cache collapses three polls into one fan-out (N tabs must not buy N watcher fetches)",
+   len(_calls) == 1 and _b == b"x", f"{len(_calls)} refreshes")
+
+W.FLEET_SPEC = [f"embed=http://127.0.0.1:{_wp}/state.json", "dead=http://127.0.0.1:1/nope"]
+W.FLEET_CACHE = FL.SyncCache(0.0)
+ck("the webui sidecar now answers /api/sidecars, naming each entry after the route it fronts",
+   (lambda r: r is not None and len(r.get("sidecars") or []) == 2
+    and r["sidecars"][0]["name"] == "embed" and "error" in r["sidecars"][1])(hub3.api("/api/sidecars")),
+   "one route, one shape, whichever port answers")
+W.GATE_URL = f"http://127.0.0.1:{_wp}/api/gate"
+W.GATE_CACHE = FL.SyncCache(0.0)
+ck("and /api/gate as a MIRROR of the door: the door's own bytes, not a gate modelled from the engine's metrics",
+   (hub3.api("/api/gate") or {}).get("config", {}).get("policy") == "observe",
+   "the payload the page already knows how to render")
+W.FLEET_SPEC, W.GATE_URL = [], ""
+ck("with no fleet configured the routes stay UNANSWERED: an empty list and no route look the same to a card and "
+   "mean opposite things to an operator",
+   hub3.api("/api/sidecars") is None and hub3.api("/api/gate") is None, "404, not []")
+
+ck("the door uses the SAME read (two fan-outs of the watchers would be two claims about the CPU serves)",
+   "fleet.state_pairs(SIDECAR_STATE)" in _gw_src and "fleet.Cache(SC_TTL)" in _gw_src
+   and "urllib.request.urlopen(url, timeout=4)" not in _gw_src,
+   [l for l in _gw_src.splitlines() if "fleet." in l][:4])
+ck("the page stops hammering a route that does not exist: back off after an absent route, ask again in 30 s",
+   "const ROUTE_BACKOFF = new Map()" in _mjs2 and "routeBackedOff(\"/api/sidecars\")" in _mjs2
+   and "routeBackedOff(\"/api/gate\")" in _mjs2, "a 404 per tick is a console nobody reads")
+ck("and a row that is missing says WHY, in the band above where it would have been",
+   all(f'id="{i}"' in _wh for i in ("band-now-side", "band-recent-gate"))
+   and 'note.textContent = "no sidecar row here' in _mjs2 and 'gnote.textContent = "no gate row here' in _mjs2,
+   "hidden with no reason is indistinguishable from nothing to watch")
+
+# ---- the Monitor's four-up idiom, measured in a browser (tests/measure-monitor.mjs) and pinned here ----
+ck("the perception row is four cards, not one card stretched across the grid (measured tracks were [1336,0,0,0])",
+   all(f'id="{i}"' in _wh for i in ("percept-speed-card", "percept-engine-card", "percept-rules-card"))
+   and not re.search(r"section\.perception\{[^}]*grid-template-columns", _mcss),
+   [l for l in _mcss.splitlines() if "section.perception" in l][:2])
+ck("its four cards read only fields /api/status already carries (no new endpoint, no second aggregation)",
+   all(f'text("{i}"' in _mjs2 or f'slot("{i}"' in _mjs2 for i in
+       ("percept-rt", "percept-tasks", "percept-engines", "percept-vad", "percept-langs", "percept-fail")),
+   "the ledger split is a layout of data the page already had")
+ck("every card in the Now row carries a waveform, so the KV card's waveform no longer leaves three cards 62% empty",
+   all(f'id="{i}"' in _wh for i in ("run-spark", "nowgen-spark", "spec-spark"))
+   and all(f'spark($("{i}"' in _mjs2 for i in ("run-spark", "nowgen-spark", "spec-spark")),
+   "series come from the same history ring; each anchored at 0")
+ck("the Now row's slot lines are all .slot (the page's own rule: a fixed line that ellipsizes, never wraps)",
+   all(re.search(rf'class="small slot"[^>]*id="{i}"', _wh) for i in
+       ("waiting", "prompt-toks", "step-size", "drafts", "per-draft")), "a wrapping slot shifts one card's ladder")
+ck("the sidecar row matches entries by the route they front, not by position in the payload",
+   'const byRoute = (want)' in _mjs2 and 'byRoute(want)' in _mjs2,
+   "an index turns the row into a claim about ORDER")
+ck("an entry the row has no card for is NAMED, not dropped -- and the note sits outside the grid, because a grid "
+   "child changes how many columns auto-fit creates",
+   'id="sidecars-extra"' in _wh and "watcher reported and is not drawn here" in _mjs2
+   and _wh.index('id="sidecars-extra"') > _wh.index('id="rerank-mem"')
+   and _wh.index('id="sidecars-extra"') > _wh.rindex("</section>", 0, _wh.index('id="perception"')),
+   "measured inside the grid: the row went 661/661 to 323.5x4 with two columns empty")
+ck("the requests panel's odd last fact spans its row (ten facts in three columns left a 248px row in a 765px area)",
+   "#req-facts>:last-child:nth-child(3n+1){grid-column:1/-1}" in _mcss, "no half-empty row at the end of a list")
 
 print("PASS" if fail == 0 else "FAIL", f"({fail} failing)")
 sys.exit(1 if fail else 0)
