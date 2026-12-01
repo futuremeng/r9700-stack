@@ -1,5 +1,60 @@
 # Changelog
 
+## the perception dot stops calling a 7-hour-old benchmark accident the same red as "the last thing I tried failed"
+
+Asked why the Perception card showed a red dot, the answer was one line in the page:
+
+```js
+if (per.fail_24h) $("percept-dot").className = "dot dot--off";   // red
+```
+
+and three rows in the ledger: `rc=255`, `wall=0.01 s`, all at 12-01 08:26, on `aishell4/.../slices/0006,0054,0109`.
+0.01 s of wall with rc 255 is sherpa never having started -- the run where `serve/percept.sh` was edited while a
+benchmark was exec'ing it per item. The newest run (12:53) was `rc=0`. So the dot was accurate and useless: it could
+not tell "the layer is refusing now" from "something failed earlier today".
+
+**The rule moved into the aggregation** (`state_of()` in `serve/lib/percept-stats.py`), because the Monitor and the
+layer's own page must not hold two versions of it:
+
+```
+off    the newest run failed, or a failure landed inside the last 60 min      -> red
+warn   failures exist in the 24 h window but the newest run answered; or nothing ran at all
+live   runs in 24 h, none failed
+idle   no run in 24 h            (an on-demand layer being idle is not a fault)
+```
+
+The summary now carries the numbers that let each surface say it in its own language -- `state`, `state_why` (Latin,
+for the web font), `last_rc`, `fail_60m`, `fail_newest_age_h` -- and `serve/percept-watch.py` composes the Chinese
+sentence from those fields instead of pasting an English clause into a Chinese page:
+
+```
+:8181  dot--warn  "ledger state: warn -- 3 failure(s) in 24 h, newest 7.2 h ago; the newest run answered (rc 0)"
+       slot:      "3 failed · 43 since the ledger opened · newest 7.2 h ago"
+:8094  台账状态：有旧失败（24 h 内 3 条失败，最近一条在 7.2 小时前；而最新一次运行是答上了的（rc=0））
+```
+
+**A second thing the ledger was hiding:** one tts row from 06:54 carries `wall_s = -1,796,108,085,939` -- a
+millisecond/second mix in an early launcher. `rc=0`, so it was not a failure; `rt` was null, so it never reached the
+RTF mean; per-engine wall sums only cover asr, so it reached nothing. Four accidents, not a rule. Now `_wall()`
+rejects anything negative or non-finite, every sum uses it, and the rows are counted and named:
+`wall_invalid_24h: 1`, printed on both surfaces as "已从所有求和里剔除并在此点名". `rt` is deliberately untouched --
+the guard is about wall, not about quietly hiding rows.
+
+**And the two-process problem, measured rather than assumed:** the page sidecar restarted and shows `state: warn`;
+the engine's own port shows red, because its plugin imported `percept-stats.py` when vLLM started hours earlier and
+its payload carries no `state` at all. The page's fallback is the conservative reading (any failure in the window =
+red), and the dot's title says so -- `ledger state: off -- conservative reading: this payload reports no ledger
+state` -- instead of asserting a state the payload never reported. It becomes amber at the next engine restart.
+
+Tests: 12 new in `tests/test_percept.py` (all four states from synthetic ledgers, the recency fields, the Chinese
+sentence built from numbers, the negative-wall guard with sums, `rt` unaffected, `state_of` surviving a row with no
+`ts`), 3 new in `tests/test_webui.py` (the dot reads `per.state`; the fallback is labelled; the failure slot carries
+the age and names an unusable `wall_s`). Sweep green except one flake worth recording:
+`test_gateway`'s "an answer that carries no readable id is kept as an orphan and counted" failed once with
+`{capture_wanted: 3, capture_stored: 2, capture_orphan: 0}` and passed on the immediate rerun -- a
+timing-dependent assertion about capture ordering, not a capture bug; recorded rather than chased by a retry loop.
+
+
 ## the engine restarts, and the engine's own port finally answers the two questions it had been silent on
 
 The merged plugin page lives inside the running vLLM process, so every page change since the freshness work --

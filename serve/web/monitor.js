@@ -1416,16 +1416,37 @@ function paintPerception(per) {
   // below already arrives on /api/status from serve/lib/percept-stats.py -- the split is a layout of data the page
   // already had, not a new endpoint.
   text("percept-day", String(per.runs_24h || 0));
-  if (per.fail_24h) $("percept-dot").className = "dot dot--off";
-  else if (!per.runs_24h) $("percept-dot").className = "dot dot--warn";
-  else $("percept-dot").className = "dot dot--live";
+  // The dot is the LEDGER's state, computed once in serve/lib/percept-stats.py, not a rule invented here. The
+  // difference matters: "3 runs failed sometime in the last 24 h" used to be the same red as "the last thing this
+  // box tried failed" -- measured on this box, the red was 3 rc=255 rows from a benchmark whose launcher I edited
+  // mid-run (7 h old, wall 0.01 s: sherpa never started) while the newest run had answered. Red now means
+  // off = the newest run failed, or a failure landed in the last hour. warn = older failures inside the window,
+  // or nothing ran. An older webui.py carries no `state`: fall back to the old reading rather than lighting green.
+  const stKnown = !!per.state;
+  const st = per.state || (per.fail_24h ? "off" : (!per.runs_24h ? "idle" : "live"));
+  $("percept-dot").className = "dot " + (st === "off" ? "dot--off" : st === "live" ? "dot--live" : "dot--warn");
+  // A port whose payload predates `state` gets the CONSERVATIVE reading (any failure in the window = red), and the
+  // title says so instead of asserting a state this payload never reported. Measured on this box right after the
+  // change: the page sidecar carried `state: warn` (amber) while the engine's own port -- whose plugin imported the
+  // stats module when vLLM started, hours earlier -- carried no `state` at all and fell back to red. Same ledger,
+  // two processes, two import times: the honest answer there is "this payload cannot tell me how recent it is".
+  $("percept-dot").title = `ledger state: ${st}` + (per.state_why ? ` -- ${per.state_why}`
+                          : stKnown ? "" : " -- conservative reading: this payload reports no ledger state")
+                          + " (the run ledger, not a service port: this layer is on demand)";
   slot("percept-last",
        `${last.task || "never run here"} \u00b7 ${isnum(last.audio_s) ? dnum(last.audio_s, 1) : "\u2014"} s audio`
        + ` / ${isnum(last.wall_s) ? dnum(last.wall_s, 1) : "\u2014"} s wall`,
        `last serve/percept.sh: ${last.input || "no input recorded"} (rc ${last.rc === undefined ? "?" : last.rc})`);
-  slot("percept-fail", `${per.fail_24h || 0} failed \u00b7 ${per.runs_total || 0} since the ledger opened`,
-       "failures in the last 24 h and every run this ledger has ever recorded; a nonzero failure count is the"
-       + " layer refusing (missing model, unpinned core, MEM_FLOOR) rather than the box being broken");
+  slot("percept-fail", `${per.fail_24h || 0} failed \u00b7 ${per.runs_total || 0} since the ledger opened`
+       + (per.fail_newest_age_h !== undefined && per.fail_newest_age_h !== null
+          ? ` \u00b7 newest ${dnum(per.fail_newest_age_h, 1)} h ago` : ""),
+       (per.state_why || "no ledger state in this payload")
+       + " -- a failure row is the layer refusing (missing model, unpinned core, MEM_FLOOR), a launcher that died"
+       + " before its binary started (wall ~0.01 s, rc 255: editing serve/percept.sh while a bench execs it per"
+       + " item), or a killed run; the ledger keeps all of them, which is why the dot distinguishes newest from"
+       + " older"
+       + (per.wall_invalid_24h ? ` -- and ${per.wall_invalid_24h} row(s) carry a wall_s that cannot be a`
+                                + " measurement (negative or non-finite): dropped from every sum, named here" : ""));
 
   text("percept-rt", isnum(per.rt_mean_24h) ? dnum(per.rt_mean_24h, 1) : "\u2014");
   slot("percept-rt-last", `last run rt ${isnum(per.rt_last) ? dnum(per.rt_last, 1) : "\u2014"}\u00d7`,

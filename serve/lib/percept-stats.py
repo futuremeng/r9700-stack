@@ -51,6 +51,51 @@ def _num(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
+# A run whose wall clock came out negative is a broken measurement, not a number to average. The first such row on
+# this box is a 2026-12-01 tts row carrying wall_s = -1,796,108,085,939 -- a millisecond/second mix in an early
+# launcher. rc=0, so it is not a failure; rt was null, so it never reached the RTF mean; per-engine wall sums only
+# cover asr, so it reached nothing either. That is four accidents, not a rule: the rule is that a wall below zero
+# (or non-finite) is dropped from every sum and NAMED, because a sum that quietly includes it is a claim about cost
+# that no run ever paid.
+FAIL_RECENT_S = 3600
+
+
+def _wall(r):
+    """A usable wall time, or None. `wall_s < 0` and NaN/inf are measurement failures."""
+    v = _num(r.get("wall_s"))
+    if v is None or v < 0 or v != v or v in (float("inf"), float("-inf")):
+        return None
+    return v
+
+
+def state_of(rows, day, now=None):
+    """(state, why) for the ledger -- one rule, so the dot on the Monitor and the sentence on the layer's own page
+    cannot disagree, and so "something failed at some point in 24 h" is not the same colour as "the last thing this
+    box tried failed".
+
+    off   the newest run failed, or a failure landed inside the last FAIL_RECENT_S seconds: right now, go look
+    warn  failures exist in the 24 h window but the newest run answered (measured on this box: 3 rc=255 rows from a
+          benchmark whose launcher was edited mid-run, 7 h old, newest run rc=0), or nothing ran at all
+    live  runs in 24 h and none of them failed
+    """
+    now = now if now is not None else time.time()
+    if not day:
+        return "idle", "no run in 24 h"
+    last = rows[-1] if rows else {}
+    last_rc = last.get("rc")
+    fails = [r for r in day if r.get("rc") != 0]
+    recent = [r for r in fails if now - r.get("ts", 0) < FAIL_RECENT_S]
+    if last_rc not in (0, None):
+        return "off", f"the newest run failed (rc {last_rc})"
+    if recent:
+        return "off", f"{len(recent)} failure(s) within the last {FAIL_RECENT_S // 60} min"
+    if fails:
+        age = (now - max(r.get("ts", 0) for r in fails)) / 3600.0
+        return "warn", (f"{len(fails)} failure(s) in 24 h, newest {age:.1f} h ago; "
+                        f"the newest run answered (rc 0)")
+    return "live", f"{len(day)} run(s) in 24 h, none failed"
+
+
 def summarize(rows, now=None):
     now = now if now is not None else time.time()
     day = [r for r in rows if now - r.get("ts", 0) < 86400]
@@ -84,7 +129,7 @@ def summarize(rows, now=None):
         if _num(r.get("rt")):
             e["last_rt"] = r["rt"]
         for k in ("audio_s", "wall_s"):
-            v = _num(r.get(k))
+            v = _num(r.get(k)) if k == "audio_s" else _wall(r)
             if v:
                 e[k] += v
         if str(r.get("escalated", 0)) == "1":
@@ -96,7 +141,19 @@ def summarize(rows, now=None):
             if tag:
                 langs[tag] = langs.get(tag, 0) + 1
 
+    state, why = state_of(rows, day, now)
+    bad_wall = [r for r in day if _num(r.get("wall_s")) is not None and _wall(r) is None]
+    fails = [r for r in day if r.get("rc") != 0]
+    # the numbers a surface needs to say the SAME sentence in its own language. `state_why` is the Latin sentence
+    # (serve/web/* is Latin-only: the body font ships a Latin subset); serve/percept-watch.py builds the Chinese one
+    # from these fields instead of pasting an English clause into a Chinese page.
+    last_rc = (rows[-1].get("rc") if rows else None)
     return {"runs_total": len(rows), "runs_24h": len(day), "fail_24h": len(day) - len(ok),
+            "state": state, "state_why": why, "last_rc": last_rc,
+            "fail_60m": len([r for r in fails if now - r.get("ts", 0) < FAIL_RECENT_S]),
+            "fail_newest_age_h": (round((now - max((r.get("ts", 0) for r in fails), default=0)) / 3600.0, 1)
+                                  if fails else None),
+            "wall_invalid_24h": len(bad_wall),
             "per_task": per_task, "per_engine": per_engine, "escalated_24h": escalated,
             "vad_24h": vad_split, "langs_24h": sorted(langs.items(), key=lambda kv: (-kv[1], kv[0]))[:3],
             "engine_field_rows_24h": keyed,
@@ -114,7 +171,25 @@ def engline(s, fmt=None):
         eng = "未记录（旧行）" if eng0 == "unknown" else eng0
         bits.append(f"{eng} <b>{v['runs']}</b> 次（rt {f(v['last_rt'], 1)}×，音频 {f(v['audio_s'], 0)} s / "
                     f"墙钟 {f(v['wall_s'], 0)} s" + (f"，失败 {v['fails']}" if v["fails"] else "") + "）")
-    out = "24 h 按引擎：" + " · ".join(bits) if bits else "24 h 内没有 asr 运行"
+    # Chinese sentence, built from the shared numbers -- not the Latin page's sentence pasted in next door.
+    st = s.get("state") or "?"
+    stw = {"live": "正常", "warn": "有旧失败", "off": "最近失败", "idle": "24 h 内无运行"}.get(st, st)
+    bits_why = []
+    if st == "off":
+        bits_why.append(f"最新一条 rc={s.get('last_rc')}" if s.get("last_rc") not in (0, None)
+                        else f"{s.get('fail_60m', 0)} 条失败落在最近 60 分钟内")
+    elif st == "warn":
+        bits_why.append(f"24 h 内 {s.get('fail_24h', 0)} 条失败，最近一条在 {s.get('fail_newest_age_h')} 小时前；"
+                        "而最新一次运行是答上了的（rc=0）")
+    elif st == "live":
+        bits_why.append(f"24 h 内 {s.get('runs_24h', 0)} 条运行，无一失败")
+    else:
+        bits_why.append("24 h 内没有任何运行（按需层闲置不等于坏）")
+    out = f"台账状态：{stw}（{'，'.join(bits_why)}）"
+    if s.get("wall_invalid_24h"):
+        out += (f"<br><small>有 {s['wall_invalid_24h']} 行的 wall_s 不可用（负数或非有限）——已从所有求和里剔除并在此点名，"
+                '不让它变成谁也没付过的成本。</small>')
+    out += "<br>24 h 按引擎：" + " · ".join(bits) if bits else "24 h 内没有 asr 运行"
     esc = s.get("escalated_24h") or 0
     out += f" ｜ auto 升级 {esc} 次"
     if esc:

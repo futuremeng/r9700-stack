@@ -487,5 +487,52 @@ with tempfile.TemporaryDirectory() as td:
        p.returncode != 0 and "ALIGN_CMD" in p.stderr, p.stderr[:200])
     ck("DRY align shows the unset command rather than a fake one", "<ALIGN_CMD unset>" in run("align").stdout)
 
+
+# -------------------------------------------------------------------------------- the ledger's own state
+# The dot on the Monitor used to be lit by a rule written in the page (`fail_24h` -> red), which made a 7-hour-old
+# benchmark accident and a fresh refusal the same colour. The rule now lives in the aggregation, so the Monitor and
+# the layer's own page cannot disagree -- and it distinguishes newest/recent from merely-present.
+print("--- the ledger answers 'how recent was the last failure', not just 'was there one'")
+import importlib.util as _ilu3, time as _t3
+_sp3 = _ilu3.spec_from_file_location("pstats_state", os.path.join(ROOT, "serve", "lib", "percept-stats.py"))
+PS3 = _ilu3.module_from_spec(_sp3)
+_sp3.loader.exec_module(PS3)
+_now = 1_800_000_000
+
+
+def _row(rc, age_s, task="asr", wall=1.0, audio=1.0, eng="aed", rt="auto"):
+    return {"ts": _now - age_s, "task": task, "rc": rc, "wall_s": wall, "audio_s": audio,
+            "rt": (None if rt is None else rt if rt != "auto" else (wall / audio if audio else None)),
+            "engine_final": eng, "vad": "0"}
+
+
+for name, rows, want in [
+        ("newest run failed", [_row(0, 7200), _row(255, 60)], "off"),
+        ("failure inside the hour", [_row(255, 300), _row(0, 60)], "off"),
+        ("only old failures", [_row(255, 9 * 3600), _row(0, 60)], "warn"),
+        ("nothing in 24 h", [_row(0, 48 * 3600)], "idle"),
+        ("clean window", [_row(0, 600), _row(0, 300)], "live")]:
+    got = PS3.summarize(rows, now=_now)
+    ck(f"{name} -> state {want}", got.get("state") == want, f"{got.get('state')} / {got.get('state_why')}")
+_olds = PS3.summarize([_row(255, 9 * 3600), _row(0, 60)], now=_now)
+ck("and the surface gets the numbers to say it in its own language (age, newest rc, per-hour count)",
+   _olds["fail_24h"] == 1 and _olds["fail_newest_age_h"] == 9.0 and _olds["last_rc"] == 0
+   and _olds["fail_60m"] == 0, {k: _olds.get(k) for k in ("fail_24h", "fail_newest_age_h", "last_rc", "fail_60m")})
+ck("the Chinese page's sentence is composed from those fields, not an English clause pasted next door",
+   "台账状态：有旧失败" in PS3.engline(_olds) and "9.0 小时前" in PS3.engline(_olds)
+   and "failure(s) in 24 h" not in PS3.engline(_olds), PS3.engline(_olds).split("<br>")[0])
+
+_gw = PS3.summarize([_row(0, 600, wall=-1796108085939), _row(0, 300, wall=1.0), _row(0, 200, wall=1.0)],
+                    now=_now)
+ck("a negative wall_s is dropped from every sum and named, never averaged into a cost claim",
+   _gw["wall_invalid_24h"] == 1 and _gw["per_engine"]["aed"]["wall_s"] == 2.0
+   and "wall_s 不可用" in PS3.engline(_gw), _gw["per_engine"])
+_gr = PS3.summarize([_row(0, 600, wall=-5, audio=5.0, rt=None), _row(0, 300, wall=2.0, audio=2.0)], now=_now)
+ck("and rt is untouched by the guard: it is about wall, not about quietly hiding rows",
+   _gr["rt_mean_24h"] == 1.0 and _gr["wall_invalid_24h"] == 1, _gr["rt_mean_24h"])
+ck("state_of survives rows with no ts at all (a half-written row must not crash a page)",
+   PS3.state_of([{"task": "asr", "rc": 0}], [_row(0, 60)], now=_now)[0] in ("live", "warn"),
+   PS3.state_of([{"task": "asr", "rc": 0}], [_row(0, 60)], now=_now))
+
 print("\nfailures:", fail)
 sys.exit(1 if fail else 0)

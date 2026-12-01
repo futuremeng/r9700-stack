@@ -4349,6 +4349,19 @@ ck("its four cards read only fields /api/status already carries (no new endpoint
    all(f'text("{i}"' in _mjs2 or f'slot("{i}"' in _mjs2 for i in
        ("percept-rt", "percept-tasks", "percept-engines", "percept-vad", "percept-langs", "percept-fail")),
    "the ledger split is a layout of data the page already had")
+ck("the perception dot is the LEDGER's state (computed once in serve/lib/percept-stats.py), not a rule the page"
+   " invents -- 'something failed 7 h ago' must not be the same red as 'the last run failed'",
+   "const st = per.state ||" in _mjs2 and 'st === "off" ? "dot--off"' in _mjs2
+   and '"dot--warn"' in _mjs2 and 'percept-dot").title = `ledger state:' in _mjs2,
+   [l for l in _mjs2.splitlines() if "per.state" in l][:2])
+ck("and a payload that predates `state` says so instead of asserting a state it never reported (the engine's own"
+   " port imported the stats module hours before the change landed: same ledger, two import times)",
+   "const stKnown = !!per.state" in _mjs2
+   and "conservative reading: this payload reports no ledger state" in _mjs2, "fallback is labelled, not silent")
+ck("the failure slot carries the recency the dot is based on, and names an unusable wall_s rather than summing it",
+   "per.fail_newest_age_h" in _mjs2 and "per.wall_invalid_24h" in _mjs2
+   and "dropped from every sum, named here" in _mjs2, "the number behind the colour is on screen")
+
 ck("every card in the Now row carries a waveform, so the KV card's waveform no longer leaves three cards 62% empty",
    all(f'id="{i}"' in _wh for i in ("run-spark", "nowgen-spark", "spec-spark"))
    and all(f'spark($("{i}"' in _mjs2 for i in ("run-spark", "nowgen-spark", "spec-spark")),
