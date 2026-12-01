@@ -1,5 +1,58 @@
 # Changelog
 
+## the engine restarts, and the engine's own port finally answers the two questions it had been silent on
+
+The merged plugin page lives inside the running vLLM process, so every page change since the freshness work --
+`data-assets`, versioned asset URLs, ETag/304, and the perception block -- was live on the page **sidecar** (`:8181`)
+and the door (`:8080`, which proxies the sidecar) while `:8180` kept answering "no" to both. Restarted the engine to
+close that gap.
+
+Sequence, with the numbers:
+
+```
+15:21:45  door /api/gate inflight 0, engine running 0 / waiting 0   (idle: the cheap moment)
+15:21:55  STOP=1 bash serve/native-flashnext.sh  -> "leftover vLLM processes after STOP: 0"
+          VRAM per card 32,172,892,160 -> 59,916,288 B (the ranks really went away)
+15:22:0x  DRY=1 bash serve/native-flashnext.sh   -> arg-for-arg identical to the live cmdline
+          (only difference: the running process was `python3 .../bin/vllm`, the script execs `.../bin/vllm`)
+15:22:12  bash serve/native-flashnext.sh         -> pid 1032098
+15:25:03  /health 200                             (~2 min 51 s: 4x TP load, compile cache warm in
+                                                   VLLM_CACHE_ROOT=~/vllm-native-cache, three graph-capture
+                                                   rounds of 5-6 s each, "Application startup complete")
+```
+
+What landed, measured on both ports after:
+
+```
+:8180 mode=merged  assets=8538f3f46273  perception keys=17 runs24h=43 usage=6 model_rows=5
+:8181 mode=observe assets=8538f3f46273  perception keys=17 runs24h=43 usage=6 model_rows=5
+:8180/monitor  data-assets="8538f3f46273"  5 versioned /web refs
+               monitor.js: ETag "ca7e7886d919457a5685" + no-cache -> If-None-Match 304
+               ?v=ca7e7886d919 -> public, max-age=31536000, immutable
+```
+
+Functionally: engine chat 200 with content and reasoning both populated (31 tokens), `spec_decode_num_accepted_tokens_total`
+moving (MTP=2 still live), `/v1/models` = `Qwen3.8` at 262,144, through the door chat/embeddings/rerank/monitor all
+200, `MemAvailable` 30 GiB, and `render-monitor` BAD=0 on **both** :8181 and :8180 -- the merged page now passes the
+same harness as the sidecar page.
+
+The browser pass over `:8180` is also what shows the fleet design holding: there the sidecar and gate rows stay
+hidden and the two band notes appear, naming the reason ("this port answers no /api/sidecars ... the door and the
+page sidecar do"), and the two 404s happen once per page visit rather than once per tick. Leaving the fleet read out
+of the engine process is the decision, not an oversight: `Hub.api` is synchronous, the plugin calls it from an async
+FastAPI route, and a watcher fan-out with 4 s timeouts would park vLLM's own API-server event loop -- the exact
+failure class measured at the door on 2026-11-15 (`/api/sidecars` 1245 ms -> 203 ms after moving it off the loop).
+And the merged page is the page that disappears when the engine is down, which makes it the wrong place to watch the
+CPU serves that outlive it.
+
+One trap worth recording, because it cost me the engine's log for ten minutes: `serve/native-flashnext.sh` prints
+`(log: $HOME/logs/vllm-HHMMSS.log)` but never redirects there -- its last line is `exec "$VENV/bin/vllm" ...`, so
+the engine inherits **the caller's** stdout. `setup.py` is the caller that redirects; a hand-typed
+`LOG=x bash serve/native-flashnext.sh` prints a path it will not write to. The running process's log is now at the
+path its launch line promised (`~/logs/vllm-restart-1522.log`) -- `mv` of an open log is safe, the fd follows the
+inode.
+
+
 ## the Monitor page gets re-laid out, and the biggest hole was a band that was not there at all
 
 Asked to tidy the Monitor the same way the About page was tidied, the first act was to measure it in a browser

@@ -2419,3 +2419,25 @@ forwarded). Stopping the door logs 9 `RuntimeError: coroutine ignored GeneratorE
 but it is pending" for in-flight client tasks; counted 60 s later, still 9 -- teardown of the old process, not a
 leak. Read that before bisecting it; and several pre-existing labels wrap at the 248px
 four-up width between 980 and ~1212px, which this pass did not attempt.
+
+## The engine's own port answers for the perception layer and its own assets (2026-12-01)
+
+`:8180` runs the merged plugin page inside the vLLM process, so it lagged every page change until the process
+restarted. Restart cost measured: idle check (door inflight 0, engine running/waiting 0) -> `STOP=1` clears all ranks
+in 10 s and VRAM falls 32.17 GB -> 0.06 GB per card -> `DRY=1` diff against the live cmdline (arg-for-arg identical)
+-> up and `health=200` in ~2 min 51 s with a warm compile cache.
+
+After: `:8180` and `:8181` return the same `assets.fingerprint` and the same 17-key `perception` block (only `mode`
+differs), the served HTML carries `data-assets` and five `?v=` refs, `monitor.js` answers ETag + `no-cache` and 304
+on `If-None-Match`, and the versioned URL gets `immutable`. `render-monitor` is BAD=0 on both ports.
+
+Fleet decision, restated where it can be found: `/api/sidecars` and `/api/gate` stay unanswered on the engine port,
+and the page now says so in the band instead of hiding the rows. Reason -- `Hub.api` is synchronous and the plugin
+calls it from an async FastAPI route, so a watcher fan-out (4 s timeout each) would park the engine's API-server
+event loop; and the merged page is the one that vanishes when the engine is down, so it is the wrong observer of the
+CPU serves that outlive it.
+
+Launcher trap: `serve/native-flashnext.sh` prints `(log: .../vllm-HHMMSS.log)` but does not redirect -- it ends in
+`exec "$VENV/bin/vllm"`, so the engine inherits the caller's stdout. `setup.py` redirects; a hand launch does not,
+and the printed path then does not exist. (Moving an open log file is safe: the fd follows the inode, and the engine
+kept writing after the `mv`.)
