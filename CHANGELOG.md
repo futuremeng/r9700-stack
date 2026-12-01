@@ -1,5 +1,36 @@
 # Changelog
 
+## the About page's new command row gets re-laid out, because six panes of wrapped commands is not a layout
+
+The perception call blocks landed as six equal columns in one auto-fit row at the stylesheet's existing 26rem
+floor. Measured against that floor rather than by eye: 416 px minus 28 px of pane padding = 388 px, and
+`pre.code` renders 12px/1.6 monospace at ~7.2 px per glyph -> **~54 characters per line**. Forty of the 44 lines
+were longer than that, up to 104 characters, and `pre.code` is `white-space: pre-wrap` with
+`overflow-wrap: anywhere` -- so commands did not merely wrap, they could break *inside a filename*. A pane reading
+`meeting.16k.diar` / `.txt` is a command nobody copies, even though the Copy payload is intact.
+
+- **The text is hard-wrapped at 60 characters and the column floor moved to 30rem** (480 px − 28 px = ~63 mono
+  glyphs). Those two numbers are one claim, so `tests/test_webui.py` checks both: no usage line over 60, and the
+  `minmax(30rem` floor present in `about.css`. Long commands are split with a shell backslash, which the reader
+  runs as-is.
+- **Two blocks open, four behind one `details` whose summary counts them.** Hard-wrapping made the panes 14-15
+  lines tall (15 x 19.2 px + 28 px = ~316 px each); six of them open is ~1,000 px of card before its facts, and
+  the two recipes an operator actually asks for drown in it. Open: the default ASR row and the meeting recipe.
+  Folded: diarize, the hard-cases ASR row, TTS, every knob. Same rule the LiteLLM pair on that card already
+  follows, and the Copy buttons stay wired for the folded ones -- the check counts six.
+- **The shared `pre.code` `min-height: 180px` is dropped inside this card.** It is right for the curl blocks,
+  whose payloads are all about the same size; for a 9-line block it is 90 px of nothing, and in a card this tall
+  empty height *is* the layout problem.
+- The arithmetic is written into `about.css` next to the rule instead of being eyeballed, including the honest
+  note that the page's older height accounting (the pairing comment at the top of the file) is still stale: the
+  check in `tests/test_webui.py` only guarantees every card IS placed, never that the placement is right. The card
+  is ~800 px at a 1400 px viewport -- one full-width row, one row of two panes, a summary line, and the facts.
+
+No browser on this box, so the geometry is arithmetic plus the DOM harnesses (`render-about: ok`, `render-monitor:
+0 BAD`), and `test_webui.py` (which does run a live sidecar) pins the character cap, the floor, the open/folded
+split, the `min-height` override and the six Copy buttons. That is a weaker claim than a screenshot and says so.
+
+
 ## the pages can now answer "am I the new one?", and the first answer I gave was wrong in a checkable way
 
 Asked whether the About page had picked up the perception blocks, the honest answer took four reads on the box:

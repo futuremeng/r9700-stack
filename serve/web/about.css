@@ -24,12 +24,20 @@ dl.facts{margin-top:16px}
    this has to be re-checked, not assumed; the check in tests/test_webui.py only guarantees every card IS placed,
    not that the numbers still match. */
 .about .c-connect{order:1;grid-column:1/-1}
-/* The perception card spans for the same reason Connect does: six paste blocks that want the line length (the
-   longest command line is a meeting recipe, and a wrapped `python3 tools/meeting-record.py ...` is a command
-   nobody copies). It goes directly under Connect because both answer "how do I call this thing", and the one
-   cannot answer the other -- the curl blocks are useless for a family that takes no request.
-   The height accounting in the comment above predates this card: it is stale, not re-measured. What IS known is
-   structural -- the card adds one full-width row of six columns, and no pairing below it changes. */
+/* The perception card spans for the same reason Connect does: its paste blocks want the line length, and a
+   wrapped command is a command nobody copies. It sits directly under Connect because both answer "how do I call
+   this thing" and neither answers the other -- the curl blocks are useless for a family that takes no port.
+   Re-laid out on 2026-12-01, with the arithmetic written down instead of eyeballed:
+     * every line in those panes is hard-wrapped to 60 characters, so the column floor has to CLEAR that:
+       30rem = 480px, minus 28px of pane padding = 452px at ~7.2px per mono glyph = ~63 chars. (At the old
+       26rem floor the usable width was ~54 chars and 40 of the 44 lines wrapped, some inside a filename.)
+     * the panes are now 14-15 lines: 15 x 19.2px + 28 = ~316px. Six of them open would be ~1,000px of card,
+       so two are open (the default ASR row and the meeting recipe -- the two asked for) and four sit behind
+       one details whose summary counts them. Open row ~316 + caption ~20, summary ~34, facts ~9 rows ~306,
+       heading and notes ~140: the card is ~800px at a 1400px viewport, one full-width row.
+   The height accounting in the comment above still predates this card and is stale; what is NOT stale is that
+   this row spans, and that no pairing below it changed. tests/test_webui.py holds the 60-char cap against the
+   30rem floor together, because those two numbers are one claim. */
 .about .c-percept{order:2;grid-column:1/-1}
 .about .c-machine{order:3;grid-column:1/-1}
 .about .c-model{order:4}.about .c-mm{order:5}
@@ -84,6 +92,14 @@ dl.facts{margin-top:16px}
    one column was the wasted height this page is trying to get rid of. 26rem keeps them two-up wide, one-up
    narrow. */
 .code-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(26rem,1fr));gap:18px;margin-top:20px}
+/* The perception row's floor is wider than the Connect row's, and it is a reading-width number rather than a
+   style preference: the usage text is hard-wrapped at 60 characters (serve/lib/percept-usage.py), so the floor
+   must leave at least that many mono glyphs, or a command breaks inside a filename. See the arithmetic on the
+   .c-percept rule above; tests/test_webui.py keeps the cap and the floor from drifting apart. */
+.code-grid--percept{grid-template-columns:repeat(auto-fit,minmax(30rem,1fr))}
+/* The shared pre.code min-height (180px) is right for the curl blocks, whose payloads are all about the same
+   size. A 9-line block does not need it, and empty height in a card this tall is the whole layout problem. */
+.about .c-percept pre.code{min-height:0;max-height:420px}
 
 /* the corner Copy of a paste block: position here, size and colour from .st-btn--copy in web.css, so the
    button looks the same on a value and on a block */

@@ -3544,6 +3544,37 @@ ck("the module reads its flags from the same constants the Chinese recipe is bui
 ck("the About markup carries the facts list the layer's identity lives in (weights, ledger, cores)",
    'id="facts-percept"' in abhtml and 'facts($("facts-percept")' in abjs, "no facts-percept row wired")
 
+# --- the layout of those blocks, pinned by its arithmetic -----------------------------------------------
+# The first cut put six blocks in one auto-fit row at a 26rem floor. That floor leaves ~54 mono characters
+# (416px - 28px padding = 388px at ~7.2px/glyph), and 40 of the 44 lines were longer than that -- up to 104
+# characters -- so commands wrapped, some inside a filename, because pre.code is `pre-wrap` with
+# `overflow-wrap:anywhere`. The fix pairs a text cap with a column floor, and a cap without the floor (or the
+# floor without the cap) is half a claim, so both are checked here.
+_ck_len = 60
+ck(f"no usage line exceeds {_ck_len} characters (the pane must be able to show a line whole)",
+   all(len(l) <= _ck_len for _i, _c, cmd in _pb for l in cmd.split("\n")),
+   sorted({len(l) for _i, _c, cmd in _pb for l in cmd.split("\n") if len(l) > _ck_len})[:6])
+_acss = (WEB / "about.css").read_text()
+ck("and the column floor that claim needs is declared (30rem = 480px - 28px padding = ~63 mono glyphs)",
+   "minmax(30rem" in _acss and ".code-grid--percept{" in _acss,
+   [l for l in _acss.splitlines() if "code-grid--percept" in l][:2])
+_apercept = abhtml.split('id="percept-card"')[1]
+_open, _folded = _apercept.split('<details id="percept-more">', 1)
+ck("two recipes are open by default (the default ASR row and the meeting recipe), and the other four are behind "
+   "one details whose summary counts them",
+   'id="sh-asr"' in _open and 'id="sh-meeting"' in _open
+   and not any(f'id="sh-{k}"' in _open for k in ("diar", "aed", "tts", "flags"))
+   and all(f'id="sh-{k}"' in _folded for k in ("diar", "aed", "tts", "flags"))
+   and "diarize" in _folded.split("</summary>")[0],
+   f"open={[b for b in ('sh-diar','sh-asr','sh-aed','sh-tts','sh-meeting','sh-flags') if f'id="{b}"' in _open]}")
+ck("the shared 180px pre min-height is dropped inside this card (empty height in panes this tall WAS the layout)",
+   ".about .c-percept pre.code{min-height:0" in _acss,
+   [l for l in _acss.splitlines() if "c-percept pre.code" in l][:2])
+ck("every block still has its Copy button, open or folded (a details is not an excuse for a dead button)",
+   len(set(re.findall(r'data-copy-target="(sh-[a-z]+)"', abhtml))) == 6
+   and all(f'[data-copy-target=sh-{k}]' in abjs for k in ("diar", "asr", "aed", "tts", "meeting", "flags")),
+   sorted(set(re.findall(r'data-copy-target="(sh-[a-z]+)"', abhtml))))
+
 # --- which build is this page? ---------------------------------------------------------------------------
 # "Is the live serve the new one?" used to cost an ssh and a look at the launch log. The header answers it, and
 # About lists it as a fact, so the answer survives into a screenshot and into a bug report.

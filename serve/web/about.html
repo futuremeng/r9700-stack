@@ -242,38 +242,50 @@
       knob is an environment variable. Run the blocks below from the repository root. The costs in the comments are
       measured on this box; the whole account, including what each measurement cost and what it did not settle, is
       <code>serve/cpu-sidecars.md</code>.</p>
-    <div class="code-grid">
-      <div class="code-col">
-        <div class="label code-cap" id="cap-sh-diar">Speaker diarization</div>
-        <div class="code-block"><pre class="code" id="sh-diar"></pre>
-          <button class="st-btn st-btn--copy" data-copy-target="sh-diar">Copy</button></div>
-      </div>
+    <!-- Two blocks open; four are one labelled click away. That split is arithmetic, not taste: every line in
+         these panes is hard-wrapped to 60 characters so nothing wraps inside a filename (pre.code is pre-wrap with
+         overflow-wrap:anywhere), which makes each pane 14-15 lines tall -- 297-316 px at 12px/1.6 mono plus 28 px
+         of padding. Six of those side by side is ~1,000 px of card before its facts, and the two recipes an
+         operator actually asks for (the default ASR row, the meeting recipe) drown in it. Open by default: the
+         default row and the meeting recipe. Behind one details, with its own count in the summary: diarize, the
+         hard-cases ASR row, TTS, and every knob. Same rule the LiteLLM pair above already follows. -->
+    <div class="code-grid code-grid--percept">
       <div class="code-col">
         <div class="label code-cap" id="cap-sh-asr">ASR, default profile</div>
         <div class="code-block"><pre class="code" id="sh-asr"></pre>
           <button class="st-btn st-btn--copy" data-copy-target="sh-asr">Copy</button></div>
       </div>
       <div class="code-col">
-        <div class="label code-cap" id="cap-sh-aed">ASR, the hard-cases profile</div>
-        <div class="code-block"><pre class="code" id="sh-aed"></pre>
-          <button class="st-btn st-btn--copy" data-copy-target="sh-aed">Copy</button></div>
-      </div>
-      <div class="code-col">
-        <div class="label code-cap" id="cap-sh-tts">TTS</div>
-        <div class="code-block"><pre class="code" id="sh-tts"></pre>
-          <button class="st-btn st-btn--copy" data-copy-target="sh-tts">Copy</button></div>
-      </div>
-      <div class="code-col">
         <div class="label code-cap" id="cap-sh-meeting">A meeting, as a searchable record</div>
         <div class="code-block"><pre class="code" id="sh-meeting"></pre>
           <button class="st-btn st-btn--copy" data-copy-target="sh-meeting">Copy</button></div>
       </div>
-      <div class="code-col">
-        <div class="label code-cap" id="cap-sh-flags">Knobs and guards</div>
-        <div class="code-block"><pre class="code" id="sh-flags"></pre>
-          <button class="st-btn st-btn--copy" data-copy-target="sh-flags">Copy</button></div>
-      </div>
     </div>
+    <details id="percept-more">
+      <summary>the other four blocks — diarize, the hard-cases ASR row, TTS, every knob</summary>
+      <div class="code-grid code-grid--percept">
+        <div class="code-col">
+          <div class="label code-cap" id="cap-sh-diar">Speaker diarization</div>
+          <div class="code-block"><pre class="code" id="sh-diar"></pre>
+            <button class="st-btn st-btn--copy" data-copy-target="sh-diar">Copy</button></div>
+        </div>
+        <div class="code-col">
+          <div class="label code-cap" id="cap-sh-aed">ASR, the hard-cases profile</div>
+          <div class="code-block"><pre class="code" id="sh-aed"></pre>
+            <button class="st-btn st-btn--copy" data-copy-target="sh-aed">Copy</button></div>
+        </div>
+        <div class="code-col">
+          <div class="label code-cap" id="cap-sh-tts">TTS</div>
+          <div class="code-block"><pre class="code" id="sh-tts"></pre>
+            <button class="st-btn st-btn--copy" data-copy-target="sh-tts">Copy</button></div>
+        </div>
+        <div class="code-col">
+          <div class="label code-cap" id="cap-sh-flags">Knobs and guards</div>
+          <div class="code-block"><pre class="code" id="sh-flags"></pre>
+            <button class="st-btn st-btn--copy" data-copy-target="sh-flags">Copy</button></div>
+        </div>
+      </div>
+    </details>
     <dl class="facts" id="facts-percept"></dl>
     <p class="small note">Which ASR row to ask for is a measured choice, not a preference: the profiles differ by
       7-25 points of character error per accent group on real audio, and the meeting recipe's two flags are silent

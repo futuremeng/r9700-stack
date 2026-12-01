@@ -2304,3 +2304,29 @@ running vLLM process, and restarting the engine was never on the table for a pag
 `:8180/monitor` answers with `cache-control: no-cache` and no ETag, its HTML carries no `?v=`, and its payload
 carries no fingerprint: the page on that port cannot tell whether it is stale, which is exactly what its silence
 means. It lands with the next engine launch.
+
+## The command row the perception card added had to be re-laid out (2026-12-01)
+
+`about.css` already says it in its own comment -- "Change a card's content and this has to be re-checked, not
+assumed; the check in tests/test_webui.py only guarantees every card IS placed, not that the numbers still
+match." The perception call blocks were added as six columns in one auto-fit row at the existing 26rem floor,
+pushed, and only then measured against that floor:
+
+- usable code width at 26rem: 416 px − 28 px padding = 388 px; `pre.code` is 12px/1.6 mono, ~7.2 px per glyph
+  -> ~54 characters per line;
+- 40 of the 44 usage lines were longer (up to 104), and `white-space: pre-wrap` with `overflow-wrap: anywhere`
+  means a long command can break **inside a filename**. The Copy payload is intact; the pane reads as garbage.
+
+So the layout and the text are one change, not two: the usage text is hard-wrapped at 60 characters (the floor
+moved to 30rem, ~63 glyphs, so a line is shown whole), long commands split with a shell backslash, the panes lost
+the inherited `min-height: 180px` (90 px of nothing per short block), and four of the six blocks -- now 14-15
+lines each, ~300 px apiece -- went behind one `details` whose summary counts them. Two stay open: the default ASR
+row and the meeting recipe. Six Copy buttons still wired, checked by count.
+
+What keeps it from drifting: `tests/test_webui.py` holds the 60-character cap and the `minmax(30rem` floor in the
+same assertion pair, plus the open/folded split and the `min-height` override. A cap without a floor, or a floor
+without a cap, is half a claim.
+
+Honest limit: there is no browser on this box, so every number above is arithmetic against the stylesheet plus a
+DOM-level render (`render-about`, `render-monitor`), not a screenshot. The arithmetic is cheap to re-derive and
+the tests fail if the two halves disagree, which is the strongest version of this claim available here.
