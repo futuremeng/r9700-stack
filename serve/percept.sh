@@ -32,7 +32,7 @@
 # Knobs: TASK (diarize | asr | tts | align), INPUT (audio file), TEXT, MODEL_DIR, SHERPA_BIN,
 #        SEG_MODEL, SPK_MODEL, ASR_MODEL_DIR/ASR_MODEL/ASR_TOKENS/VAD_MODEL,
 #        TTS_MODEL_DIR/TTS_ACOUSTIC/TTS_VOCODER/TTS_TOKENS/TTS_LEXICON/SID/OUT,
-#        ASR_ENGINE (sensevoice | firered), PUNCT_MODEL, PUNCT (0 skips the punctuation pass),
+#        ASR_ENGINE (sensevoice | firered | aed), PUNCT_MODEL, PUNCT (0 skips the punctuation pass),
 #        SHERPA_HOME (a sherpa-onnx install; each task takes its binary from $SHERPA_HOME/bin), CORES
 #        (taskset range: 48-63 diarize, 64-79 asr/tts/align -- the ranges serve/cpu-sidecars.md budgets),
 #        THREADS, MEM_FLOOR (GiB, default 10), LOG.
@@ -77,11 +77,19 @@ case "$TASK" in
     case "$ASR_ENGINE" in
       sensevoice) ASR_MODEL_DIR=${ASR_MODEL_DIR:-$MODEL_DIR/sense-voice-zh-en-ja-ko-yue-int8}
                   ASR_MODEL=${ASR_MODEL:-$ASR_MODEL_DIR/model.int8.onnx}
-                  ASR_FLAG=--sense-voice-model ;;
+                  ASR_FILES=("$ASR_MODEL"); ASR_MODEL_ARGS=(--sense-voice-model="$ASR_MODEL") ;;
       firered)    ASR_MODEL_DIR=${ASR_MODEL_DIR:-$MODEL_DIR/fire-red-asr2-ctc-zh_en-int8}
                   ASR_MODEL=${ASR_MODEL:-$ASR_MODEL_DIR/model.int8.onnx}
-                  ASR_FLAG=--fire-red-asr-ctc ;;
-      *) echo "ASR_ENGINE must be sensevoice or firered (got $ASR_ENGINE)" >&2; exit 1 ;;
+                  ASR_FILES=("$ASR_MODEL"); ASR_MODEL_ARGS=(--fire-red-asr-ctc="$ASR_MODEL") ;;
+      aed)        # The AED sibling of the same model family -- the row the upstream docs call the accurate one.
+                  # Two files, two flags, same binary, same cores; fetched to settle whether the CTC row's loss
+                  # was "FireRedASR2 is not better here" or "the CTC decode is".
+                  ASR_MODEL_DIR=${ASR_MODEL_DIR:-$MODEL_DIR/fire-red-asr2-zh_en-int8}
+                  ASR_ENCODER=${ASR_ENCODER:-$ASR_MODEL_DIR/encoder.int8.onnx}
+                  ASR_DECODER=${ASR_DECODER:-$ASR_MODEL_DIR/decoder.int8.onnx}
+                  ASR_FILES=("$ASR_ENCODER" "$ASR_DECODER")
+                  ASR_MODEL_ARGS=(--fire-red-asr-encoder="$ASR_ENCODER" --fire-red-asr-decoder="$ASR_DECODER") ;;
+      *) echo "ASR_ENGINE must be sensevoice, firered or aed (got $ASR_ENGINE)" >&2; exit 1 ;;
     esac
     ASR_TOKENS=${ASR_TOKENS:-$ASR_MODEL_DIR/tokens.txt}
     VAD_MODEL=${VAD_MODEL:-$MODEL_DIR/silero_vad.onnx}
@@ -184,10 +192,17 @@ case "$TASK" in
     NEED=("$SEG_MODEL" "$SPK_MODEL")
     ARGS=(--segmentation.pyannote-model="$SEG_MODEL" --embedding.model="$SPK_MODEL"
           --segmentation.num-threads="$THREADS" --embedding.num-threads="$THREADS")
+    # DIAR_EXTRA carries the clustering knobs, and they are not cosmetic: on a 39-minute far-field meeting the
+    # shipped defaults answered 70 clusters for 6 real speakers (bench/diarize-real.sh), so the tuning question
+    # has to be answerable from the launcher rather than by editing it. Word-split on purpose -- flags and
+    # values are simple tokens here.
+    if [ -n "${DIAR_EXTRA:-}" ]; then
+      for a in $DIAR_EXTRA; do ARGS+=("$a"); done
+    fi
     EXT=diar ;;
   asr)
-    NEED=("$ASR_MODEL" "$ASR_TOKENS")
-    ARGS=("$ASR_FLAG=$ASR_MODEL" --tokens="$ASR_TOKENS" --num-threads="$THREADS")
+    NEED=("${ASR_FILES[@]}" "$ASR_TOKENS")
+    ARGS=("${ASR_MODEL_ARGS[@]}" --tokens="$ASR_TOKENS" --num-threads="$THREADS")
     # A real recording is longer than one utterance, so silero VAD cuts it into speech chunks first and the
     # same process decodes each. Without the VAD file the direct path still answers for short clips, and
     # the DRY line says which of the two binaries is in play.
@@ -285,6 +300,18 @@ PY
   fi
 fi
 
+# A measured hint, printed because the alternative is a silent garbage timeline. On a 39-minute far-field meeting
+# (AISHELL-4, 6 speakers) the shipped clustering default answered 70 clusters for 6 speakers and missed half the
+# speech frames; --clustering.cluster-threshold=0.9 answered 8 clusters and found 98.2 % of the speech frames
+# (bench/diarize-real.sh prints both). 0.9 is not free -- it merges two of the four voices in the short control
+# file -- so the launcher points at the numbers instead of choosing for the caller.
+if [ "$TASK" = diarize ] && [ -z "${DIAR_EXTRA:-}" ]; then
+  _d=$(wav_len "$SRC")
+  if [ "$_d" != null ] && python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) > 300 else 1)" "$_d" 2>/dev/null; then
+    echo "note: ${_d}s recording and no DIAR_EXTRA given -- sherpa's default --clustering.cluster-threshold=0.5 over-clusters long recordings (measured: 70 clusters for 6 speakers, 54 % frame error, 50.6 % of speech frames missed; at 0.9: 8 clusters, 21.3 %, 1.8 %). Both numbers and the trade-off are in serve/cpu-sidecars.md" >&2
+  fi
+fi
+
 echo "launch: taskset -c $CORES $(basename "$BIN") [${#ARGS[@]} flags] $([ "$TASK" = tts ] && echo "\"${TEXT:0:40}...\"" || echo "$SRC")  (log: $LOG)"
 PINNED=(); [ -n "$CORES" ] && command -v taskset >/dev/null 2>&1 && PINNED=(taskset -c "$CORES")
 [ "${#PINNED[@]}" = 0 ] && echo "note: no taskset here (dev box?); running unpinned -- pinning is part of the acceptance on the real box"
@@ -345,9 +372,9 @@ wall=$(awk -v m="$wall_ms" 'BEGIN { printf "%.2f", m / 1000 }')
 [ "$TASK" = tts ] && audio_s=$(wav_len "$ART") || audio_s=${audio_in:-null}
 rt=$(awk -v a="${audio_s}" -v w="$wall" 'BEGIN { if (a != "null" && w+0 > 0) printf "%.2f", a / w; else print "null" }')
 mkdir -p "$(dirname "$JOURNAL")" 2>/dev/null
-printf '{"ts": %s, "task": "%s", "audio_s": %s, "wall_s": %s, "rt": %s, "rc": %s, "threads": %s, "cores": "%s", "input": "%s", "out": "%s", "engine": "%s", "punct": "%s", "punct_ms": %s, "punct_segments": %s}\n' \
+printf '{"ts": %s, "task": "%s", "audio_s": %s, "wall_s": %s, "rt": %s, "rc": %s, "threads": %s, "cores": "%s", "input": "%s", "out": "%s", "engine": "%s", "punct": "%s", "punct_ms": %s, "punct_segments": %s, "diar_extra": "%s"}\n' \
   "$(date +%s)" "$TASK" "${audio_s:-null}" "$wall" "$rt" "$rc" "$THREADS" "$CORES" "$INPUT" "$ART" \
-  "${ASR_ENGINE:-$TASK}" "${PUNCT_ART:-}" "${pun_ms:-0}" "${np:-0}" >>"$JOURNAL" 2>/dev/null
+  "${ASR_ENGINE:-$TASK}" "${PUNCT_ART:-}" "${pun_ms:-0}" "${np:-0}" "${DIAR_EXTRA:-}" >>"$JOURNAL" 2>/dev/null
 if [ "$rc" = 0 ]; then
   case "$TASK" in
     tts)     echo "done: ${audio_s:-?} s of audio in ${wall}s (rt ${rt}x) -> $ART" ;;

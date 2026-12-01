@@ -562,6 +562,16 @@ The zh accuracy profile is a flag, not a second resident serve: `ASR_ENGINE=fire
 default stays SenseVoice and that profile stays for dialect and real-world audio, which nothing here can measure.
 `PUNCT_MODEL` adds the punctuation SenseVoice does not emit, one pass per segment (a segment boundary is a subtitle
 cue boundary), a measured 264 ms per segment, written beside the transcript with timestamps kept; `PUNCT=0` declines it.
+Real corpora changed two conclusions. On 80 real mobile-app utterances sampled out of one 437.5 MB KeSpeech shard
+(432.3 s, 1166 reference characters, 9 accent groups) the three ASR profiles read the same bytes: `sensevoice` 19.3 %
+CER, `firered` (CTC) 15.4 %, `aed` **11.9 %**, for 84.8 / 187.3 / 340.2 s of wall. Split by accent and the shape shows:
+on clean read Mandarin the light model is best (2.2 %), while on Southwestern and Jiang-Huai the heavy rows buy 10-25
+points. The default stays where it is, `ASR_ENGINE=aed` is that decision, and last entry's "the accuracy profile does not
+earn its cost" narrows to the **CTC** row. One AISHELL-4 meeting (2341 s, 6 speakers, RTTM ground truth) overturned
+another of my own claims: sherpa's default `cluster-threshold=0.5` answers **70 clusters for 6 speakers and misses half
+the speech frames** on a 39-minute far-field file (54.0 % frame error), where 0.9 answers 8 clusters at 21.3 % and finds
+98.2 % of the speech frames -- but 0.9 merges two of the four voices in the 26-second control file, so the launcher prints
+both numbers instead of picking one for the caller (`DIAR_EXTRA`).
 Forced alignment stays parked and says why: sherpa's aligner is GMM/MFA with lexicons that do not cover
 Chinese, and the model that would do it has no CPU runtime here yet.
 

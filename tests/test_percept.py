@@ -101,6 +101,7 @@ with tempfile.TemporaryDirectory() as td:
     (md / "punct-ct-transformer-zh-en-vocab272727-int8" / "model.int8.onnx").write_bytes(b"stub")
     for d, files in (("sense-voice-zh-en-ja-ko-yue-int8", ("model.int8.onnx", "tokens.txt")),
                      ("fire-red-asr2-ctc-zh_en-int8", ("model.int8.onnx", "tokens.txt")),
+                     ("fire-red-asr2-zh_en-int8", ("encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt")),
                      ("matcha-icefall-zh-baker", ("model-steps-3.onnx", "tokens.txt", "lexicon.txt"))):
         (md / d).mkdir()
         for f in files:
@@ -168,6 +169,14 @@ with tempfile.TemporaryDirectory() as td:
     ck("and the VAD flags are dropped for a binary that owns no VAD",
        "--silero-vad-model=" not in forced, forced.replace("\n", " ")[-200:])
 
+    print("--- the clustering knob is reachable from the launcher (defaults are not always right)")
+    plain = run("diarize").stdout
+    tuned = run("diarize", env={"DIAR_EXTRA": "--clustering.cluster-threshold=0.7"}).stdout
+    ck("by default no clustering flag is invented for us", "--clustering." not in plain, plain[-220:])
+    ck("DIAR_EXTRA appends it verbatim", "--clustering.cluster-threshold=0.7" in tuned, tuned[-220:])
+    ck("and the diarize flags stay in the launcher's own order",
+       tuned.index("--segmentation.pyannote-model") < tuned.index("--clustering."), tuned[-260:])
+
     print("--- the v2.0.3 spellings (the flag typo a real run would pay for)")
     d = run("diarize").stdout
     ck("diarize uses --segmentation.pyannote-model", "--segmentation.pyannote-model=" in d)
@@ -181,7 +190,7 @@ with tempfile.TemporaryDirectory() as td:
     wav_at(a22, 22050)
     wav_at(a16, 16000)
 
-    print("--- two ASR profiles, one binary, one core range")
+    print("--- three ASR profiles, one binary, one core range")
     light = run("asr").stdout
     heavy = run("asr", env={"ASR_ENGINE": "firered"}).stdout
     ck("default profile asks for the SenseVoice model", "--sense-voice-model=" in light)
@@ -190,6 +199,13 @@ with tempfile.TemporaryDirectory() as td:
     ck("the accuracy profile resolves its own model dir", "fire-red-asr2-ctc-zh_en-int8/" in heavy, heavy[-200:])
     ck("both profiles keep the same pinned range",
        "cores: 64-79 " in light and "cores: 64-79 " in heavy)
+    aed = run("asr", env={"ASR_ENGINE": "aed"}).stdout
+    ck("the AED variant asks for encoder and decoder, not the CTC file",
+       "--fire-red-asr-encoder=" in aed and "--fire-red-asr-decoder=" in aed
+       and "--fire-red-asr-ctc=" not in aed, aed[-220:])
+    ck("and it names both of its own files when one is missing",
+       "missing:" in run("asr", env={"ASR_ENGINE": "aed", "ASR_DECODER": str(td / "gone.onnx")}).stdout,
+       run("asr", env={"ASR_ENGINE": "aed", "ASR_DECODER": str(td / "gone.onnx")}).stdout[-200:])
     bad = run("asr", env={"ASR_ENGINE": "nonsense"})
     ck("an unknown ASR_ENGINE refuses instead of silently falling back",
        bad.returncode != 0 and "ASR_ENGINE must be" in bad.stderr, bad.stderr[:120])

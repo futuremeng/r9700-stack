@@ -1,5 +1,42 @@
 # Changelog
 
+## real audio arrives, and two of this file's own conclusions do not survive it
+
+The perception layer had been measured on audio it made itself. That stopped being defensible the day the ASR profiles
+disagreed, so two corpora with reference text came in, with readers that are tested (`tools/speech-sample.py`,
+`tools/meeting-corpus.py`): one 437.5 MB **KeSpeech** test shard sampled into 80 real mobile-app utterances — 432.3 s,
+1166 reference characters, round-robin over **9 accent/dialect groups** — and one **AISHELL-4** meeting (apache-2.0),
+2341 s far-field, 6 speakers, with an RTTM and a TextGrid. No ffmpeg and no torchaudio exist here, so decoding is
+libsndfile through `pip install --target ~/opt/pylibs soundfile`, outside the engine's venv.
+
+**ASR, on real audio:** `sensevoice` 19.3 % CER, `firered` (CTC) 15.4 %, **`aed` 11.9 %**, for 84.8 / 187.3 / 340.2 s of
+wall over the same 432.3 s. The per-accent split is the finding: on clean read Mandarin the light model is the best of the
+three (2.2 %), and on Southwestern / Jiang-Huai / Lan-Yin the heavy rows buy 10-25 points. So the previous entry's
+"the accuracy profile does not earn its cost" is narrowed to the **CTC** row — which is the one that was fetched and
+measured then — and `ASR_ENGINE=aed` (encoder 817 MB + decoder 417 MB, `--fire-red-asr-encoder`/`--fire-red-asr-decoder`)
+is added as the third profile rather than swapped in as the default, because the audio this layer has actually been asked
+about is clean and short and the cost is paid per file. The synthetic mode stays, with its variance printed: the same three
+sentences scored sensevoice 4.4 % once and 7.0 % the next, because **the box's own TTS is generative** and 114 characters
+move by whole points between runs.
+
+**Diarization, on a real 39-minute meeting:** sherpa's shipped `cluster-threshold=0.5` answers **70 clusters for 6 speakers**,
+misses 50.6 % of the speech frames and scores 54.0 % frame error — while the same default on a 300 s excerpt of the same
+room answers 8 clusters at 20.9 %. The failure grows with file length, i.e. clustering drift, so a long diarize run is not
+"the same thing, slower". `cluster-threshold=0.9` answers 8 clusters at 21.3 % and finds 98.2 % of the speech frames;
+`num-clusters=6` gets the headcount exactly right and scores **worse** (30.6 %) because forcing K merges across speakers;
+and 0.9 is not free — the 26-second four-voice control file stays correct at 0.5 and 0.7 and **merges two of the four at
+0.9**. There is no default that is right on both, so `serve/percept.sh` takes `DIAR_EXTRA` and prints a `note:` with both
+measured outcomes when a recording is longer than 300 s and the caller said nothing. Two numbers are always printed side by
+side (`frame error` and `presence-only`), because the layer reports one speaker per frame and 7.2 % overlap puts a floor
+above zero on the set metric — quoting one number would blame the model for the interface.
+
+Also: the TextGrid reader had a bug that produced a plausible wrong number first (empty-text intervals are gaps; a loop
+gated on segments-kept walked off a tier and reported a 6-speaker meeting as 2 speakers with "100 % of speech overlapped"),
+`bench/asr-score.py` and `bench/diarize-score.py` were split out of the shell benches so the arithmetic is testable
+(`tests/test_asr_scorers.py`: an empty diarize answer must score 100 %, a missing artifact must be announced as all-error
+rather than absorbed), and `tests/test_corpus_tools.py` holds the tier-boundary case. KeSpeech's HF mirror declares **no
+license**, so it is marked local-measurement-only in the docs; AISHELL-4 is apache-2.0.
+
 ## the second ASR profile gets fetched, measured, and loses; the punctuation hole closes
 
 The accuracy profile the previous entry left as a sentence is now on disk and measured, and it did not earn its place.

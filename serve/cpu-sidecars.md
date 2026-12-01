@@ -21,13 +21,18 @@ one budget and it has to be readable next to the launchers that spend it.
 |---|---|---:|---|---|---|
 | L0 — running | Qwen3-Embedding-0.6B (`embed.sh` TASK=embed, :8090), Qwen3-Reranker (`TASK=rerank`, :8092) | ~1.5 GiB | 16–31 / 32–47 (embed.sh defaults) | llama-server, mmap, daemon | **yes** — `serve/sidecars.sh`, run by setup.py after `/health` |
 | L1 — shipped | diarize (pyannote segmentation-3.0 + CAM++) — align parked, see the runtime table | 0 resident; ~60 MB touched per file | 48–63 (percept.sh default) | CLI-shaped (sherpa-onnx offline), no daemon | its **page** yes (:8094); the layer itself runs per file, on demand |
-| L2 — shipped, on demand | asr (SenseVoice-Small int8, 237 MB unpacked), tts (Matcha zh-baker 75 MB + vocos vocoder 54 MB) | 0 resident; ~0.7 GB touched while a file is in flight | 64–79 (percept.sh) | CLI-shaped, per file, mmap only | **no — deliberately**: nothing here should hold memory between recordings, and `STATUS` reports whether it *could* run |
+| L2 — shipped, on demand | asr (three profiles: SenseVoice-Small int8 237 MB, FireRedASR2-CTC 776 MB, FireRedASR2-AED 1235 MB), tts (Matcha zh-baker 75 MB + vocos vocoder 54 MB, + punctuation 76 MB) | 0 resident; ~0.7 GB touched while a file is in flight | 64–79 (percept.sh) | CLI-shaped, per file, mmap only | **no — deliberately**: nothing here should hold memory between recordings, and `STATUS` reports whether it *could* run |
 | L3 — the rest | ~13 GiB left as the load shock absorber (page cache / SVM margin) | — | 8–15, 64–191 mostly idle | no model; this is what the cold start spends | — |
 
 The ports are deliberately not in that table: they come from `serve/lib/ports.sh` (DOOR 8080, ENGINE 8180 on
 this box, MONITOR 8181, EMBED 8090 / EMBED_WATCH 8091, RERANK 8092 / RERANK_WATCH 8093, PERCEPT_WATCH 8094),
 which every launcher reads and which refuses a box where two names want one socket. `bash serve/sidecars.sh
 STATUS` prints the resolved map with the provenance of every row (typed / machine-local file / repo default).
+
+Disk, since the layer now has optional profiles and corpora on it: `~/models/percept` is 2.6 GB, of which 1.3 GB
+is the two accuracy profiles (they are mmap'd on demand and never resident together) and 189 MB is the real-audio
+corpus under `~/models/percept/corpus/` (the downloaded shards stay in `~/dl`, 708 MB of them). None of it is `mlock`ed, and the L3 row above is unaffected: a page cache
+that has to evict a 39-minute meeting wav costs a re-read, not a swap storm.
 
 Core map in words: the engine floats unpinned over everything and takes ~11; embed and rerank keep the
 ranges embed.sh measured (16–31, 32–47); the perception layer takes the next free range (48–63) — one
@@ -95,8 +100,8 @@ port map now, so the `/diarize` card is there without an env edit: `/v1/embeddin
 | Task | Status | Pin this |
 |---|---|---|
 | embed / rerank | shipped (`serve/embed.sh`) | — |
-| diarize | **shipped and measured 2026-12-01** (`TASK=diarize`) | sherpa-onnx v2.0.3 shared install, `SHERPA_HOME` in the machine-local file; segmentation-3.0 + CAM++ under `~/models/percept/` (checklist below). Flags are the v2.0.3 spellings — `--segmentation.pyannote-model`, `--embedding.model`, per-stage `--*-num-threads`; the older `--segmentation-model` form parses as an unknown option and a diarize run then reads as a broken pipeline rather than a typo |
-| asr | **shipped and measured** (`TASK=asr`) | SenseVoice-Small **int8** through that same binary (`--sense-voice-model` + silero VAD). Chosen over a GGUF runtime on purpose: sherpa-onnx is already required for diarization, so the ASR path adds no second runtime, and the same executable already speaks FireRedASR2 and Qwen3-ASR if the zh accuracy bar moves. `ASR_ENGINE=firered` is that second profile (FireRedASR2-CTC int8, fetched) — measured below, and on clean Mandarin it did **not** earn its cost; it stays for dialect and noisy audio, which nothing on this box can currently measure. `PUNCT_MODEL` adds the punctuation SenseVoice does not emit; `PUNCT=0` declines it |
+| diarize | **shipped, measured, and the shipped clustering default is wrong for long audio** (`TASK=diarize`) | sherpa-onnx v2.0.3 shared install, `SHERPA_HOME` in the machine-local file; segmentation-3.0 + CAM++ under `~/models/percept/` (checklist below). Flags are the v2.0.3 spellings — `--segmentation.pyannote-model`, `--embedding.model`, per-stage `--*-num-threads`; the older `--segmentation-model` form parses as an unknown option and a diarize run then reads as a broken pipeline rather than a typo |
+| asr | **shipped and measured** (`TASK=asr`) | SenseVoice-Small **int8** through that same binary (`--sense-voice-model` + silero VAD). Chosen over a GGUF runtime on purpose: sherpa-onnx is already required for diarization, so the ASR path adds no second runtime, and the same executable already speaks FireRedASR2 and Qwen3-ASR if the zh accuracy bar moves. `ASR_ENGINE=firered` is that second profile (FireRedASR2-CTC int8, fetched) — measured below, and on clean Mandarin it did **not** earn its cost; it stays for dialect and noisy audio, which nothing on this box can currently measure. `PUNCT_MODEL` adds the punctuation SenseVoice does not emit; `PUNCT=0` declines it. `ASR_ENGINE=aed` is the third profile and the one that wins on real audio — see "Real audio" below |
 | tts | **shipped and measured** (`TASK=tts`) | Matcha zh-baker + vocos vocoder. Chosen over Kokoro on measured cost (the RTF note below). It carries a license caveat the model's own README states — the data-baker corpus is **non-commercial** — which is fine for this box and not fine for shipping a product voice |
 | align | **parked, on purpose** | Three things decided it: sherpa's own `--fa` aligner is GMM/MFA whose lexicons do not cover Chinese; Qwen3-ForcedAligner-0.6B has no CPU runtime here and running it through the venv would be a large anon commit, which is the 2026-11-01 red line; and it pairs with whichever ASR is chosen, so deciding it before the accuracy bar is set would be a guess. `ALIGN_CMD` is what a decision looks like |
 
@@ -148,6 +153,87 @@ the joined text would punctuate across a speaker change: measured **264 ms per s
 transcription of the 26 s four-speaker file). "开放时间早上九点至下午五点" came back "开放时间，早上九点至下午五点。".
 A 40-segment recording pays ~10 s that way, which is what `PUNCT=0` is for.
 
+## Real audio (2026-12-01): the measurements that changed the conclusions
+
+Everything above this line was measured on audio this box made itself. That stopped being good enough the day
+the ASR profiles disagreed with each other, so two corpora with reference text came in — `tools/speech-sample.py`
+(parquet-sharded datasets → wav + manifest) and `tools/meeting-corpus.py` (a meeting + its RTTM + its TextGrid):
+
+* **AISHELL-4** (HF `AISHELL/AISHELL-4`, **apache-2.0**), one mid-size meeting `M_R003S05C01`: 270.6 MB FLAC
+  (8 channels, far-field conference device) → 74.9 MB mono 16 kHz wav, **2341 s, 6 speakers, 553 reference
+  segments, 89.5 % of the room contains speech, 7.2 % of that is overlapped**.
+* **KeSpeech** (HF mirror `TwinkStart/KeSpeech`; the mirror **declares no license**, so treat the download as
+  local-measurement-only and check the upstream terms before shipping anything derived from it): one 437.5 MB
+  test shard → **80 utterances, 432.3 s, 1166 reference characters, sampled round-robin over 9 accent/dialect
+  groups** (Beijing, Ji-Lu, Jiang-Huai, Jiao-Liao, Lan-Yin, Mandarin, Northeastern, Southwestern, Zhongyuan).
+  This box has no ffmpeg and no torchaudio, so decoding is libsndfile via
+  `pip install --target ~/opt/pylibs soundfile` — a separate directory, because the engine's venv stays untouched.
+
+### ASR: the accuracy profile wins on real audio, and the CTC row is the one that loses
+
+`MANIFEST=… bash bench/asr-profile-compare.sh`, all three profiles reading the same bytes:
+
+| profile | CER (real, 1166 chars) | wall for 432.3 s of audio | rt |
+|---|---:|---:|---:|
+| `sensevoice` (default, 233 MB) | 19.3 % | 84.8 s | 5.1× |
+| `firered` (CTC int8, 742 MiB) | 15.4 % | 187.3 s | 2.3× |
+| `aed` (AED int8, encoder 817 MB + decoder 417 MB) | **11.9 %** | 340.2 s | 1.3× |
+
+The per-accent split is the whole story, and it is exactly where the heavy models claim their advantage
+(CER per group, sensevoice / firered / aed):
+
+| accent group | ref chars | sensevoice | firered | aed |
+|---|---:|---:|---:|---:|
+| Mandarin (clean read) | 135 | **2.2 %** | 5.2 % | 1.5 % |
+| Southwestern | 118 | 44.9 % | **30.5 %** | 31.4 % |
+| Jiang-Huai | 130 | 36.2 % | 17.7 % | **11.5 %** |
+| Lan-Yin | 154 | 39.6 % | 39.6 % | **33.8 %** |
+| Jiao-Liao | 126 | 15.1 % | 13.5 % | **9.5 %** |
+| Zhongyuan | 121 | 9.9 % | 7.4 % | **4.1 %** |
+| Northeastern | 122 | 9.0 % | 6.6 % | **4.1 %** |
+| Ji-Lu | 135 | 7.4 % | 6.7 % | **0.7 %** |
+| Beijing | 125 | **7.2 %** | **7.2 %** | 8.0 % |
+
+So the earlier sentence in this file — "the accuracy profile does not earn its cost" — was right about the **CTC**
+row and wrong about the family. On clean short audio the light model is fine (2.2 % on the Mandarin group, and it
+is 4× cheaper than the AED row on everything). On accented, spontaneous mobile-app speech the AED row buys 7.4
+points of CER for 4× the CPU. `ASR_ENGINE=aed` is that decision; nothing was swapped by default, because the audio
+this layer has been asked about so far is clean and short, and the cost of the wrong default is paid on every file.
+
+The synthetic mode is kept, with its variance stated: re-running it with all three profiles over the same three
+sentences gave sensevoice 7.0 % where the previous run gave 4.4 % — **the box's own TTS is generative, so the
+clips are not identical between runs**, and a 114-character sample moves by whole percentage points on its own.
+That is a reason to treat the corpus numbers as primary and the synthetic ones as a smoke test.
+
+### Diarization: the shipped clustering default is wrong for long recordings
+
+Same meeting, `bash bench/diarize-real.sh`. Reference: 209,470 frames of speech (10 ms grid). The only thing
+changed between rows is `DIAR_EXTRA`:
+
+| clustering | clusters answered (6 real) | frame error | presence-only error | wall |
+|---|---:|---:|---:|---:|
+| default (`cluster-threshold=0.5`) | **70** | 54.0 % | 50.6 % | 224 s |
+| `cluster-threshold=0.7` | 23 | 25.5 % | 14.6 % | 225 s |
+| `cluster-threshold=0.9` | 8 | **21.3 %** | **1.8 %** | 196 s |
+| `num-clusters=6` | 6 | 30.6 % | 1.4 % | 236 s |
+
+Three things this says, none of them comfortable:
+
+* The default **invents 70 speakers for 6** and misses half the speech frames on a 39-minute far-field file, yet
+  the same default on a 300 s excerpt of the *same room* answers 8 clusters with 20.9 % frame error. The failure
+  grows with the length of the file, which is what clustering drift looks like — so a diarize run on a long
+  recording is not "the same thing, slower", it is a different failure mode.
+* Getting the headcount right is not the goal: `num-clusters=6` answers 6, and scores *worse* (30.6 %) than 0.9
+  answering 8, because forcing K merges across speakers to fill the count.
+* 0.9 is not free. The 26-second control file with four hand-picked voices stays correct at 0.5 and 0.7 and
+  **merges two of the four at 0.9**. So there is no default that is right on both, and the launcher therefore
+  prints the numbers instead of choosing: a long recording with no `DIAR_EXTRA` gets a `note:` naming the
+  threshold, the two measured outcomes, and this file.
+
+`presence-only` is printed beside `frame error` on purpose: the layer reports one speaker per frame, so on a file
+with 7.2 % overlap the speaker-set metric has a floor above zero and quoting it alone would blame the model for
+the interface.
+
 ## Model checklist (fetch targets for the perception layer)
 
 Verified through the mirror 2026-11-27 (exact curl commands in notes/cpu-phase1-checklist.md §3):
@@ -177,7 +263,12 @@ Verified through the mirror 2026-11-27 (exact curl commands in notes/cpu-phase1-
   `punctuation-models/sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8.tar.bz2`
   (64.7 MB → 76 MB) → `~/models/percept/punct-ct-transformer-zh-en-vocab272727-int8/`. Both are optional:
   the page lists them as an optional profile, so a box without them shows a missing *capability*, never a
-  broken task. The proxy dropped this connection twice at these sizes — `curl -C -` with retries is what
+  broken task.
+* L2 AED profile, fetched 2026-12-01 (838.6 MB ≈ 21 min):
+  `asr-models/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26.tar.bz2` →
+  `~/models/percept/fire-red-asr2-zh_en-int8/` (`encoder.int8.onnx` 817 MB + `decoder.int8.onnx` 417 MB —
+  two files, two flags `--fire-red-asr-encoder`/`--fire-red-asr-decoder`, same binary and same cores as the other
+  profiles). This is the row that wins on real audio; see "Real audio". The proxy dropped this connection twice at these sizes — `curl -C -` with retries is what
   finished it, and a fetch script that cannot resume will not.
 * `TASK=asr` and `TASK=diarize` resample any input to 16 kHz themselves (the diarizer answers "Expect
   sample rate 16000. Given: 22050" and stops) — ffmpeg when the box has it, else a stdlib linear

@@ -115,6 +115,9 @@ TASK_FILES = {
     # missing one is a capability the box does not have today, never a broken task.
     "asr?": (("FIRERED_MODEL", "fire-red-asr2-ctc-zh_en-int8/model.int8.onnx"),
              ("FIRERED_TOKENS", "fire-red-asr2-ctc-zh_en-int8/tokens.txt"),
+             ("ASR_ENCODER", "fire-red-asr2-zh_en-int8/encoder.int8.onnx"),
+             ("ASR_DECODER", "fire-red-asr2-zh_en-int8/decoder.int8.onnx"),
+             ("AED_TOKENS", "fire-red-asr2-zh_en-int8/tokens.txt"),
              ("PUNCT_MODEL", "punct-ct-transformer-zh-en-vocab272727-int8/model.int8.onnx")),
     "tts": (("TTS_ACOUSTIC", "matcha-icefall-zh-baker/model-steps-3.onnx"),
             ("TTS_VOCODER", "vocos-22khz-univ.onnx"),

@@ -285,11 +285,14 @@ if [ "$STATUS" = 1 ]; then
     if [ "$t" = asr ]; then
       # The zh accuracy profile is a flag, not a second resident serve, so the honest STATUS line says
       # whether it COULD run, not whether something is running.
-      if DRY=1 ASR_ENGINE=firered TASK=asr bash serve/percept.sh 2>/dev/null | grep -q '^  missing:'; then
-        note="精度档 fire-red 未取（ASR_ENGINE=firered，520 MB）"
-      else
-        note="精度档 fire-red 就绪（ASR_ENGINE=firered）"
-      fi
+      # which of the optional profiles this box could actually run
+      for prof in firered aed; do
+        if DRY=1 ASR_ENGINE=$prof TASK=asr bash serve/percept.sh 2>/dev/null | grep -q '^  missing:'; then
+          note="$note${note:+, }$prof 未取"
+        else
+          note="$note${note:+, }$prof 就绪"
+        fi
+      done
       if DRY=1 TASK=asr bash serve/percept.sh 2>/dev/null | grep -q "punctuation: on"; then
         note="$note；标点 pass 开"
       else
