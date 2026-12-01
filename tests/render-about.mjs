@@ -181,9 +181,9 @@ if (!mmtxt && (S.argv || (S.meta || {}).mm_effective)) {
 }
 if (mmtxt) {
   if (S.mode === "merged") {
-    if (!/The running serve accepts/.test(mmtxt)) B("the merged page never says what the serve accepts");
+    if (!/The serve accepts/.test(mmtxt)) B("the merged page never says what the serve accepts");
     if (!/--language-model-only|image\(s\)/.test(mmtxt)) B("the live row answers neither mm state");
-  } else if (/The running serve accepts/.test(mmtxt)) {
+  } else if (/The serve accepts/.test(mmtxt)) {
     B("a sidecar page claims to know what the serve accepts, reading its own command line");
   } else if (!/proves nothing about what the serve accepts/.test(mmtxt)) {
     B("a sidecar page does not say that its own argv says nothing about the serve");
@@ -202,10 +202,10 @@ if (!t("mm-note")) B("mm-note is empty -- the measured / not-measured boundary n
 // rows and hope the reader diffs them.
 const mmDisagree = S.argv && (S.meta || {}).mm_effective
   && (S.argv.includes("--language-model-only")) === (String(S.meta.mm_effective) === "on");
-if (mmDisagree && !/Recipe and process disagree/.test(mmtxt)) {
+if (mmDisagree && !/Recipe vs process/.test(mmtxt)) {
   B("recipe and process disagree about images and the card stays silent");
 }
-if (!mmDisagree && /Recipe and process disagree/.test(mmtxt)) {
+if (!mmDisagree && /Recipe vs process/.test(mmtxt)) {
   B("the card claims a disagreement the payload does not show");
 }
 // A sidecar can outlive the launch its recipe describes, so the launch card says when that recipe was written.
@@ -227,13 +227,25 @@ console.log(`\nfront door: browser on ${ORIGIN}, this process on ${S.bind}:${S.p
             + (SC && SC.sidecars ? ` · other routes: ${SC.sidecars.map((x) => x.name).join(" ")}` : " · no gateway"));
 if (fronted && !/Reached through/.test(cfg)) B("the config card does not say which port the browser reached");
 if (!fronted && /Reached through/.test(cfg)) B("the config card names a front door the payload does not show");
-if (SC && SC.sidecars && !/Serves behind this URL/.test(api)) B("the API card does not say the other routes are other processes");
-if ((!SC || !SC.sidecars) && /Serves behind this URL/.test(api)) B("the API card names other serves with no gateway answering");
+if (SC && SC.sidecars && !/Behind this URL/.test(api)) B("the API card does not say the other routes are other processes");
+if ((!SC || !SC.sidecars) && /Behind this URL/.test(api)) B("the API card names other serves with no gateway answering");
 
 // What this page is FOR, for anyone arriving to configure a client: one section per model family this URL answers,
 // each carrying its two strings at a size that outranks the prose, plus blocks that paste without editing. Each
 // goes blank silently if the payload or the wiring breaks, and the page still says "render: ok" -- the class of
 // rot only a check like this catches.
+// Every paste pane on the page shares one geometry: a 34rem column floor and a 68-character wrap cap, because a
+// mono glyph measures 7.22px and the floor leaves ~71 characters per line. The cap is checked against the RENDERED
+// text, so an interpolation that expands past the cap ("OPENAI_MODEL=<a 40-character checkpoint name>") fails the
+// check rather than passing a static review of the source.
+const CAP = 68;
+document.querySelectorAll("pre.code").forEach((pre) => {
+  const txt = pre.textContent || "";
+  if (!txt.trim()) return;                  // a family this port does not answer: the block is empty and hidden
+  const over = txt.split("\n").map((l) => l.length).filter((n) => n > CAP);
+  if (over.length) B(`${pre.id || "?"} has ${over.length} line(s) over ${CAP} characters (widest ${Math.max(...over)}): it will wrap mid-token in the pane`);
+});
+
 const cbase = t("ep-chat-base"), ROOT = ORIGIN.replace(/\/$/, ""), cmodel = t("ep-chat-model"), cenv = t("agent-env");
 console.log(`\nconnect: ${cbase}  ·  chat model ${cmodel}`);
 if (cbase !== `${ROOT}/v1`) B(`the chat base_url cell says "${cbase}", not the address this page was served on plus /v1`);

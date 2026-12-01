@@ -2343,3 +2343,41 @@ Standing correction to this file's own advice: the pairing comment near the top 
 carries height accounting from before the perception card existed, and `tests/test_webui.py` only guarantees every
 card IS placed -- never that the placement is right. A card whose content changed has to be re-measured. Arithmetic
 against the stylesheet is a claim about the stylesheet.
+
+## Half a row and two standards: the About page's third layout pass (2026-12-01)
+
+The perception card was tidy; the page still was not. Two bugs, one shape: **a rule that never applied, and a rule
+that applied twice.**
+
+The Alerts card sat in the left half of the first row with a 661x806 hole beside it. The stylesheet had the right
+rule -- `.about .c-alert{order:9;grid-column:1/-1}` -- under a comment written as `# Alerts is a full-width row ...`.
+CSS has no `#` comment: the parser took that prose as the start of a selector, matched nothing, and dropped the
+rule. The card landed `order:0`, `grid-column:auto`: first in the grid, one column wide. A dropped rule and a
+deliberate layout choice look identical from the outside, which is why `tests/test_webui.py` now (a) requires every
+CSS line starting with `#` to contain a `{`, and (b) replays the browser's own packing over the declared
+orders/spans, so "a row left half empty" is a failing check rather than a screenshot someone has to notice.
+
+The second complaint -- the "Agent config — paste this, edit nothing" block -- was the same defect class wearing a
+different coat: `.code-grid` had a 26rem floor, `.code-grid--percept` had a 34rem floor and the 68-character wrap
+cap. Wrapping was enforced on one family of panes and not the other, so the agent-config block carried a 111-character
+line into a 638px pane and wrapped mid-token. Merging them into one `.code-grid` rule is what makes the cap mean
+something; `tests/render-about.mjs` checks the cap against the **rendered** block text, so `${apiBase}` and
+`${model}` expanding past 68 is a failure, not a review miss. While measuring that, a third thing fell out: the
+family grid reserves 72px for the Copy button (`.ep-cell{padding-right:72px}`) but positioned the button only inside
+`.code-block`, so in the family cells the button fell into flow under the value.
+
+Structure after the pass: Alerts and This page are state-column + control-column (`.ctl-cols`, one breakpoint at
+76rem shared with the facts pairs); This page spans, because a half card at the end of the grid is another hole; the
+LiteLLM pair lives in a `code-grid` instead of two 1294px panes; every facts list shares one label track
+(`--facts-label:124px` in `tokens.css`), with the labels that did not fit shortened, and the config dumps keeping
+16rem because their labels are engine config keys (widest 246px, not shortenable).
+
+Measured afterwards: rows full at 1400 and 1200 (1336/1322 filled), no wrapped code line, no wrapped label, ten
+panes at 638px with widest line 68 against 84 capacity (71 at the floor), Alerts 806 -> 496, This page 414 -> 311.
+Numbers from `tests/measure-about.mjs` and the scratch page-level script, not from the stylesheet.
+
+Standing limits, said out loud: on a sidecar the family grid is one 1140px column because the payload has no fleet
+block for the CPU serves (recorded in `tests/test_webui.py`, and the grid would rather drop the columns than invent
+them); and the label shortening changed wording the render harnesses match on, so those checks follow the words
+("Behind this URL", "Dials upstream", "The serve accepts") rather than the intent -- a rename has to touch both
+sides, which is the same coupling the percept captions have.

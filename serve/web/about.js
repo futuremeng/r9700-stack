@@ -129,8 +129,8 @@ function render() {
     ...(fronted ? [["Reached through", `${bar} — the address in this browser's bar. Something fronts it: this `
         + `process answers only on ${s.bind}:${s.port}, which is why the base_url on this page is not this port.`]]
       : []),
-    ["Machine-local env file", efile.path || null, 1],
-    ["The three lists below", "recipe = what the launcher asked for · engine config = what the engine resolved · "
+    ["Local env file", efile.path || null, 1],
+    ["The lists below", "recipe = what the launcher asked for · engine config = what the engine resolved · "
       + "env and file = what the processes hold. They can disagree, and recipe-check is the check that does."],
   ]);
   $("cfg-all-n").textContent = `(${Object.keys(all).length} labels)`;
@@ -196,18 +196,18 @@ function render() {
   // A sidecar holds its own command line, not the serve's, so on a sidecar page the argv row cannot answer what the
   // engine accepts -- same rule the Configuration card states (a sidecar's MAXLEN proves nothing about the engine).
   facts($("facts-mm"), [
-    [s.mode === "merged" ? "The running serve accepts" : "Whose command line this is",
+    [s.mode === "merged" ? "The serve accepts" : "Whose command line",
       s.mode === "merged" ? live
         : `the sidecar's, pid ${(s.env || {}).pid || "?"} — it proves nothing about what the serve accepts. `
           + "Open the merged page on the serve's own port for the serve's argv; the recipe row below is shared."],
-    ["The recipe file records", meta.mm_effective
+    ["Recipe file says", meta.mm_effective
       ? `${meta.mm_effective}` + (meta.mm_image === undefined ? ""
         : ` · image ${meta.mm_image}, video ${meta.mm_video}`
           + (Number(meta.mm_max_pix) > 0
             ? ` · up to ${num(meta.mm_max_pix)} px (~${num(meta.mm_max_tok)} tokens) shared by one turn's images, floor `
               + `${num(meta.mm_min_pix)} px`
             : " · no image can be sent at all")) : null],
-    ["The knobs that choose it", meta.mm_if_on
+    ["Chosen by", meta.mm_if_on
       ? `this launch: MM=${meta.mm ?? "0"} · ${meta.mm_if_on}`
         // The default belongs to the launcher, not to this file. Hardcoding "MM=0 is this tree's default" here sat
         // untested until the default flipped on 2026-11-05 and the page was still saying it -- so the default is now
@@ -218,14 +218,14 @@ function render() {
       : null],
     // The recipe and the process can disagree, and this card is where a reader would notice. Saying so, with the
     // tool that turns it into an exit code, beats showing two rows and hoping.
-    ["Recipe and process disagree", argv && meta.mm_effective
+    ["Recipe vs process", argv && meta.mm_effective
       && (argv.includes("--language-model-only") === (String(meta.mm_effective) === "on"))
       ? `the recipe file says MM is ${meta.mm_effective} and the running process was launched the other way `
         + "-- tools/recipe-check.py names this and exits 1 (notes/launch-methodology.md section 13)" : null],
     // Not payload-derived, and labelled as what it is: the arithmetic that turns pixels into prompt tokens comes
     // from this checkpoint's preprocessor_config.json (patch_size 16, merge_size 2).
     ["px per image token", "1,024 (patch 16 x merge 2 = 32 px a side) — from this checkpoint's preprocessor_config.json"],
-    ["What the engine's config says", `${mmLabels} label(s) in the config block mention multimodal: the engine is `
+    ["Engine config says", `${mmLabels} label(s) in the config block mention multimodal: the engine is `
       + "silent about this, so it is a flag, and recipe-check comparing the launcher against the live argv is the "
       + "check that can see it"],
   ]);
@@ -269,7 +269,7 @@ function render() {
     ["Model name", model, true],
     // No base_url row here: the cell above the block IS the base_url, at four times the size, with its own
     // Copy. A list that repeats the headline teaches the reader that lists are where the truth lives.
-    ["Root (curl, /health, /metrics)", origin, true],
+    ["Root URL", origin, true],
     ["Reasoning", rsn ? `separate (${rsn}) — it arrives in message.reasoning_content, and content can come back empty if max_tokens is all spent on it`
       : "not recorded by the launcher"],
     ["API key", s.key_needed ? "the serve has one -- put yours in the environment; it is never printed here"
@@ -280,7 +280,7 @@ function render() {
     // "Also on this port" used to be a row here, listing the other routes and their model names. The three
     // sections above carry those facts in the shape a config file is built from; what stays is the part a
     // section cannot show: that those routes are answered by other processes, not by this engine.
-    ...(routes.length ? [["Serves behind this URL", `${routes.length} route${routes.length > 1 ? "s" : ""} on this `
+    ...(routes.length ? [["Behind this URL", `${routes.length} route${routes.length > 1 ? "s" : ""} on this `
         + `port answered by other processes (llama.cpp on the CPU), each answering its own model name; their load `
         + `cards are on the Monitor.`]] : []),
   ]);
@@ -331,30 +331,41 @@ function render() {
   text("ep-rerank-model", scName(rrk));
   text("ep-rerank-base", rrk ? apiBase : null);
   text("ep-rerank-note", rrk ? scNote(rrk) : null);
-  const agentEnv = `# OpenAI-compatible. The base ends in /v1; the SDK and LiteLLM take it as-is.\n`
+  // Every paste block on this page is hard-wrapped at 68 characters -- the rule the perception card's blocks
+  // already follow, now applied to these too, and for the same measured reason: at a 34rem column floor a code pane
+  // is 544px wide, pre.code is 12px/1.6 mono at 7.22px per glyph, so a pane line holds (544-28)/7.22 ~ 71
+  // characters (84 at the 638px these panes actually get on a wide screen). A line past that wraps mid-token, and
+  // these blocks are copied by eye as well as by button. tests/render-about.mjs checks the RENDERED text, with the
+  // interpolations expanded, against that cap.
+  const agentEnv = `# OpenAI-compatible. The base ends in /v1; the SDK and\n`
+    + `# LiteLLM take it as-is.\n`
     + `OPENAI_BASE_URL=${apiBase}\n`
     + `OPENAI_API_KEY=${s.key_needed ? "<your key, never printed here>" : "none"}\n`
     + `OPENAI_MODEL=${name}\n`
-    + (routes.length ? `# the same base URL also answers: `
-        + `${routes.map((r) => r.model ? `${r.path} (model ${r.model})` : r.path).join("  ·  ")}\n` : "")
-    + `# reasoning is separate on this launch: content can come back empty if max_tokens all goes to reasoning_content`;
+    + (routes.length ? `# the same base URL also answers:\n`
+        + routes.map((r) => `#   ${r.path}${r.model ? ` (model ${r.model})` : ""}\n`).join("") : "")
+    + `# reasoning is separate on this launch: content can come back\n`
+    + `# empty if max_tokens all goes to reasoning_content`;
   $("agent-env").textContent = agentEnv;
   document.querySelector("[data-copy-target=agent-env]").dataset.copy = agentEnv;
-  const curl = `curl ${origin}/v1/chat/completions \\\n`
+  const curl = `curl ${apiBase}/chat/completions \\\n`
     + `  -H 'Content-Type: application/json'${s.key_needed ? ` \\\n  -H 'Authorization: Bearer $KEY'` : ""} \\\n`
-    + `  -d '{"model": "${name}", "messages": [{"role": "user", "content": "hello"}],\n`
+    + `  -d '{"model": "${name}",\n`
+    + `       "messages": [{"role": "user", "content": "hello"}],\n`
     + `       "max_tokens": 64, "temperature": 0}'`;
   $("curl").textContent = curl;
   document.querySelector("[data-copy-target=curl]").dataset.copy = curl;
   // The CPU serves get their own blocks for the same reason they get their own sections: the model name in the
   // chat block is not a name either of them accepts, and pasting it buys a 404 listing names the reader has never
   // seen. Every block spells the full path once: base + route, never route pasted onto a base that ends in one.
-  const curlEmbed = emb ? `curl ${origin}/v1/embeddings \\\n`
+  const curlEmbed = emb ? `curl ${apiBase}/embeddings \\\n`
     + `  -H 'Content-Type: application/json' \\\n`
-    + `  -d '{"model": "${scName(emb)}", "input": "text to embed"}'` : "";
-  const curlRerank = rrk ? `curl ${origin}/v1/rerank \\\n`
+    + `  -d '{"model": "${scName(emb)}",\n`
+    + `       "input": "text to embed"}'` : "";
+  const curlRerank = rrk ? `curl ${apiBase}/rerank \\\n`
     + `  -H 'Content-Type: application/json' \\\n`
-    + `  -d '{"model": "${scName(rrk)}", "query": "what the search was for",\n`
+    + `  -d '{"model": "${scName(rrk)}",\n`
+    + `       "query": "what the search was for",\n`
     + `       "documents": ["first candidate", "second candidate"]}'` : "";
   $("curl-embed").textContent = curlEmbed;
   $("curl-rerank").textContent = curlRerank;
@@ -415,27 +426,35 @@ function render() {
   const yaml = `# litellm --config litellm.yaml --port 4000\nmodel_list:\n`
     + `  - model_name: ${name}\n    litellm_params:\n      model: openai/${name}\n`
     + `      api_base: ${apiBase}\n      api_key: ${kp}\n`
-    + `      # max_tokens counts reasoning too: this serve reports reasoning_tokens separately.`
-    + (emb ? `\n\n  # a different process answering the same URL, and it answers its own model name\n`
-        + `  - model_name: ${scName(emb)}\n    litellm_params:\n      model: openai/${scName(emb)}\n`
-        + `      api_base: ${apiBase}\n      api_key: ${kp}\n`
-        + `    model_info:\n      mode: embedding   # else the proxy health-checks it with a chat completion` : "")
-    + (rrk ? `\n\n  # NOT openai/: litellm's rerank API has no openai provider ("Unsupported provider: openai")\n`
-        + `  - model_name: ${scName(rrk)}\n    litellm_params:\n      model: hosted_vllm/${scName(rrk)}\n`
-        + `      api_base: ${origin}\n      api_key: ${kp}\n`
-        + `    model_info:\n      mode: rerank\n`
-        + `      # api_base stops at the root: litellm appends /rerank, so writing the route in here asks for\n`
-        + `      # ${origin}/v1/rerank/rerank, which answers a 404 that names no path.` : "");
+    + `      # max_tokens counts reasoning too: this serve reports\n`
+    + `      # reasoning_tokens separately.`
+    + (emb ? `\n\n  # a different process answering the same URL, and it answers\n`
+        + `  # its own model name\n  - model_name: ${scName(emb)}\n    litellm_params:\n`
+        + `      model: openai/${scName(emb)}\n      api_base: ${apiBase}\n`
+        + `      api_key: ${kp}\n    model_info:\n      mode: embedding\n`
+        + `      # else the proxy health-checks an embedding model with a\n`
+        + `      # chat completion` : "")
+    + (rrk ? `\n\n  # NOT openai/: litellm's rerank API has no openai provider\n`
+        + `  # ("Unsupported provider: openai")\n  - model_name: ${scName(rrk)}\n`
+        + `    litellm_params:\n      model: hosted_vllm/${scName(rrk)}\n`
+        + `      api_base: ${origin}\n      api_key: ${kp}\n    model_info:\n`
+        + `      mode: rerank\n      # api_base stops at the root: litellm appends\n`
+        + `      # /rerank, so writing the route in here asks for\n`
+        + `      # ${origin}/v1/rerank/rerank, which answers a 404 that\n`
+        + `      # names no path.` : "");
   const py = `import litellm\nr = litellm.completion(\n    model="openai/${name}",\n`
     + `    api_base="${apiBase}",\n    api_key=${kpy},\n`
-    + `    messages=[{"role": "user", "content": "hello"}], max_tokens=128)\n`
-    + `m = r.choices[0].message\n`
-    + `print(m.content)                              # None when max_tokens was all spent on reasoning\n`
-    + `print(getattr(m, "reasoning_content", None))  # where ${rsn ? `this serve's --reasoning-parser ${rsn}` : "a reasoning parser"} puts it`
-    + (emb ? `\n\nlitellm.embedding(model="${scName(emb)}", api_base="${apiBase}", api_key=${kpy},\n`
-        + `                input=["text to embed"])` : "")
-    + (rrk ? `\nlitellm.rerank(model="hosted_vllm/${scName(rrk)}", api_base="${origin}", api_key=${kpy},\n`
-        + `              query="what the search was for", documents=["first", "second"])` : "");
+    + `    messages=[{"role": "user", "content": "hello"}],\n`
+    + `    max_tokens=128,\n)\nm = r.choices[0].message\n`
+    + `print(m.content)\n    # None when max_tokens was all spent on reasoning\n`
+    + `print(getattr(m, "reasoning_content", None))\n`
+    + `    # where ${rsn ? `--reasoning-parser ${rsn}` : "a reasoning parser"} puts it`
+    + (emb ? `\n\nlitellm.embedding(\n    model="${scName(emb)}",\n`
+        + `    api_base="${apiBase}", api_key=${kpy},\n    input=["text to embed"],\n)` : "")
+    + (rrk ? `\nlitellm.rerank(\n    model="hosted_vllm/${scName(rrk)}",\n`
+        + `    api_base="${origin}", api_key=${kpy},\n`
+        + `    query="what the search was for",\n`
+        + `    documents=["first", "second"],\n)` : "");
   for (const [id, text_] of [["litellm-yaml", yaml], ["litellm-py", py]]) $(id).textContent = text_;
   // Wired one by one rather than in the loop above: a copy button whose wiring is built from a template literal
   // is invisible to the static check that every data-copy-target in the markup gets a copy payload (the same
@@ -444,7 +463,7 @@ function render() {
   document.querySelector("[data-copy-target=litellm-py]").dataset.copy = py;
 
   facts($("facts-self"), [
-    ["Upstream this page dials", s.upstream || null],
+    ["Dials upstream", s.upstream || null],
     ["Mode", s.mode === "proxy" ? "in the request path (recording)" : "watching /health, /v1/models, /metrics only"],
     ["Poll", isnum(s.poll_s) ? `${s.poll_s} s` : null],
     ["Records kept", String(s.requests_kept ?? 0)],

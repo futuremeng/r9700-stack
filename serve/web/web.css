@@ -72,7 +72,7 @@ main{max-width:1560px;padding:28px var(--st-s-8) 56px;margin:auto}
 .sparkline[data-tone=danger] .spark{color:var(--st-danger)}
 
 /* facts (the About page's definition lists) ---------------------------------------- */
-dl.facts{display:grid;grid-template-columns:170px minmax(0,1fr);gap:10px 18px;margin:14px 0 0}
+dl.facts{display:grid;grid-template-columns:var(--facts-label,170px) minmax(0,1fr);gap:10px 18px;margin:14px 0 0}
 dl.facts dt{font-size:var(--st-fs-sm);color:var(--st-ink-muted)}
 dl.facts dd{margin:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 dl.facts dd code{background:var(--st-surface-2);border-radius:6px;padding:2px 6px}

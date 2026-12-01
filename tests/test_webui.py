@@ -3142,7 +3142,7 @@ else:
         _nr2 = subprocess.run(["node", f"{ROOT}/tests/render-about.mjs", _mf2],
                               capture_output=True, text=True, timeout=300)
         ck("recipe says images, process says text-only: the card says they disagree and names the gate",
-           "Recipe and process disagree" in _nr2.stdout and _nr2.returncode == 0, (_nr2.stdout or "")[-260:])
+           "Recipe vs process" in _nr2.stdout and _nr2.returncode == 0, (_nr2.stdout or "")[-260:])
         ck("and the launch card says WHEN the recipe was written, so a stale page is a stale page out loud",
            "written" in _nr2.stdout, _nr2.stdout[-160:])
         Path(_mf2).unlink(missing_ok=True)
@@ -3248,7 +3248,7 @@ ck("the base a client gets is the address that answered this page, with /v1; the
    "const origin = (location.origin" in abjs and 'const apiBase = `${origin}/v1`' in abjs
    and 'text("ep-chat-base", apiBase || null)' in abjs and 'const apiBase = `${origin}/v1`' in abjs
    and 'text("ep-embed-model"' in abjs and 'text("ep-rerank-model"' in abjs and "OPENAI_BASE_URL=${apiBase}" in abjs
-   and '["Upstream this page dials", s.upstream' in abjs)
+   and '["Dials upstream", s.upstream' in abjs)
 # The About grid is two columns and a grid row is as tall as its tallest card, so WHICH CARD SITS NEXT TO WHICH
 # is the page's layout. Left to DOM order, a ~1,700 px card shared a row with a ~150 px one and the column beside
 # it was blank. The pairing lives in about.css as an `order` per card class; this check is what stops a new card
@@ -3256,6 +3256,41 @@ ck("the base a client gets is the address that answered this page, with /v1; the
 _acss = open(os.path.join(ROOT, "serve/web/about.css")).read()
 _cards = {m.group(1) for m in re.finditer(r'<section class="card\s+([a-z-]+)"', abhtml) if m.group(1).startswith("c-")}
 _placed = set(re.findall(r"\.about \.(c-[a-z]+)\{order:", _acss))
+# Placed is not the same as whole: a grid row that ends with one half-width card leaves a 661x806 hole, which is
+# exactly how the Alerts card landed (a `#` comment ate its placement rule, so it ran at order:0 and one column
+# wide). The packing below is the same arithmetic the browser does: full-width cards start and end a row, half
+# cards pair, and a half-width card left over at the end means a hole.
+_ords = {m.group(1): int(m.group(2)) for m in
+         re.finditer(r"\.about\s+\.(c-[a-z]+)\{[^}]*order:(\d+)", _acss)}
+_spans = {c: ("full" if re.search(r"\.about\s+\.%s\{[^}]*grid-column:1/-1" % re.escape(c), _acss) else "half")
+          for c in _ords}
+ck("and the order/space rule leaves no half-empty row (a leftover half card IS the hole readers complain about)",
+   len(_ords) == len(_cards) and not [c for c in _cards if c not in _ords],
+   {"missing from the rule": [c for c in _cards if c not in _ords], "orders": _ords})
+_row, _holes, _plan = 0, [], []
+for _c in sorted(_ords, key=lambda c: _ords[c]):
+    if _spans[_c] == "full":
+        if _row:
+            _holes.append(_c)
+        _row = 0
+        _plan.append("[full]")
+    else:
+        _row ^= 1
+        _plan.append("[half]" if _row else "[pair]")
+ck("packing the cards by that rule closes every row", not _holes and _row == 0,
+   f"{'/'.join(_plan)} holes={_holes}")
+ck("the state+controls cards are two columns by rule, not by luck (and collapse at the same 76rem the facts pairs do)",
+   ".ctl-cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)" in _acss
+   and "@media (max-width:76rem){.ctl-cols{grid-template-columns:minmax(0,1fr)}}" in _acss,
+   [l for l in _acss.splitlines() if ".ctl-cols" in l][:2])
+ck("both form cards actually carry that structure in markup (a CSS rule with no markup to bite is a claim)",
+   'class="ctl-cols"' in abhtml and abhtml.count('class="ctl-form"') >= 2
+   and abhtml.count('id="facts-alert"') == 1 and abhtml.count('id="facts-self"') == 1,
+   [abhtml.count('class="ctl-cols"'), abhtml.count('class="ctl-form"')])
+ck("one label track for every facts list on the page, declared once and read by the generic rule",
+   "--facts-label:124px" in (WEB / "tokens.css").read_text()
+   and "grid-template-columns:var(--facts-label,170px) minmax(0,1fr)" in (WEB / "web.css").read_text(),
+   [l for l in (WEB / "web.css").read_text().splitlines() if "dl.facts{" in l][:1])
 ck("every About card is placed by the layout rule, and the rule places no card the markup dropped",
    _cards == _placed and len(_cards) >= 6, f"markup: {sorted(_cards)}; placed: {sorted(_placed)}")
 ck("no API key is ever written into a pasteable block; the block names where one lives instead",
@@ -3563,14 +3598,18 @@ ck(f"no usage line exceeds {_ck_len} characters (the pane must be able to show a
 _acss = (WEB / "about.css").read_text()
 ck("and the column floor that claim needs is declared (34rem = 544px - 28px padding = ~71 mono glyphs at the "
    "measured 7.22px advance)",
-   "minmax(34rem" in _acss and ".code-grid--percept{" in _acss,
-   [l for l in _acss.splitlines() if "code-grid--percept" in l][:2])
+   "minmax(34rem" in _acss and ".code-grid{" in _acss,
+   [l for l in _acss.splitlines() if ".code-grid{" in l][:2])
+ck("ONE pane rule for the whole page (two floors is exactly how a 111-character line survived a 68-character cap)",
+   _acss.count(".code-grid{") == 1 and ".code-grid--percept" not in _acss
+   and "code-grid--percept" not in abhtml,
+   [_acss.count(".code-grid{"), abhtml.count("code-grid--percept")])
 ck("panes in a row are forced to end at the same y (296.6 vs 315.8 px measured in a browser was the step)",
-   "grid-auto-rows:1fr" in _acss and ".code-grid--percept .code-block{flex:1 1 auto;display:flex}" in _acss,
-   [l for l in _acss.splitlines() if "grid-auto-rows" in l or "code-grid--percept pre.code" in l][:3])
+   "grid-auto-rows:1fr" in _acss and ".code-grid .code-block{flex:1 1 auto;display:flex}" in _acss,
+   [l for l in _acss.splitlines() if "grid-auto-rows" in l or ".code-grid .code-block" in l][:3])
 ck("the facts list shares the panes' two column edges instead of running one value to the card edge",
-   "@media (min-width:76rem){.about .c-percept dl.facts{grid-template-columns:124px minmax(0,1fr) "
-   "124px minmax(0,1fr)" in _acss,
+   "@media (min-width:76rem){.about .c-percept dl.facts{grid-template-columns:var(--facts-label) minmax(0,1fr) "
+   "var(--facts-label) minmax(0,1fr)}" in " ".join(_acss.split()),
    [l for l in _acss.splitlines() if "c-percept dl.facts" in l][:2])
 # The facts grid gives a value column of 496px at the narrowest two-pair layout, the mono face advances 7.22px,
 # and an inline Copy button costs ~40px of that column. So: 68 characters, or 62 for a value that carries a Copy
@@ -3604,8 +3643,21 @@ ck("two recipes are open by default (the default ASR row and the meeting recipe)
    and all(f'id="sh-{k}"' in _folded for k in ("diar", "aed", "tts", "flags"))
    and "diarize" in _folded.split("</summary>")[0],
    f"open={[b for b in ('sh-diar','sh-asr','sh-aed','sh-tts','sh-meeting','sh-flags') if f'id="{b}"' in _open]}")
+# A `#` at the start of a CSS line is prose written in the wrong language: CSS reads it as the beginning of a
+# selector, and the rule that follows is dropped silently. Real id selectors are fine -- they carry the `{`.
+for _cf in ("about.css", "monitor.css", "web.css", "tokens.css"):
+    _bad = [l for l in (WEB / _cf).read_text().splitlines()
+            if l.lstrip().startswith("#") and "{" not in l]
+    ck(f"{_cf}: no comment written with `#` (the parser reads it as a selector and drops the rule)",
+       not _bad, _bad[:2])
+ck("and the Alerts card's placement rule survived it (order and a full-width span are what keep the row whole)",
+   ".about .c-alert{order:9;grid-column:1/-1}" in _acss,
+   [l for l in _acss.splitlines() if "c-alert" in l][:2])
+ck("a Copy button in a family cell sits in the corner that .ep-cell's padding reserved (it used to fall into flow)",
+   ".code-block .st-btn,.ep-cell .st-btn{position:absolute" in _acss,
+   [l for l in _acss.splitlines() if "ep-cell .st-btn" in l][:2])
 ck("the shared 180px pre min-height is dropped inside this card (empty height in panes this tall WAS the layout)",
-   ".code-grid--percept .code-block pre.code{flex:1 1 auto;min-height:0" in _acss,
+   ".code-grid .code-block pre.code{flex:1 1 auto;min-height:0" in _acss,
    [l for l in _acss.splitlines() if "c-percept pre.code" in l][:2])
 ck("every block still has its Copy button, open or folded (a details is not an excuse for a dead button)",
    len(set(re.findall(r'data-copy-target="(sh-[a-z]+)"', abhtml))) == 6

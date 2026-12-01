@@ -1,5 +1,68 @@
 # Changelog
 
+## the Alerts card sat in half a row because a CSS comment was written with `#`, and the rest of the page had two standards for one thing
+
+Asked why the About page still read as untidy after the perception card was fixed, the answer was two independent
+bugs with the same shape -- a rule that silently did not exist, and a rule that existed twice.
+
+**1. The Alerts hole was a comment.** `about.css` carried
+
+```
+# Alerts is a full-width row of its own at the end: ...
+.about .c-alert{order:9;grid-column:1/-1}
+```
+
+CSS has no `#` comment. The parser read `# Alerts is a full-width row of its own at the end ... .about .c-alert` as a
+**selector**, matched nothing, and dropped the rule. The card ran at `order:0` with `grid-column:auto`: first item in
+the grid, one column wide, leaving a **661 x 806 px hole** to its right. Nothing else about the card was wrong -- the
+form, the state rows and the note were all fine. A dropped rule looks exactly like a layout decision.
+
+**2. The paste panes had two standards.** `.code-grid` (curl, agent-config, LiteLLM) sat at a 26rem floor while
+`.code-grid--percept` got a 34rem floor and the 68-character wrap cap. So the perception blocks were re-wrapped and
+**the agent-config block kept a 111-character line in a 638 px pane** -- wrapping mid-token, in the block whose
+caption says "paste this, edit nothing". Measured: agent-config 111, curl 78, litellm-yaml 88, litellm-py 95, in
+1294 px panes that fit 175 characters and displayed half a column. One rule now, one cap, everywhere.
+
+**3. Found while measuring:** `.ep-cell{padding-right:72px}` reserves a corner for the Copy button, but
+`position:absolute;top:8px;right:8px` was written only for `.code-block`. In the family grid the button fell into
+normal flow: `Qwen3.8` on one line, `Copy` on the next, left-aligned, 72 px of reserved cell beside it.
+
+What changed:
+
+- one `.code-grid{...}` rule for every pane on the page (floor 34rem, `grid-auto-rows:1fr`, the flex item being
+  `.code-block` rather than the `pre`); the `--percept` modifier is gone;
+- the LiteLLM pair moved into a `code-grid` instead of two full-width panes;
+- every paste block re-wrapped at 68 characters -- and the cap is now checked against the **rendered** text in
+  `tests/render-about.mjs`, so an interpolation that expands past the cap fails instead of passing a review of the
+  source;
+- the Alerts and This-page cards split into a state column and a control column (`.ctl-cols`, collapsing at the same
+  76rem the facts pairs use), and the This-page card spans, because a half-width card at the end of the grid leaves
+  another hole;
+- one label track for every facts list (`--facts-label:124px` in `tokens.css`), with the labels that were too wide
+  shortened -- "Upstream this page dials" -> "Dials upstream", "Root (curl, /health, /metrics)" -> "Root URL",
+  "Serves behind this URL" -> "Behind this URL", "What the engine's config says" -> "Engine config says",
+  "Whose command line this is" -> "Whose command line", "The running serve accepts" -> "The serve accepts", plus
+  four more -- and the config dumps keeping a 16rem track, because their labels are engine keys
+  ("enable_mamba_shared_prefix_checkpoint" measures 246 px and is not shortenable).
+
+Measured after, in the browser: every grid row full at 1400 px and 1200 px (1336 and 1322 of the available width,
+cards paired `model|mm`, `config|launch`); no code line wraps; no facts label wraps; all ten panes 638 px with a
+widest line of 68 against a capacity of 84 (71 at the floor itself); Alerts 806 -> **496 px**, This page 414 ->
+**311 px**. Sweep green: 18 test files, `render-about: ok`, `render-monitor: 0 BAD`.
+
+New pins, because a screenshot nobody re-takes is not a regression test: every CSS line that starts with `#` must
+contain a `{` (that is what separates an id selector from prose in the wrong language); the card orders and spans are
+packed through the same arithmetic the browser uses, so a leftover half card fails the check rather than showing up
+as a hole; there is exactly one `.code-grid{` rule and no `--percept` left in CSS or markup; `.ctl-cols` exists in
+both the stylesheet and the markup; label and value lengths stay inside their tracks.
+
+Two honest edges. On the **sidecar** port the family grid still shows one 1140 px column, because the status payload
+carries no fleet block for the embed/rerank serves -- that gap is already recorded in `tests/test_webui.py`, and the
+grid drops to chat alone instead of inventing columns. And shortening labels is a wording change: the harnesses now
+look for the new strings, so they follow the wording rather than the meaning -- which is the same trade the
+percept-usage captions already make.
+
+
 ## the About page's command row gets re-laid out twice: the first pass was arithmetic, the second one got a browser
 
 **Pass one, arithmetic.** The perception call blocks landed as six columns in one auto-fit row at the existing
