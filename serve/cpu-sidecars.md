@@ -17,24 +17,39 @@ one budget and it has to be readable next to the launchers that spend it.
 
 ## The budget
 
-| Layer | What | Resident | Cores (taskset) | Form |
-|---|---|---:|---|---|
-| L0 — running | Qwen3-Embedding-0.6B (`embed.sh` TASK=embed, :8090), Qwen3-Reranker (`TASK=rerank`, :8092) | ~1.5 GiB | 16–31 / 32–47 (embed.sh defaults) | llama-server, mmap, daemon |
-| L1 — Phase 1 | diarize (pyannote segmentation-3.0 + CAM++), align (Qwen3-ForcedAligner) | ~1.5 GiB | 48–63 (percept.sh default) | CLI-shaped (sherpa-onnx offline), no daemon yet |
-| L2 — Phase 3 | SenseVoiceSmall GGUF + Kokoro-82M-zh, on-demand | ~1 GiB when up | 64–79 | TTL'd: idle unload, wake on request |
-| L3 — the rest | ~13 GiB left as the load shock absorber (page cache / SVM margin) | — | 8–15, 64–191 mostly idle | no model; this is what the cold start spends |
+| Layer | What | Resident | Cores (taskset) | Form | Default at launch |
+|---|---|---:|---|---|---|
+| L0 — running | Qwen3-Embedding-0.6B (`embed.sh` TASK=embed, :8090), Qwen3-Reranker (`TASK=rerank`, :8092) | ~1.5 GiB | 16–31 / 32–47 (embed.sh defaults) | llama-server, mmap, daemon | **yes** — `serve/sidecars.sh`, run by setup.py after `/health` |
+| L1 — Phase 1 | diarize (pyannote segmentation-3.0 + CAM++), align (Qwen3-ForcedAligner) | ~1.5 GiB | 48–63 (percept.sh default) | CLI-shaped (sherpa-onnx offline), no daemon yet | its **page** yes (:8094); the layer runs per file, and the two ONNX exports plus the sherpa binary are still to fetch |
+| L2 — Phase 3 | SenseVoiceSmall GGUF + Kokoro-82M-zh, on-demand | ~1 GiB when up | 64–79 | TTL'd: idle unload, wake on request | no — not implemented |
+| L3 — the rest | ~13 GiB left as the load shock absorber (page cache / SVM margin) | — | 8–15, 64–191 mostly idle | no model; this is what the cold start spends | — |
+
+The ports are deliberately not in that table: they come from `serve/lib/ports.sh` (DOOR 8080, ENGINE 8180 on
+this box, MONITOR 8181, EMBED 8090 / EMBED_WATCH 8091, RERANK 8092 / RERANK_WATCH 8093, PERCEPT_WATCH 8094),
+which every launcher reads and which refuses a box where two names want one socket. `bash serve/sidecars.sh
+STATUS` prints the resolved map with the provenance of every row (typed / machine-local file / repo default).
 
 Core map in words: the engine floats unpinned over everything and takes ~11; embed and rerank keep the
 ranges embed.sh measured (16–31, 32–47); the perception layer takes the next free range (48–63) — one
 range per serve, never two serves on one range; 8–15 stay empty for the engine's burst. cpu 17/113 are
-offline and fall out of every range silently (host/offline-core.cpus).
+offline and fall out of every range silently (host/offline-core.cpus). `serve/sidecars.sh` is the only thing
+that can see all three ranges at once, so it is where a collision gets caught — before three processes are
+started on the same sixteen cores.
 
-Ordering rule, in both directions: **up** — engine first, L1 after it reaches serving; **down** —
-`./stop.sh` already stops monitors → door → sidecars (embed, rerank, percept) → engine, and the percept
-tasks are enumerated from serve/percept.sh the same way embed's are read out of serve/embed.sh.
+Ordering rule, in both directions: **up** — engine first, L0/L1 after it reaches serving, which is why
+`setup.py` calls `serve/sidecars.sh` once it sees `/health` (every GPU launcher ends in `exec vllm serve`, so
+no launcher can start what comes after itself; `--no-sidecars` declines). **down** — `./stop.sh` already stops
+monitors → door → sidecars (embed, rerank, percept) → engine, and the percept tasks are enumerated from
+serve/percept.sh the same way embed's are read out of serve/embed.sh. `STOP=1 bash serve/sidecars.sh` is the
+group alone, through those same launchers' own `STOP=1`.
 
 ## Guards
 
+* `serve/sidecars.sh` starts nothing until the engine answers `/health` (`SIDECARS_WAIT`, then a refusal) —
+  the ordering rule, enforced rather than documented — and it refuses the whole group below `MEM_FLOOR`.
+* A missing prerequisite is a **printed skip**, never a silent one: no llama.cpp build, no GGUF (unless
+  `SIDECARS_FETCH=1` says this file may pull 0.64 GB), no sherpa ONNX pair. The row names the command that
+  fixes it, and `.r9700-state/sidecars.json` keeps the skipped names where the page can show them.
 * `percept.sh` refuses to run below MEM_FLOOR (default 10 GiB MemAvailable) — the answer under memory
   pressure is "later", not "swap".
 * No `--mlock` anywhere; weights by mmap/page cache only; KV/scratch anon sized deliberately (embed.sh's
@@ -61,13 +76,16 @@ cold start no slower than the recorded baseline.
 
 ## Monitor (:8094)
 
-Phase 2's observer, pulled forward: `bash serve/percept-watch.sh` serves a stdlib page over the run
-journal (`serve/percept-watch.py`; journal-driven because the layer is CLI-shaped — there is no resident
-port to poll). It renders the journal's rt/rc ledger, the live inventory the launcher's guards check
-(binary, the two model files, online cpus in the pinned range, MemAvailable vs MEM_FLOOR), and the
-host-memory card this page's acceptance is stated in. Observe only, like embed-watch; `bash stop.sh
---embedding` stops it. To put it on the unified Monitor page: append
-`,/diarize=http://127.0.0.1:8094/state.json` to `SIDECAR_STATE` when launching `serve/gateway.sh`.
+Phase 2's observer, pulled forward and now part of the default group: `serve/sidecars.sh` starts
+`serve/percept-watch.sh` (:8094) beside the two 0.6B watchers, because its inventory card is what makes a
+missing binary or a missing ONNX pair visible instead of a silent hole — the layer is CLI-shaped, so the page
+reports the guards instead of polling a port. It reads the run journal (`serve/percept-watch.py`;
+journal-driven because there is no resident port to poll). It renders the journal's rt/rc ledger, the live
+inventory the launcher's guards check (binary, the two model files, online cpus in the pinned range,
+MemAvailable vs MEM_FLOOR), and the host-memory card this page's acceptance is stated in. Observe only, like
+embed-watch; `bash stop.sh --embedding` stops it. The door's card list (`SIDECAR_STATE`) is built from the
+port map now, so the `/diarize` card is there without an env edit: `/v1/embeddings=...:8091/state.json`,
+`/v1/rerank=...:8093/state.json`, `/diarize=...:8094/state.json`.
 
 ## Runtime pinning status (honest column)
 

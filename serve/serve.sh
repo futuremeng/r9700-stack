@@ -179,7 +179,7 @@ echo "started stock vLLM + r9700 plugin (offload ${OFFLOAD_GB:-34} GB/rank, maxl
 # /v1/models and /metrics unless clients are pointed at it, so the launch is untouched; what it adds is
 # this launch's recipe as a meta file, which is what the About page shows.
 if [ "${WEBUI:-0}" = 1 ]; then
-  WPORT=${WEBUI_PORT:-$(( ${PORT:-8080} + 1 ))}
+  WPORT=${WEBUI_PORT:-$(( ${PORT:-8080} + 1 ))}   # the map's MONITOR rule, spelled with this file's own PORT
   META=${WEBUI_META:-$HOME/r9700-web-meta-$WPORT.json}
   D="$(dirname "$(realpath "$0")")"
   META=$META bash "$D/webmeta.sh" \

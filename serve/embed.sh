@@ -23,8 +23,9 @@
 #   FORE=1 bash serve/embed.sh             # foreground (no nohup), for watching a first bring-up
 # Monitor: serve/embed-watch.sh (its own page on :8091 -- webui.py is vLLM-shaped and cannot read
 # llama.cpp's /metrics; --metrics is on in the ARGS below for exactly that page). One watcher per serve:
-# EMBED_PORT=8092 WATCH_PORT=8093 bash serve/embed-watch.sh.
-# Knobs: TASK (embed | rerank), MODEL, HF_REPO, HF_FILE, LLAMA_SERVER, PORT, EMBED_BIND,
+# WATCH_OF=rerank bash serve/embed-watch.sh (the reranker's page is :8093; both ports come from the map).
+# Knobs: TASK (embed | rerank), MODEL, HF_REPO, HF_FILE, LLAMA_SERVER, PORT (or the map's
+#        EMBED_PORT / RERANK_PORT), EMBED_BIND,
 #        CORES (taskset range), THREADS, CTX, BATCH, SERVED_NAME, CHAT_TEMPLATE, LLAMA_EXTRA, LOG,
 #        LOCAL_ENV (default the same ~/.config/r9700-stack/native.env the other launchers read; only
 #        EMBED_BIND is honoured here).
@@ -33,7 +34,17 @@
 # what the caller exported wins over it (serve/lib/localenv.sh, and the same order setup.py reads).
 # Sourcing it below a `${NAME:-default}` line makes the script's own default an override: gateway.sh's
 # GATEWAY_PORT and embed.sh's LLAMA_SERVER were both frozen before the file ever got a vote.
+#
+# Two names in that file are facts about the GPU launch, not about this sidecar, and inheriting them was a
+# live bug: PORT=8180 (where the engine binds, moved there on 2026-11-15 so the door could own 8080) and
+# MODEL=~/models/Qwen3.8-... (the 27B checkpoint). `bash serve/embed.sh` sourced them and asked llama-server
+# for the 27B directory on the engine's own port, then tried to `hf download` a 0.6B GGUF into the checkpoint
+# directory because `-f` on a directory is false. LOCAL_ENV_DROP declines those two; the port map below (and
+# this file's own DEF_MODEL) answers instead, and a PORT or MODEL the CALLER typed still wins, because the
+# keep-list in serve/lib/localenv.sh runs on the environment rather than on the file.
+LOCAL_ENV_DROP="${LOCAL_ENV_DROP:-PORT MODEL}"
 . "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/lib/localenv.sh"
+. "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/lib/ports.sh"   # serve/lib/ports.sh: EMBED/RERANK live there, not here
 TASK=${TASK:-embed}                        # embed -> --embedding --pooling last; rerank -> --rerank
                                            # (llama.cpp's --rerank sets embedding=true AND pooling=rank, so
                                            # passing both flags is not how you get a reranker: TASK swaps them)
@@ -47,7 +58,6 @@ case "$TASK" in
     DEF_REPO=Qwen/Qwen3-Embedding-0.6B-GGUF
     DEF_FILE=Qwen3-Embedding-0.6B-Q8_0.gguf
     TASK_ARGS=(--embedding --pooling last)
-    DEF_PORT=8090
     DEF_CORES=16-31
     ;;
   rerank)
@@ -58,7 +68,6 @@ case "$TASK" in
     DEF_REPO=ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF
     DEF_FILE=qwen3-reranker-0.6b-q8_0.gguf
     TASK_ARGS=(--rerank)
-    DEF_PORT=8092
     DEF_CORES=32-47                        # a second serve gets its own range: two sidecars on one range
     ;;                                     # share threads and neither gets the throughput its card says
   *) echo "TASK must be embed or rerank (got $TASK)" >&2; exit 1 ;;
@@ -67,14 +76,17 @@ MODEL=${MODEL:-$DEF_MODEL}
 HF_REPO=${HF_REPO:-$DEF_REPO}
 HF_FILE=${HF_FILE:-$DEF_FILE}
 LLAMA_SERVER=${LLAMA_SERVER:-$(command -v llama-server)}
-# PORT means the ENGINE's port in the machine-local file this box shares between launchers (native.env now says
-# PORT=8180 because a gateway owns 8080). Sourcing that file must not move this serve onto the engine's port --
-# `STOP=1 bash serve/embed.sh` printed "nothing running on 8180" the first time it was run after that change.
-# So: an inline PORT for THIS command wins; the shared file's PORT is ignored; otherwise EMBED_PORT /
-# RERANK_PORT (per task, settable in native.env) and then the task's own default.
-PORT_INLINE=${PORT:-}
-LOCAL_ENV=${LOCAL_ENV:-$HOME/.config/r9700-stack/native.env}
-PORT=${PORT_INLINE:-$([ "$TASK" = rerank ] && echo "${RERANK_PORT:-$DEF_PORT}" || echo "${EMBED_PORT:-$DEF_PORT}")}
+# PORT: the port map owns it (serve/lib/ports.sh -- EMBED :8090, RERANK :8092, overridable per task by
+# EMBED_PORT / RERANK_PORT in the environment or in the machine-local file). An inline PORT for THIS command
+# beats the map, which is what every other launcher means by an inline value too. What must NOT reach this
+# line is the shared file's PORT: that is the engine's (8180 on this box), and `STOP=1 bash serve/embed.sh`
+# once printed "nothing running on 8180" because of exactly that -- the file's two borrowed names are
+# dropped above, and tests/test_sidecars.py (b) holds the door shut on the regression.
+PORT=${PORT:-$([ "$TASK" = rerank ] && r9k_port RERANK || r9k_port EMBED)}
+# The map gets a vote before the socket does: EMBED_PORT=8092 (or a RERANK_PORT someone moved onto the
+# embedder) is a bind error one process wins and the other reports as a health loop that congratulates a dead
+# pid -- the exact failure embed.sh learned about on 2026-11-15, arriving as rc 0.
+r9k_port_check >/dev/null || r9k_port_refuse "serve/embed.sh TASK=$TASK"
 BIND=${EMBED_BIND:-${R9K_WEB_BIND:-127.0.0.1}}
 CORES=${CORES:-$DEF_CORES}                # taskset range: stay off the engine's ~11 cores. On THIS box cpu 17
                                           # and 113 are offline (host/offline-core.cpus, notes/incident-2026-11-03)

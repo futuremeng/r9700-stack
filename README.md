@@ -505,6 +505,47 @@ through it: +0.8 ms on a small request, engine ITL unchanged (13.0 -> 12.8 ms at
 request line and pipes bytes, because a proxy that parses bodies costs 2-3 ms. `tests/test_gateway.py` keeps that
 promise; [notes/embed-sidecar-box-test.md](notes/embed-sidecar-box-test.md) has the numbers and the restart order.
 
+**One port map, and the CPU sidecars are part of a launch.** Every launcher that reads this box's machine-local
+file resolves its ports through eight names in `serve/lib/ports.sh`, in one order everywhere: what the caller
+typed, then the machine-local file, then the map's own default (the container runner `serve/serve.sh` and
+`serve/ds41-exl3.sh` still carry their own `${PORT:-8080}`, which is the map's ENGINE default spelled out). A name two files used to spell differently is a bug that one file now refuses:
+`PORT` is the engine's port to `serve/webui.sh` and *this sidecar's* port to `serve/embed.sh`, and
+`WATCH_PORT` meant 8091 to one watcher and 8094 to the other.
+
+| Name | This box | What binds it |
+|---|---|---|
+| `DOOR` | 8080 | `serve/gateway.py` — the only LAN socket. **No default**: a box that declares no `GATEWAY_PORT` runs no door |
+| `ENGINE` | 8180 (repo default 8080) | the vLLM serve, loopback |
+| `MONITOR` | 8181 | the standalone Monitor page (`serve/webui.sh`) — derived: `ENGINE+1` |
+| `EMBED` / `EMBED_WATCH` | 8090 / 8091 | Qwen3-Embedding-0.6B (`serve/embed.sh`, cores 16-31) and its page |
+| `RERANK` / `RERANK_WATCH` | 8092 / 8093 | Qwen3-Reranker-0.6B (cores 32-47) and its page |
+| `PERCEPT_WATCH` | 8094 | the perception layer's page; the layer itself (diarize/align) is CLI-shaped and binds nothing |
+
+A derived default is derived when it is read, so moving `ENGINE` moves `MONITOR` with it; and a map that no
+longer fits is a refusal that names both sides and the file to fix, not a bind error in somebody's log
+(`EMBED_PORT=8092` used to put the embedder on the reranker's socket, and the loser reported itself as up).
+
+`serve/sidecars.sh` is the group: both 0.6B serves, their two pages, the perception page, and the standalone
+Monitor page whenever the door's `PAGES` names that port — because a `PAGES` nothing starts is a `/monitor`
+that 502s. `setup.py` runs it after a launch answers `/health` (`--no-sidecars` declines): the ordering rule
+in [serve/cpu-sidecars.md](serve/cpu-sidecars.md) says engine first, and a launcher that ends in
+`exec vllm serve` cannot be the one that starts what comes after. It evaluates its guards out loud —
+`MemAvailable` above `MEM_FLOOR`, one core range per serve, one port per name — and prints a row per
+component, including the reason for anything it will not start (no GGUF, no sherpa ONNX pair yet):
+
+```
+bash serve/sidecars.sh            # bring the group up (this is what a launch does by default)
+bash serve/sidecars.sh STATUS     # map + guards + what is running; starts nothing
+STOP=1 bash serve/sidecars.sh     # the group down; ./stop.sh walks the whole box
+DRY=1  bash serve/sidecars.sh     # the plan; nothing started, nothing fetched
+```
+
+Measured cost of the whole group to a saturated four-card launch: 0.0-0.2 ms of ITL and 0.3 % of aggregate
+throughput, with the weights in the page cache and no anon for them
+([notes/embed-sidecar-box-test.md](notes/embed-sidecar-box-test.md)). The cores and RAM it spends are the
+budget in [serve/cpu-sidecars.md](serve/cpu-sidecars.md); `tests/test_sidecars.py` holds the map, the
+allocation and the ordering rule.
+
 That pipe is also the only thing on the topology that ever holds a request *and* its answer, which is why the
 Monitor's per-request body capture hangs off it: `GATEWAY_CAPTURE=<bytes>` plus the request header
 `X-R9K-Capture: 1` keeps that request's first N bytes per side in a ring of the last 50 rows, in RAM, readable at

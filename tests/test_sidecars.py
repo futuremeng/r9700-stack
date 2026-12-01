@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""tests/test_sidecars.py - the port map, the sidecar group's guards, and the ordering rule.
+
+Three things were wrong here, and each check below is one of them:
+
+  (a) the ports were literals in six files, and two of the files disagreed about what the SAME NAME meant:
+      PORT is the engine's port to serve/webui.sh and the sidecar's own port to serve/embed.sh.
+  (b) so `bash serve/embed.sh`, which sources this box's machine-local file to learn where things live,
+      inherited PORT=8180 (the engine) and MODEL=~/models/<27B checkpoint dir> and asked llama-server for the
+      27B weights on the engine's socket -- then, because `-f` on a directory is false, tried to `hf download`
+      a 0.64 GB GGUF onto the checkpoint path. It exited 0 on the way to failing. tests/test_setup.py's rule
+      applies here: a check exists because the thing it covers was once wrong.
+  (c) WATCH_PORT meant 8091 to serve/embed-watch.sh and 8094 to serve/percept-watch.sh, so one typed value
+      moved whichever watcher the caller had not meant.
+
+Nothing here touches a GPU, a card, ~/models, or a live port: every launcher runs under DRY=1 against a
+TEMPORARY machine-local file (LOCAL_ENV=...), and the "engine is not up" path is what the ordering-rule check
+uses on purpose -- a refused bring-up is the safe one to exercise.
+
+Run: ./.venv/bin/python3 tests/test_sidecars.py     (stdlib only)
+"""
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+fail = 0
+
+
+def ck(name, cond, detail=""):
+    global fail
+    if not cond:
+        fail += 1
+    print(("  ok   " + name) if cond else ("  FAIL " + name + ("" if not detail else f"  {detail}")))
+
+
+def sh(script, env=None, timeout=60):
+    e = dict(os.environ)
+    # start from a clean slate: the caller's own environment must not decide what a check sees
+    for k in ("PORT", "MODEL", "EMBED_PORT", "EMBED_WATCH_PORT", "RERANK_PORT", "RERANK_WATCH_PORT",
+              "PERCEPT_WATCH_PORT", "WATCH_PORT", "WEBUI_PORT", "GATEWAY_PORT", "ENGINE_PORT", "SIDECARS",
+              "CORES", "CTX", "LLAMA_SERVER", "LOCAL_ENV", "SIDECARS_WAIT", "MEM_FLOOR", "TASK", "PAGES"):
+        e.pop(k, None)
+    if env:
+        e.update(env)
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=e, cwd=ROOT,
+                       timeout=timeout)
+    return r.returncode, r.stdout + r.stderr
+
+
+# A machine-local file that looks like the box this repo lives on: engine moved to 8180 so the door can own
+# 8080, MODEL is the GPU launch's checkpoint, and the pages/monitors are all declared.
+BOX = """
+PORT=8180
+HOST=127.0.0.1
+GATEWAY_PORT=8080
+ENGINE_PORT=8180
+MODEL=/home/box/models/Qwen-27B-CheckPoint
+WEBUI=same
+WEBUI_PORT=8181
+PAGES=http://127.0.0.1:8181
+EMBED_BIND=127.0.0.1
+LLAMA_SERVER=/bin/true
+"""
+tmp = tempfile.mkdtemp(prefix="r9k-ports-")
+BOXENV = os.path.join(tmp, "native.env")
+Path(BOXENV).write_text(BOX)
+LOCAL = f'LOCAL_ENV={BOXENV}'
+
+print("serve/lib/ports.sh -- the map itself")
+m = """set -e
+cd "$1"; . serve/lib/localenv.sh; . serve/lib/ports.sh
+r9k_ports
+echo "|"; r9k_sidecar_state
+echo "|"; r9k_port_check && echo "check:clean" || echo "check:collide"
+"""
+rc, out = sh(m.replace('"$1"', f'"{ROOT}"'), env={"LOCAL_ENV": BOXENV})
+ck("(1) every name resolves once, no collisions (rc=0)", rc == 0 and "check:clean" in out, out[:300])
+rows = {}
+for ln in out.splitlines():
+    f = ln.split()
+    if len(f) >= 2 and f[1].isdigit():
+        rows[f[0]] = int(f[1])
+ck("(2) MONITOR is derived from ENGINE (8181 from 8180)", rows.get("MONITOR") == rows.get("ENGINE", 0) + 1, str(rows))
+ck("(3) EMBED_WATCH / RERANK_WATCH are derived from their serve",
+   rows.get("EMBED_WATCH") == rows.get("EMBED", 0) + 1 and rows.get("RERANK_WATCH") == rows.get("RERANK", 0) + 1,
+   str(rows))
+ck("(4) provenance: a value the machine-local file supplied says 'file:', an undeclared one says 'repo'",
+   all(f"{n} " in out and f"file:{BOXENV}" in out for n in ("DOOR", "ENGINE", "MONITOR"))
+   and out.count(" repo") >= 4, out[:300])
+sc = [l for l in out.split("|")]
+cards = [l for l in sc if "state.json" in l]
+ck("(5) the door's card list is built from the map (three cards, three ports)",
+   len(cards) == 1 and cards[0].count("state.json") == 3 and "/diarize=" in cards[0], out[:400])
+
+# (b) is the regression check: the 27B checkpoint and the engine's port must NOT reach the sidecar launcher.
+print("serve/embed.sh -- what the machine-local file may NOT decide")
+rc, out = sh(f'DRY=1 TASK=embed  bash serve/embed.sh')
+rc2, out2 = sh(f'DRY=1 TASK=rerank bash serve/embed.sh')
+env = {"LOCAL_ENV": BOXENV}
+# The same box file with every sidecar port moved to a band nothing can already be using: a check about what
+# WOULD start must not be answered by "something is already up on that port" on a box that is running.
+FREE = dict(env)
+FREE.update(EMBED_PORT="8390", EMBED_WATCH_PORT="8391", RERANK_PORT="8392", RERANK_WATCH_PORT="8393",
+            PERCEPT_WATCH_PORT="8394", WEBUI_PORT="8381", PAGES="http://127.0.0.1:8381")
+rc, out = sh(f'DRY=1 TASK=embed  bash serve/embed.sh', env=env)
+rc2, out2 = sh(f'DRY=1 TASK=rerank bash serve/embed.sh', env=env)
+ck("(6) with the box file present, the embedder is on 8090 and the reranker on 8092 (not the engine's 8180)",
+   "--port 8090" in out and "--port 8092" in out2, (out + out2)[:400])
+ck("(7) ... and the 27B checkpoint never becomes the sidecar's -m",
+   "Qwen-27B-CheckPoint" not in out and "Qwen-27B-CheckPoint" not in out2
+   and out.count("-m ") == 1 and "qwen3-embedding-0.6b" in out and "qwen3-reranker-0.6b" in out2,
+   out[:400])
+rc, out = sh(f'DRY=1 PORT=8123 bash serve/embed.sh', env=env)
+ck("(8) a PORT typed for THIS command still wins over the map (8123)", "--port 8123" in out, out[:300])
+rc, out = sh(f'DRY=1 EMBED_PORT=8123 TASK=embed bash serve/embed.sh', env=env)
+ck("(9) and so does the map's own knob, EMBED_PORT", "--port 8123" in out, out[:300])
+rc, out = sh(f'DRY=1 EMBED_PORT=8092 TASK=embed bash serve/embed.sh', env=env)
+ck("(10) EMBED_PORT=8092 (the reranker's socket) is REFUSED, naming both sides",
+   rc != 0 and "collision" in out and "EMBED" in out and "RERANK" in out, out[:400])
+rc, out = sh(f'DRY=1 WATCH_PORT=8100 bash serve/percept-watch.sh', env=env)
+ck("(11) the legacy WATCH_PORT that moves both watchers is refused, and says why",
+   rc != 0 and "WATCH_PORT" in out, out[:400])
+
+print("the watchers and the page take their ports from the map")
+rc, out = sh(f'DRY=1 bash serve/embed-watch.sh', env=FREE)
+ck("(12) embed-watch's page is EMBED_WATCH (8391), over the embedder",
+   "--port 8391" in out and "--embed http://127.0.0.1:8390" in out, out[:300])
+rc, out = sh(f'DRY=1 WATCH_OF=rerank bash serve/embed-watch.sh', env=FREE)
+ck("(13) WATCH_OF=rerank names WHICH serve the page watches, without moving a map row",
+   "--port 8393" in out and "--embed http://127.0.0.1:8392" in out, out[:300])
+rc, out = sh(f'DRY=1 bash serve/percept-watch.sh', env=FREE)
+ck("(14) the perception page is PERCEPT_WATCH (8394)", "--port 8394" in out, out[:300])
+rc, out = sh(f'DRY=1 bash serve/webui.sh', env=env)
+ck("(15) the Monitor page binds MONITOR and watches ENGINE",
+   "--port 8181" in out and "--upstream http://127.0.0.1:8180" in out, out[:300])
+rc, out = sh(f'DRY=1 PORT=8100 bash serve/webui.sh', env=env)
+ck("(16) a typed PORT says out loud when the declared page port does not follow it",
+   "8101" in out and "note" in out.lower(), out[:300])
+
+
+print("serve/sidecars.sh -- the group, its guards, and the ordering rule")
+# No engine answers on 59999, so the ordering rule must refuse the whole bring-up (rc != 0) rather than
+# start a sidecar into the cold-start window. SIDECARS_WAIT=0 keeps the check instant.
+noengine = dict(env)
+noengine["LOCAL_ENV"] = os.path.join(tmp, "noengine.env")
+Path(noengine["LOCAL_ENV"]).write_text(BOX.replace("PORT=8180", "PORT=59999")
+                                       .replace("ENGINE_PORT=8180", "ENGINE_PORT=59999")
+                                       .replace("PAGES=http://127.0.0.1:8181", "PAGES=http://127.0.0.1:59999"))
+rc, out = sh('SIDECARS_WAIT=0 bash serve/sidecars.sh', env=noengine)
+ck("(17) nothing is started before the engine answers /health (the ordering rule, enforced)",
+   rc != 0 and "/health" in out and "REFUSED" in out, out[:400])
+rc, out = sh('DRY=1 MEM_FLOOR=999999 bash serve/sidecars.sh', env=FREE)
+ck("(18) the memory floor skips embed and rerank, with the reason on the line",
+   "skip: MemAvailable" in out and "floor" in out, out[:500])
+rc, out = sh('DRY=1 bash serve/sidecars.sh', env=FREE)
+ck("(19) DRY plans the residents and starts/fetches nothing",
+   out.count("would start") >= 5 and "up:" not in out and "launch:" not in out, out[:700])
+ck("(20) the perception layer gets an honest row even though it is not a resident process",
+   "diarize" in out and ("skip" in out or "ready" in out or "no sherpa" in out), out[:700])
+rc, out = sh('DRY=1 SIDECARS=embed,rerank bash serve/sidecars.sh', env=FREE)
+ck("(21) SIDECARS=... narrows the group to what it names",
+   "embed-watch" not in out and "would start" in out, out[:400])
+rc, out = sh('DRY=1 SIDECARS=nonsense bash serve/sidecars.sh', env=env)
+ck("(22) an unknown component is refused, not ignored", rc != 0 and "unknown component" in out, out[:300])
+rc, out = sh('DRY=1 SIDECARS=off bash serve/sidecars.sh', env=FREE)
+ck("(23) SIDECARS=off brings up nothing and exits clean", rc == 0 and "would start" not in out, out[:300])
+
+print("serve/gateway.sh -- the door reads the same map as what it fronts")
+rc, out = sh('DRY=1 bash serve/gateway.sh', env=env)
+ck("(26) the door's own line names the engine and the two 0.6B serves from the map",
+   "GATEWAY_PORT=8080" in out and "ENGINE=http://127.0.0.1:8180" in out
+   and "EMBED=http://127.0.0.1:8090" in out and "RERANK=http://127.0.0.1:8092" in out, out[:400])
+rc, out = sh('DRY=1 GATEWAY_PORT=8180 bash serve/gateway.sh', env=env)
+ck("(27) a door declared onto the engine's port is refused, with the fix named",
+   rc != 0 and "collision" in out and "DOOR" in out and "ENGINE" in out, out[:500])
+
+print("setup.py reads the same map (no second copy of the numbers)")
+os.environ["LOCAL_ENV"] = BOXENV   # the check is about the map, not about whose box this test runs on
+import setup as S  # noqa: E402
+pm = S.port_map()
+ck("(24) setup.py's port_map() returns the map, with this box's file applied",
+   isinstance(pm, dict) and pm.get("DOOR") == "8080" and pm.get("ENGINE") == "8180", str(pm))
+
+print("everything this touches still parses")
+for f in ("serve/sidecars.sh", "serve/embed.sh", "serve/embed-watch.sh", "serve/percept.sh",
+          "serve/percept-watch.sh", "serve/webui.sh", "serve/gateway.sh", "serve/lib/ports.sh",
+          "serve/lib/localenv.sh", "stop.sh", "setup.py"):
+    p = Path(ROOT) / f
+    if f.endswith(".py"):
+        import ast
+        try:
+            ast.parse(p.read_text())
+            ok = True
+        except SyntaxError as e:
+            ok = False
+        ck(f"(25) {f} parses", ok, str(e) if not ok else "")
+    else:
+        rc, out = sh(f'bash -n "{p}"')
+        ck(f"(25) {f} parses", rc == 0, out[:300])
+
+print("FAIL" if fail else "all checks passed")
+sys.exit(1 if fail else 0)

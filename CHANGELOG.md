@@ -1,4 +1,41 @@
 # Changelog
+## the ports become a map, the CPU sidecars become a group, and the group becomes part of a launch
+
+Every socket in the stack used to carry its own number, and the NAMES disagreed worse than the numbers did: `PORT`
+is the engine's port to `serve/webui.sh` and *this sidecar's* port to `serve/embed.sh`, and `WATCH_PORT` meant 8091
+to `serve/embed-watch.sh` and 8094 to `serve/percept-watch.sh`. So the box's machine-local file — which is the right
+place to say `PORT=8180`, because the engine moved there on 2026-11-15 so the door could own 8080 — was being read
+by `serve/embed.sh` as an instruction about the embedder: `bash serve/embed.sh` pointed llama-server at the 27B
+checkpoint directory on the engine's socket, and then, since `-f` on a directory is false, tried to `hf download` a
+0.64 GB GGUF onto that path, exiting 0 on the way to failing. `serve/lib/ports.sh` is now the one place that says
+what binds what (DOOR, ENGINE, MONITOR, EMBED, EMBED_WATCH, RERANK, RERANK_WATCH, PERCEPT_WATCH), in one resolution
+order everywhere (typed value → machine-local file → repo default), with derived rows computed at read time
+(`MONITOR = ENGINE+1`) and provenance printed per row so "which of my three places set this" is answerable. A map
+that no longer fits is a refusal that names both sides and the file to fix — a door declared onto the engine's port,
+`EMBED_PORT=8092` standing on the reranker's socket, one typed `WATCH_PORT` moving both watchers — instead of a bind
+error one process wins and the other reports as a health loop congratulating a dead pid. `serve/lib/localenv.sh`
+grew `LOCAL_ENV_DROP` for the names a launcher must not inherit (embed.sh drops `PORT` and `MODEL`: those two spell
+the GPU launch, not the 0.6B serve); a value the caller typed still wins, because the keep-list runs on the
+environment rather than on the file. `serve/sidecars.sh` is the group — both 0.6B serves, their two pages, the
+perception layer's page, and the standalone Monitor page whenever the door's `PAGES` names that port, because a
+`PAGES` nothing starts is a `/monitor` that 502s — and it is a **default**: `setup.py` runs it after a launch answers
+`/health` (`--no-sidecars` declines, `--sidecars LIST` picks), which is the only place the ordering rule in
+`serve/cpu-sidecars.md` can be enforced, since every GPU launcher ends in `exec vllm serve` and cannot start what
+comes after itself. Its guards are evaluated out loud (engine answering first, `MemAvailable` above `MEM_FLOOR`, one
+core range per serve, one port per name) and every component it will not start prints the reason and the command
+that fixes it, with the skipped names kept in `.r9700-state/sidecars.json` for the page to show; `STATUS` re-reads
+the guards without starting anything, and `STOP=1` goes back through each launcher's own `STOP=1`, so no second
+copy of a kill pattern exists. `serve/embed-watch.sh` takes `WATCH_OF=embed|rerank` instead of a port typed at the
+call (the old `EMBED_PORT=8092 WATCH_PORT=8093` recipe moved a map row, which is exactly what the map now refuses),
+both watchers grew the one-page-per-port guard `serve/embed.sh` learned on 2026-11-15, and `serve/gateway.sh`
+builds its own `SIDECAR_STATE` from the map, so the `/diarize` card is there without an env edit. `./stop.sh` prints
+the map in its header, stops the standalone page under `--embedding` when the launch carries its pages merged
+(otherwise that flag leaves half the group up), and counts the perception watcher in its honest tail. On this box
+the eight names are now declared in one block in `native.env` instead of scattered across three comments. New:
+`tests/test_sidecars.py` — 27 checks over the map, the regression above, the derived rows, the refusals, the
+group's guards and the ordering rule — and `tests/test_setup.py`'s launcher-block test now sources the map, because
+the page port's default lives there and a copy of the arithmetic in a test would be a second copy of a default.
+
 ## the opt-in capture gets a disk journal, because the RAM ring dies with the door's next restart and analysis wants the pile
 
 The byte tap (`GATEWAY_CAPTURE` + `X-R9K-Capture: 1`) kept the last fifty rows and nothing older: one restart of

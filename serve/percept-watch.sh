@@ -9,11 +9,15 @@
 #   STOP=1 bash serve/percept-watch.sh           # stop it
 #   DRY=1  bash serve/percept-watch.sh           # print what would start, start nothing
 #   FORE=1 bash serve/percept-watch.sh           # foreground
-# Knobs: WATCH_PORT (8094), WATCH_BIND (loopback default, same chain as embed-watch.sh), KEY, JOURNAL,
-#        LOCAL_ENV, LOG.
+# Knobs: PERCEPT_WATCH_PORT (the page's own port, from the map: PERCEPT_WATCH :8094; WATCH_PORT still works as
+#        the legacy spelling, but see serve/lib/ports.sh -- a typed WATCH_PORT moves BOTH watchers, which is
+#        why the map names them separately and refuses the collision), WATCH_BIND (loopback default, same chain
+#        as embed-watch.sh), KEY, JOURNAL, LOCAL_ENV, LOG.
 # The machine-local file FIRST: it stays a DEFAULT -- what the caller exported wins (serve/lib/localenv.sh).
 . "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/lib/localenv.sh"
-WPORT=${WATCH_PORT:-8094}
+. "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/lib/ports.sh"
+WPORT=$(r9k_port PERCEPT_WATCH)
+r9k_port_check >/dev/null || r9k_port_refuse "serve/percept-watch.sh"
 LOCAL_ENV=${LOCAL_ENV:-$HOME/.config/r9700-stack/native.env}
 BIND=${WATCH_BIND:-${PERCEPT_WATCH_BIND:-127.0.0.1}}
 LOG=${WATCH_LOG:-$HOME/logs/percept-watch-$WPORT.log}; mkdir -p "$(dirname "$LOG")"
@@ -35,6 +39,19 @@ ARGS=(--port "$WPORT" --bind "$BIND" --launcher "$DIR/percept.sh")
 [ -n "$KEY" ]     && ARGS+=(--key "$KEY")
 
 if [ "${DRY:-0}" = 1 ]; then echo "launch: python3 $DIR/percept-watch.py ${ARGS[*]}  (log: $LOG)"; exit 0; fi
+
+# one page per port, said out loud, and AFTER the DRY preview: a second instance dies in the bind while the
+# health loop below sees the FIRST one answering /health and prints "up: pid <dead>" -- the rc=0
+# congratulation serve/embed.sh recorded on 2026-11-15, and the reason serve/sidecars.sh checks before it
+# launches anything.
+ALREADY=$(pgrep -f "$PAT" 2>/dev/null | head -1)
+if [ -n "$ALREADY" ]; then
+  echo "already running on :$WPORT (pid $ALREADY) -- not starting a second one that cannot bind the port"
+  echo "  restart it with: STOP=1 bash serve/percept-watch.sh && bash serve/percept-watch.sh"
+  exit 0
+fi
+
+
 echo "launch: python3 $DIR/percept-watch.py ${ARGS[*]}  (log: $LOG)"
 [ "${FORE:-0}" = 1 ] && exec python3 "$DIR/percept-watch.py" "${ARGS[@]}"
 nohup python3 "$DIR/percept-watch.py" "${ARGS[@]}" >>"$LOG" 2>&1 &

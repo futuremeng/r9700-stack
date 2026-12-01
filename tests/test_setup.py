@@ -1074,7 +1074,11 @@ if _wb:
     Path("/tmp/r9700-wport-block.sh").write_text(_wb.group(0))
 
     def _wp(env):
-        r = subprocess.run(["bash", "-c", f'{env}; . /tmp/r9700-wport-block.sh; echo "$WPORT"'],
+        # the extracted block resolves the page port through serve/lib/ports.sh (MONITOR), so the block the
+        # test runs sources the same helper the launcher does: the map is where that default lives now, and
+        # a copy of the arithmetic in the test would be a second copy of a default.
+        r = subprocess.run(["bash", "-c", f'{env}; . "{ROOTP}/serve/lib/ports.sh"; '
+                                         f'. /tmp/r9700-wport-block.sh; echo "$WPORT"'],
                            capture_output=True, text=True, timeout=30)
         return r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip()[:80]
 

@@ -41,8 +41,14 @@
 #
 # What it does NOT do: remove anything. The weights in ~/models, the launch caches, the image, the stored launch
 # configurations and the state record all stay put -- the same contract as update.sh.
+#
+# Ports: read from the map (serve/lib/ports.sh) in a SUBSHELL, so this file can name the standalone Monitor
+# page's port without leaking the machine-local file's PORT/MODEL into the launchers it calls -- that
+# inheritance is exactly how serve/embed.sh once came to start on the engine's port.
+mp() { bash -c 'cd "$1" && . serve/lib/localenv.sh >/dev/null 2>&1; . serve/lib/ports.sh && r9k_port "$2"' _ "$PWD" "$1"; }
 
 cd "$(dirname "$0")" || exit 1
+MONITOR_PORT=$(mp MONITOR)
 ENGINE=1; EMB=1; GATE=1; CHECK=${CHECK:-0}; DRY=${DRY:-0}; YES=${YES:-0}; WAIT=${WAIT:-20}
 for a in "$@"; do
   case "$a" in
@@ -98,12 +104,22 @@ v = d.get(sys.argv[2]); print("" if v is None else v)' "$STATE" "$1" 2>/dev/null
 
 recipe=$(REC recipe); sess=$(REC session); eport=$(REC port); epath=$(REC path)
 say "stopping what this checkout started ($(pwd))$([ "$CHECK" = 1 ] && echo ' -- check only, nothing is stopped')"
+say "ports (serve/lib/ports.sh): $(mp DOOR) door / $(mp ENGINE) engine / $(mp MONITOR) page / $(mp EMBED) embed / $(mp RERANK) rerank / $(mp EMBED_WATCH) embed-page / $(mp RERANK_WATCH) rerank-page / $(mp PERCEPT_WATCH) percept-page"
 
 # ------------------------------------------------------- 1. the monitors, because they poll -------
 mons=""
 [ "$ENGINE" = 1 ] && mons="webui.sh"          # the Monitor page polls the engine
 [ "$EMB" = 1 ] && mons="$mons embed-watch.sh" # and this one polls the sidecar it watches
 [ "$EMB" = 1 ] && mons="$mons percept-watch.sh" # the perception layer's page reads the journal, same contract
+# A MERGED launch (WEBUI=same) carries its own page inside the serve, so a standalone page on the MONITOR port
+# is not the launch's -- it is the sidecar group's, the one piece of the reporting that outlives the engine
+# (native.env's reason for PAGES=...:8181, notes/launch-methodology.md §5). So --embedding stops it: stopping
+# the CPU sidecar group and leaving its surviving page up would be half a stop.
+if [ "$EMB" = 1 ] && [ "$ENGINE" != 1 ] && [ "$(REC webui)" = same ]; then
+  mons="$mons webui.sh"
+  say "note: this launch carries its pages inside itself (WEBUI=same), so the page on :${MONITOR_PORT:-?} is the"
+  say "      sidecar group's survivor, and --embedding stops it too"
+fi
 if [ -n "$mons" ]; then
   say "monitors first: their errors would otherwise fill the log you are about to read"
   for s in $mons; do
@@ -198,15 +214,17 @@ fi
 n=$(left); n=${n:-0}
 m=$(count "llama-server")
 w=$(count "$(pat_any serve/embed-watch.sh)")
+w2=$(count "$(pat_any serve/percept-watch.sh)")
 u=$(count "$(pat_any serve/webui.sh)")
 d=$(count "$(pat_any serve/gateway.sh)")
 p=$(count "sherpa-onnx")
-if [ "$n$m$w$u$d$p" = 000000 ]; then
-  say "nothing left running: 0 vLLM, 0 llama-server, 0 sherpa-onnx, 0 embedding monitor, 0 Monitor page, 0 door"
+if [ "$n$m$w$w2$u$d$p" = 0000000 ]; then
+  say "nothing left running: 0 vLLM, 0 llama-server, 0 sherpa-onnx, 0 embedding monitor, 0 perception monitor, 0 Monitor page, 0 door"
   [ "$DRY" = 1 ] && say "  (a preview: nothing above was run, and those counts are what is up right now)"
-  say "bring it back: ./setup.sh   (with a stored launch configuration it re-asks nothing)"
+  say "bring it back: ./setup.sh   (with a stored launch configuration it re-asks nothing, and the CPU sidecar"
+  say "group comes up with the launch unless --no-sidecars says otherwise: bash serve/sidecars.sh STATUS)"
 else
-  say "still up: $n vLLM, $m llama-server, $p sherpa-onnx, $w embedding monitor, $u Monitor page, $d door$([ "$DRY" = 1 ] && echo '  (a preview: nothing above was run)')"
+  say "still up: $n vLLM, $m llama-server, $p sherpa-onnx, $w embedding monitor(s), $w2 perception monitor(s), $u Monitor page, $d door$([ "$DRY" = 1 ] && echo '  (a preview: nothing above was run)')"
   if [ "${n:-0}" != 0 ] && [ "$DRY" != 1 ]; then
     say "  those vLLM processes are what the next launch refuses to start over: it reads them as your cards"
     say "  being allocated -- rerun this, or STOP=1 bash serve/${recipe:-native-flashnext}.sh, or FORCE=1 anyway"

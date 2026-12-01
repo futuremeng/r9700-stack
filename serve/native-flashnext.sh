@@ -8,6 +8,12 @@
 # exists to state box facts (and outrank an operator typing MODEL=... too). Same order setup.py reads the
 # launchers in: environment -> file -> the script's own default. serve/lib/localenv.sh.
 . "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/lib/localenv.sh"
+# The port map (serve/lib/ports.sh): ENGINE here, MONITOR for the page. No literals in this file for either,
+# so a launch cannot take the socket the front door was declared on -- the collision check below is what
+# catches it BEFORE four cards start loading, which is the expensive version of the same mistake.
+. "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/lib/ports.sh"
+: "${PORT:=$(r9k_port ENGINE)}"
+r9k_port_check DOOR ENGINE MONITOR >/dev/null || r9k_port_refuse "serve/native-flashnext.sh"
 
 MODEL=${MODEL:-$HOME/models/Qwen3.8-Flash-Next-MXFP4-FP8-GPTQ}
 
@@ -513,7 +519,7 @@ if [ "${WEBUI:-0}" = 1 ] || [ "${WEBUI:-}" = same ]; then
     fi
     WPORT=${PORT:-8080}
   else
-    WPORT=${WEBUI_PORT:-$(( ${PORT:-8080} + 1 ))}
+    WPORT=$(r9k_port MONITOR)
   fi
   META=${WEBUI_META:-$HOME/r9700-web-meta-$WPORT.json}
   D="$(dirname "$(realpath "$0")")"

@@ -21,11 +21,26 @@
 #        POLL_S, KEEP, GPUS (sysfs root), SMI=1 (fill the sysfs gaps from rocm-smi: it opens /dev/kfd, so
 #        leave it off while measuring; SMI="<command>" overrides the default invocation),
 #        VERSION (string to show as the engine version), FORE=1 (no nohup).
+# What the caller typed for PORT, captured BEFORE the file gets a vote: the note below is about a typed
+# value, and once the file has been sourced the two are indistinguishable. No `${NAME:-}` braces here on
+# purpose -- tests/test_setup.py refuses any `${NAME:-default}` above the sourcing, and a capture spelled
+# with braces looks exactly like the mistake that check exists to catch.
+PORT_INLINE=$PORT
 # The machine-local file, sourced so that what the CALLER exported still wins: see the header of
 # serve/lib/localenv.sh -- it is also why this line sits above the port defaults below.
 . "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/lib/localenv.sh"   # sourced so a typed value still wins
-PORT=${PORT:-8080}
-WPORT=${WEBUI_PORT:-$((PORT + 1))}
+. "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/lib/ports.sh"
+# Both ports from the map: ENGINE is the serve being watched (its knob is PORT), MONITOR is this page (its knob
+# is WEBUI_PORT, and its repo default is ENGINE+1 -- the same rule every usage line here has promised).
+r9k_port_check >/dev/null || r9k_port_refuse "serve/webui.sh"
+PORT=$(r9k_port ENGINE)
+WPORT=$(r9k_port MONITOR)
+# A typed PORT with the page port left declared by the machine-local file is how a second launch's Monitor ends
+# up watching one box's engine from another box's page port. Say it instead of doing it quietly.
+if [ -n "${PORT_INLINE:-}" ] && [ "$WPORT" != "$((PORT + 1))" ]; then
+  echo "  note: PORT=$PORT typed, but the page port is MONITOR=$WPORT (${R9K_LOCAL_ENV_FILE:-native.env} declares
+        WEBUI_PORT). Want $((PORT + 1))? WEBUI_PORT=$((PORT + 1)) bash serve/webui.sh" >&2
+fi
 UP=${UPSTREAM:-http://127.0.0.1:$PORT}
 DIR=$(dirname "$(realpath "$0")")
 LOG=${WEBUI_LOG:-$HOME/r9700-webui-$WPORT.log}

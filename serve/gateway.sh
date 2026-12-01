@@ -18,6 +18,9 @@
 # Knobs: GATEWAY_PORT, GATEWAY_BIND, ENGINE, EMBED, RERANK, PAGES, SIDECAR_STATE, PYTHON, LOG, LOCAL_ENV,
 # and the admission gate's GATE_* set (below) -- passed through only when set, because the gate's defaults
 # live in serve/gateway.py and two copies of a default is how a launcher starts lying about the running one.
+# The ports are NOT literals here any more: they come from serve/lib/ports.sh (DOOR / ENGINE / MONITOR /
+# EMBED / EMBED_WATCH / RERANK / RERANK_WATCH / PERCEPT_WATCH), so this file cannot disagree with the serve it
+# fronts about which socket is whose -- and r9k_port_check refuses the box that points the door at the engine.
 # The capture knobs (GATEWAY_CAPTURE, GATEWAY_CAPTURE_FILE, GATEWAY_CAPTURE_DISK, GATEWAY_CAPTURE_KEEP,
 # GATEWAY_CAPTURE_FILE_MAX) ride through untouched from the machine-local env -- this script names no default
 # for them; the door's own startup line says what each one ended up as.
@@ -27,13 +30,19 @@
 # Sourcing it below a `${NAME:-default}` line makes the script's own default an override: gateway.sh's
 # GATEWAY_PORT and embed.sh's LLAMA_SERVER were both frozen before the file ever got a vote.
 . "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/lib/localenv.sh"
+. "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/lib/ports.sh"
+# A door with no declared port is a box that never asked for a front door; 8080 stays the hand-run default
+# for whoever types this command, and the collision check below is what stops it landing on the engine.
+GATEWAY_PORT=${GATEWAY_PORT:-$(r9k_port DOOR)}
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
 BIND=${GATEWAY_BIND:-${R9K_WEB_BIND:-127.0.0.1}}
-ENGINE_PORT=${ENGINE_PORT:-8180}
-EMBED_PORT=${EMBED_PORT:-8090}
-RERANK_PORT=${RERANK_PORT:-8092}
-WATCH_PORT=${WATCH_PORT:-8091}
-RERANK_WATCH_PORT=${RERANK_WATCH_PORT:-8093}
+r9k_port_check >/dev/null || r9k_port_refuse "serve/gateway.sh --port $GATEWAY_PORT"
+ENGINE_PORT=$(r9k_port ENGINE)              # the map's answer, not this file's guess
+EMBED_PORT=$(r9k_port EMBED)
+RERANK_PORT=$(r9k_port RERANK)
+WATCH_PORT=$(r9k_port EMBED_WATCH)
+RERANK_WATCH_PORT=$(r9k_port RERANK_WATCH)
+PERCEPT_WATCH_PORT=$(r9k_port PERCEPT_WATCH)
 ENGINE=${ENGINE:-http://127.0.0.1:$ENGINE_PORT}
 EMBED=${EMBED:-http://127.0.0.1:$EMBED_PORT}
 RERANK=${RERANK:-http://127.0.0.1:$RERANK_PORT}
@@ -41,8 +50,10 @@ PAGES=${PAGES:-$ENGINE}                     # or the webui sidecar (http://127.0
                                            # survives the engine dying -- see notes/launch-methodology.md §5
 # name=url pairs. The name IS the route the serve answers on (/v1/embeddings=..., /v1/rerank=...), so the
 # gateway is not asked to keep a second copy of its own routing table: the Monitor card and the About page
-# label themselves from it. A bare name (embed=...) still works -- it just cannot be read as a route.
-SIDECAR_STATE=${SIDECAR_STATE:-/v1/embeddings=http://127.0.0.1:$WATCH_PORT/state.json,/v1/rerank=http://127.0.0.1:$RERANK_WATCH_PORT/state.json}
+# label themselves from it. A bare name (embed=...) still works -- it just cannot be read as a route. Built
+# from the map now, so the perception layer's card is there the day its watcher is, without an env edit in
+# the machine-local file (serve/cpu-sidecars.md used to make that edit the operator's job).
+SIDECAR_STATE=${SIDECAR_STATE:-$(r9k_sidecar_state)}
 PYTHON=${PYTHON:-$HOME/r9700-stack/.venv/bin/python}
 [ -x "$PYTHON" ] || PYTHON=$(command -v python3)
 LOG=${LOG:-$HOME/logs/gateway-$GATEWAY_PORT.log}; mkdir -p "$(dirname "$LOG")"

@@ -364,6 +364,30 @@ OpenAI 互換の API はポート 8080 で応答し（`PORT=`）、モデル名�
 
 機械ローカルなファイルに `GATEWAY_PORT` をセットしたマシンでは、8080 は `serve/gateway.py` のもの：パスでルーティングしてエンジン（`/v1/chat/completions`、`/metrics`）、CPU の embedding と rerank サービス（`/v1/embeddings`、`/v1/rerank`）と Monitor（`/monitor`）へ分け、その前で待つものはすべて loopback にしかバインドしない。それを貫いた実測：小さいリクエスト +0.8 ms、エンジンの ITL は不変（同時 1 で 13.0 -> 12.8 ms）——ボディを解析するプロキシは 2-3 ms を請求するので、リクエスト行を読むだけでバイトはパイプで流す。この約束は `tests/test_gateway.py` が守っている；数字と再起動の順序は [notes/embed-sidecar-box-test.md](notes/embed-sidecar-box-test.md)。
 
+**ポート表はひとつ、そして CPU sidecar は起動の一部です。** このボックスのマシンローカルなファイルを読むランチャーはすべて、`serve/lib/ports.sh` の同じ八つの名前を通じてポートを解決します。順序はどこでも同じ：呼び出し側が打った値、次にマシンローカルのファイル、最後に表自身の既定値（コンテナ側の実行役 `serve/serve.sh` と `serve/ds41-exl3.sh` はいまや自身の `${PORT:-8080}` を持っています——これは表の ENGINE 既定値をそのまま書き下したものです）。二つのファイルで別々に綴られていた名前は、いまや一つのファイルが拒否するバグです：`PORT` は `serve/webui.sh` にとってエンジンのポート、`serve/embed.sh` にとっては*この sidecar 自身の*ポートであり、`WATCH_PORT` ある watcher には 8091、別の watcher には 8094 を意味していました。
+
+| 名前 | このマシン | バインドするもの |
+|---|---|---|
+| `DOOR` | 8080 | `serve/gateway.py` —— LAN に出る唯一のソケット。**既定値なし**：`GATEWAY_PORT` を宣言していないマシンはドアを起動しない |
+| `ENGINE` | 8180（リポジトリ既定は 8080） | vLLM の serve、loopback のみ |
+| `MONITOR` | 8181 | 独立の Monitor ページ（`serve/webui.sh`）—— 導出値：`ENGINE+1` |
+| `EMBED` / `EMBED_WATCH` | 8090 / 8091 | Qwen3-Embedding-0.6B（`serve/embed.sh`、コア 16-31）とそのページ |
+| `RERANK` / `RERANK_WATCH` | 8092 / 8093 | Qwen3-Reranker-0.6B（コア 32-47）とそのページ |
+| `PERCEPT_WATCH` | 8094 | 知覚層のページ；層そのもの（diarize/align）は CLI 形で何もバインドしない |
+
+導出された既定値は読まれた時点で導出されるので、`ENGINE` を動かすと `MONITOR` も一緒に動きます；そして噛み合わなくなった表に対して返るのは、両側に名前をつけた拒否と「どのファイルを直すか」であって、誰かのログのバインドエラーではありません（以前 `EMBED_PORT=8092` は embedder を reranker のソケットに乗せ、負けたほうが自分を「起動した」と報告していました）。
+
+`serve/sidecars.sh` がこの一組です：二つの 0.6B serve、それぞれのページ、知覚層のページ、そしてドアの `PAGES` がこのポートを名乗っているかぎり独立 Monitor ページ——何も起動しない `PAGES` は 502 を返す `/monitor` だからです。`setup.py` は起動が `/health` に応えたあとにこれを呼びます（`--no-sidecars` で断れる）：[serve/cpu-sidecars.md](serve/cpu-sidecars.md) の順序規則は「エンジンが先」と言い、`exec vllm serve` で終わるランチャーは「そのあとに来るもの」を起動する側ではありえないから。ガードは音読して評価します——`MemAvailable` が `MEM_FLOOR` を上回るか、serve ごとに一つのコア範囲、名前ごとに一つのポート——そして起動しなかったものには理由（GGUF が無い、sherpa の ONNX つがい未取得）を含めて一行ずつ印字します：
+
+```
+bash serve/sidecars.sh            # この一組を起動（起動時の既定がこれ）
+bash serve/sidecars.sh STATUS     # 表 + ガード + 今動いているもの；何も起動しない
+STOP=1 bash serve/sidecars.sh     # この一組を下ろす；./stop.sh 全体を順に下ろす
+DRY=1  bash serve/sidecars.sh     # 計画；何も起動せず、何も取得しない
+```
+
+四枚フルロードの起動に対するこの一組の実測コスト：ITL 0.0-0.2 ms、集計スループット 0.3 %、ウェイトはページキャッシュに載り anon は作らない（[notes/embed-sidecar-box-test.md](notes/embed-sidecar-box-test.md)）。ここが使うコアとメモリは [serve/cpu-sidecars.md](serve/cpu-sidecars.md) のあの予算そのもの；`tests/test_sidecars.py` がこの表・この割り当て・あの順序規則を守ります。
+
 この通路はトポロジ全体でリクエスト**と**その応答を同時に握っている唯一のものでもあり、だからこそ Monitor のリクエスト単位のボディ捕獲はそこに掛かる：`GATEWAY_CAPTURE=<bytes>` にリクエストヘッダ `X-R9K-Capture: 1` を足すと、そのリクエストの両側それぞれ先頭 N バイトが直近 50 行のリングバッファに入り、メモリ上に置かれ、`/api/capture` から読む——鍵つきで、公開されない。あの行たちはプロンプトの文本だからだ。頼んでいないリクエストが払うのはヘッダの正規表現だけで、どこにも保存されない。これがないと、詳細パネルは自分に何がないかを言うしかない：エンジンの `FinishedRequestStats` の記録はタイミングとトークン数を運ぶけどボディは運ばない——パスもモデル名すら無い。
 
 最後のその節がまさに「ゲートを決め事をする場所とみなす」理由で、2026-11-19 から二つの決定がそこに住んでいる。ゲートは**エンジンの制御面を転送しない**——23 のパス（`/sleep`、`/reset_prefix_cache`、`/collective_rpc`、重み更新の一族）で、vLLM 自分の `--api-key` は一度もそれらを守っていなかった：`GUARDED_PREFIX` は `/v1`、`/v2`、`/inference`、`/cohere` で、これは `/tokenize` と `/classify` も野ざらしにしている。それらはゲートで 404 に応答し、エンジンには連絡がいかない；`GATEWAY_ADMIN=1` がそれらを loopback の先に転送する。そして `GATEWAY_KEY` は**モデルのトラフィック**にパスごとに鍵をかける——開いているもの：`/health`、`/metrics`、Monitor とそのデータエンドポイント；鍵をかけるもの：モデルに届きうるすべて、それに `/api/notify`——遠隔の対向からのリクエストにだけ検証する。ローカルのプロセスはどうせ `127.0.0.1:8180` に届くからだ。アドミッションゲートと同じく**観測だけ**で出荷される：`/api/gate` で数え、鍵があったら断っていたものを名指しし、`GATEWAY_KEY_ENFORCE=1` がその独立したスイッチ。`serve/native-flashnext.sh` はエンジンをルーティング可能なアドレスにバインドすることを単純に拒否する（反対なら声に出して言ってほしい：`ALLOW_LAN_ENGINE=1`）、そして `tools/recipe-check.py` はLAN 面向きのソケットがどれかを報告する——以前 `HOST=0.0.0.0` と書いてあった機械ローカルなファイルを信用する代わりに。

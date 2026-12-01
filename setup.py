@@ -20,8 +20,14 @@ in the launch list rather than offered, and a checkpoint only they want is a not
   ./setup.sh --update           what update.sh runs after a git pull: pin, build repo, tests
   ./setup.sh --rebuild          build the image again even though the pin says it is current
   ./setup.sh --launch 27b       start that recipe instead of asking (none = stop after the checks)
-  ./setup.sh --embedding        the CPU embedding sidecar: serve/embed.sh on :8090, llama.cpp built in
-                                $HOME when missing (mmap GGUF only -- see the step and serve/embed.sh)
+  ./setup.sh --embedding        the CPU sidecar group's prerequisites: llama.cpp built in $HOME when missing,
+                                the GGUFs reported, and serve/lib/ports.sh's allocation printed (mmap GGUF
+                                only -- nothing here downloads a weight without being asked)
+  ./setup.sh --no-sidecars      do NOT bring up the CPU sidecar group (embed, rerank, their pages, the
+                                perception page, the standalone Monitor page) after /health answers. By
+                                default setup.py runs serve/sidecars.sh there -- the ordering rule in
+                                serve/cpu-sidecars.md says engine first, and the launcher ends in
+                                `exec vllm serve`, so the half that waits is the half that starts them.
   (no flag)                     if this box's machine-local file sets GATEWAY_PORT, the launch also brings up
                                 serve/gateway.sh on that port once /health answers: one LAN port routing to the
                                 engine plus the CPU sidecars, with the engine itself on loopback. The launcher
@@ -537,6 +543,32 @@ def launcher_var(text, name, default=None):
                 return ln.split("=", 1)[1].split("#")[0].strip().strip('"')
     m = re.search(r"\$\{" + name + r":-([^}]*)\}", text)
     return m.group(1) if m else default
+
+
+def port_map():
+    """The port allocation serve/lib/ports.sh resolved for this box, as {NAME: port}.
+
+    The map lives in one shell file because the launchers are shell files and they must agree with each other;
+    setup.py asks it rather than keeping a second copy of the numbers, which is the same reasoning that made
+    launcher_var read PORT out of the launcher instead of trusting os.environ (notes/launch-methodology.md §10).
+    A name this launcher declined (LOCAL_ENV_DROP) prints "-" and arrives as None: no guessing."""
+    r = subprocess.run(["bash", "-c",
+                        f'cd "{ROOT}" && . serve/lib/localenv.sh >/dev/null 2>&1; . serve/lib/ports.sh && r9k_ports'],
+                       capture_output=True, text=True)
+    out = {}
+    for ln in r.stdout.splitlines():
+        f = ln.split()
+        if len(f) >= 2:
+            out[f[0]] = None if f[1] == "-" else f[1]
+    return out
+
+
+def port_text():
+    """The map, indented, for a step that wants to show it rather than use it."""
+    r = subprocess.run(["bash", "-c",
+                        f'cd "{ROOT}" && . serve/lib/localenv.sh >/dev/null 2>&1; . serve/lib/ports.sh && r9k_ports'],
+                       capture_output=True, text=True)
+    return ["      " + ln for ln in r.stdout.splitlines()]
 
 
 def container_recipe(name):
@@ -1426,11 +1458,15 @@ def recipes():
 
     The skip list is helpers, not launches: serve.sh is the container runner, webui.sh and webmeta.sh are the
     monitor and its recipe file, deploy.sh fetches weights. Listing webmeta.sh as a recipe (it was) offers the
-    user a script that starts nothing."""
+    user a script that starts nothing. The sidecar files are here for the same reason: serve/sidecars.sh is the
+    group the launch brings up (its own step, its own --no-sidecars/--sidecars flags), and percept.sh /
+    percept-watch.sh are one CLI task and its page -- none of them starts an engine, so none belongs in the list
+    a GPU launch is picked from."""
     out_ = []
     for p in sorted((ROOT / "serve").glob("*.sh")):
         if p.name in ("serve.sh", "webui.sh", "webmeta.sh", "deploy.sh", "embed.sh", "embed-watch.sh",
-                      "gateway.sh"):      # gateway.sh starts no vLLM and owns no GPU: it is a front door, not a launch
+                      "gateway.sh", "sidecars.sh", "percept.sh", "percept-watch.sh"):
+            # gateway.sh starts no vLLM and owns no GPU: it is a front door, not a launch
             # embed.sh is not an engine recipe: it starts no vLLM and owns no GPU, so it is offered by its own
             # flag (--embedding) and its own step, not in the launch list a GPU launch is picked from.
             continue
@@ -2122,9 +2158,16 @@ def llama_build(cfg, want=False):
 
 
 def embedding(cfg, have, build=False):
-    step("e", "the embedding sidecar (serve/embed.sh: llama-server + Qwen3-Embedding-0.6B q8_0 on :8090, CPU)")
+    pm = port_map()
+    ep, wp, rp, rwp, pwp = (pm.get("EMBED"), pm.get("EMBED_WATCH"), pm.get("RERANK"),
+                            pm.get("RERANK_WATCH"), pm.get("PERCEPT_WATCH"))
+    step("e", f"the CPU sidecar group (serve/sidecars.sh: llama-server + Qwen3-Embedding-0.6B q8_0 on :{ep}, "
+              f"the reranker on :{rp}, their pages, and the perception layer's page)")
     note("why CPU: ~1.35 GiB spare a card at util 0.96 (README 'VRAM per card') -- a second process does not "
          "fit; and ~11 of 192 EPYC cores busy with the engine (notes/native-4xr9700.md), so the rest are free")
+    say("      the port map every launcher reads (serve/lib/ports.sh):")
+    for ln in port_text():
+        say(ln)
     so = llama_build(cfg, want=build)
     gguf = Path.home() / "models/qwen3-embedding-0.6b-q8_0.gguf"
     if gguf.exists():
@@ -2137,22 +2180,27 @@ def embedding(cfg, have, build=False):
         say("      hf download unsloth/Qwen3-Embedding-0.6B-GGUF qwen3-embedding-0.6b-q8_0.gguf "
             "--local-dir ~/models && mv ~/models/qwen3-embedding-0.6b-q8_0.gguf " + str(gguf))
     try:
-        with urllib.request.urlopen("http://127.0.0.1:8090/health", timeout=3) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{ep}/health", timeout=3) as r:
             up = r.status == 200
     except (urllib.error.URLError, OSError):
         up = False
     if up:
-        ok("embedding up on :8090 -- /v1/embeddings is OpenAI-compatible, point RAG clients at http://<box>:8090/v1")
-        say("      monitor: http://127.0.0.1:8091/ is watching" if _up("http://127.0.0.1:8091/health") else
-            "      monitor: bash serve/embed-watch.sh   (http://127.0.0.1:8091/ -- webui.py is vLLM-shaped, "
+        ok(f"embedding up on :{ep} -- /v1/embeddings is OpenAI-compatible, point RAG clients at "
+           f"http://<box>:8080/v1/embeddings (the door) or :{ep} directly")
+        say(f"      monitor: http://127.0.0.1:{wp}/ is watching" if _up(f"http://127.0.0.1:{wp}/health") else
+            f"      monitor: bash serve/embed-watch.sh   (http://127.0.0.1:{wp}/ -- webui.py is vLLM-shaped, "
             "this one speaks llama.cpp)")
     else:
-        note("not running: bash serve/embed.sh starts it (STOP=1 stops it, DRY=1 previews, LLAMA_SERVER=... "
-             "names the binary)"
+        note("not running: bash serve/sidecars.sh starts the whole group (DRY=1 previews it with every guard "
+             f"evaluated, STATUS asks what is up, STOP=1 stops it); serve/embed.sh is this one alone "
+             f"(STOP=1 stops it, DRY=1 previews, LLAMA_SERVER=... names the binary)"
              + ("" if so else " -- build it first: ./setup.sh --embedding"))
-    say("      and the reranker beside it: TASK=rerank CTX=4096 bash serve/embed.sh (:8092, cores 32-47 of its "
-        "own) -- measured next to the standing launch: 1,014 tok/s, and the engine's ITL did not move "
+    say(f"      and the reranker beside it: WATCH_OF=rerank is its page (:8093): the group starts both -- "
+        f"measured next to the standing launch: 1,014 tok/s, and the engine's ITL did not move "
         "(notes/embed-sidecar-box-test.md)")
+    say(f"      the perception layer (diarize/align, cores 48-63, page on :{pwp}) is part of the group as a "
+        "PAGE; the layer itself is CLI-shaped, so it runs per file -- serve/cpu-sidecars.md has the two curl "
+        "lines its models need")
 
 
 def embedding_launch(cfg):
@@ -2445,6 +2493,7 @@ def launch(cfg, have="docker"):
                                 # what to re-run, if a watcher is ever told to: the recipe alone is not this launch,
                                 # because the flags typed on top of it and the tmux choice are part of the shape
                                 "rest": list(cfg.rest), "no_tmux": bool(cfg.no_tmux),
+                                "sidecars": "off" if cfg.no_sidecars else (cfg.sidecars or "auto"),
                                 "config": getattr(cfg, "conf_name", None)})
     say(f"    waiting for http://127.0.0.1:{port}/health ...")
     what, dt, why = wait_up(port, proc, sess)
@@ -2491,6 +2540,38 @@ def launch(cfg, have="docker"):
             (ok if g.returncode == 0 else say)(f"front door on :{gwport} -- {line[0]}")
             note("the gateway is not stopped by STOP=1 here: it answers /monitor and the sidecar routes, so it "
                  "stays up to report an engine that went down. STOP=1 bash serve/gateway.sh takes it down.")
+        elif str(launcher_var((ROOT / "serve" / pick).read_text(errors="replace"), "HOST", "127.0.0.1")).startswith(
+                ("127.", "localhost", "::1")):
+            # The engine refuses to bind a LAN address without ALLOW_LAN_ENGINE=1, so on a box that declares no
+            # door there is NO socket on the LAN: the box works and nobody can reach it. Say so once, in the
+            # one place that knows both halves.
+            note(f"no front door: this box declares no GATEWAY_PORT, and the engine binds "
+                 f"127.0.0.1:{port}. Declare one (GATEWAY_PORT=8080 and PORT={port} in "
+                 f"{Path.home() / '.config/r9700-stack/native.env'}) and the door comes up here -- "
+                 "serve/lib/ports.sh is the map, and it refuses a door that would stand on the engine's port")
+        # ------------------------------ the CPU sidecar group: DEFAULT, and every guard printed ---------
+        # Why setup.py and not the launcher: serve/native-flashnext.sh ends in `exec vllm serve`, so nothing it
+        # starts can come after the engine reaches serving -- and serve/cpu-sidecars.md's ordering rule says a
+        # sidecar pulled up during the load window pays for that window. setup.py is the half that waits for
+        # /health, so setup.py is the half that brings the group up. --no-sidecars declines it; the group's own
+        # skips (no GGUF, no sherpa ONNX pair, memory below the floor) are its rows to print, not a guess here.
+        if cfg.no_sidecars:
+            note("--no-sidecars: the CPU sidecar group (embed, rerank, their pages) was NOT started -- "
+                 "bash serve/sidecars.sh starts it, STATUS asks what is up, STOP=1 stops it")
+        else:
+            env2 = dict(os.environ)
+            if cfg.sidecars:
+                env2["SIDECARS"] = cfg.sidecars
+            say("    CPU sidecar group (serve/sidecars.sh):")
+            g = subprocess.run(["bash", str(ROOT / "serve" / "sidecars.sh")], env=env2)
+            if g.returncode != 0:
+                note("the group came up incomplete -- its own lines above name the reason per component "
+                     "(and bash serve/sidecars.sh STATUS re-reads the guards without starting anything)")
+            else:
+                ok("the group is up: the two 0.6B serves, their pages, and the Monitor page the door serves")
+            note("measured cost of this group to a saturated 4-card launch: 0.0-0.2 ms of ITL, 0.3 % of "
+                 "aggregate (notes/embed-sidecar-box-test.md); its cores and RAM are the budget in "
+                 "serve/cpu-sidecars.md, and ./stop.sh walks it back down in the same order it goes up")
         mon, about = webui_urls(cfg.webui, port)
         if mon:
             say(f"    monitor: {mon}    about: {about}"
@@ -2544,6 +2625,17 @@ def main():
                     help="record what the flags say as a configuration named NAME, without asking anything: the "
                          "way to set the box's config from a script")
     ap.add_argument("--list-configs", action="store_true", help="print the stored launch configurations, stop")
+    ap.add_argument("--no-sidecars", action="store_true",
+                    help="do NOT bring up the CPU sidecar group after the launch answers /health. By default "
+                         "setup.py runs serve/sidecars.sh there: the embedding sidecar, the reranker, their "
+                         "two pages, the perception layer's page, and the standalone Monitor page when the "
+                         "door's PAGES names it. Cores and RAM are the budget in serve/cpu-sidecars.md, and "
+                         "every guard (engine up first, MemAvailable floor, one core range per serve, one "
+                         "port per name) is evaluated and printed per component.")
+    ap.add_argument("--sidecars", default=None, metavar="LIST",
+                    help="which components of the group: embed,rerank,embed-watch,rerank-watch,percept-watch"
+                         ",monitor (default: auto -- that list, plus monitor when the door's PAGES names the "
+                         "MONITOR port). Off is --no-sidecars.")
     ap.add_argument("--embedding", action="store_true",
                     help="the embedding sidecar: check llama.cpp and the GGUF, and build llama.cpp in $HOME "
                          "when missing (the only step that compiles third-party source; an update only "
@@ -2572,7 +2664,8 @@ def main():
     # said this run beats it for that run, and beats it WITHOUT rewriting the file, so an experiment with
     # hand-typed flags cannot quietly become what the box boots into tomorrow.
     cfg.explicit = {"launch": cfg.launch is not None, "webui": cfg.webui is not None or cfg.no_webui,
-                    "docker": cfg.docker != "auto", "tmux": cfg.no_tmux, "rest": bool(extra)}
+                    "docker": cfg.docker != "auto", "tmux": cfg.no_tmux, "rest": bool(extra),
+                    "sidecars": cfg.sidecars is not None or cfg.no_sidecars}
     cfg.webui = cfg.webui or ("off" if cfg.no_webui else "side")
     if cfg.watch:                            # no box walk: the watcher has one job and no questions
         sys.exit(watch_loop(watch_port(),

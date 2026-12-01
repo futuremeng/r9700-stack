@@ -349,6 +349,30 @@ OpenAI 兼容的 API 在 8080 端口应答（`PORT=`），模型名 `Qwen3.8`（
 
 在机器本地文件里设了 `GATEWAY_PORT` 的机器上，8080 归 `serve/gateway.py`：它按路径路由到引擎（`/v1/chat/completions`、`/metrics`）、CPU 的 embedding 与 rerank 服务（`/v1/embeddings`、`/v1/rerank`）和 Monitor（`/monitor`），它前置的一切只绑 loopback。穿过它的实测：小请求 +0.8 ms，引擎 ITL 不变（并发 1 时 13.0 -> 12.8 ms）——它读请求行、管道传字节，因为一个解析请求体的代理要价 2-3 ms。`tests/test_gateway.py` 守着这个承诺；数字和重启顺序在 [notes/embed-sidecar-box-test.md](notes/embed-sidecar-box-test.md)。
 
+**一张端口表，而 CPU sidecar 属于启动的一部分。** 每一个读取本机机器本地文件的启动器，都通过 `serve/lib/ports.sh` 里的八个名字解析端口，各处顺序一致：先调用者输入的，再机器本地文件，再表自己的默认值（容器启动器 `serve/serve.sh` 与 `serve/ds41-exl3.sh` 仍写着自己的 `${PORT:-8080}`，那正是表的 ENGINE 默认值的拼写）。同一个名字在两个文件里被写成两样，就是一个如今会被一个文件拒绝的 bug：`PORT` 对 `serve/webui.sh` 是引擎的端口，对 `serve/embed.sh` 却是*这个 sidecar 自己的*端口；`WATCH_PORT` 在一个 watcher 那里是 8091，在另一个那里是 8094。
+
+| 名字 | 这台机器 | 绑定它的是什么 |
+|---|---|---|
+| `DOOR` | 8080 | `serve/gateway.py` —— 唯一在 LAN 上的套接字。**没有默认值**：没有声明 `GATEWAY_PORT` 的机器就不跑门 |
+| `ENGINE` | 8180（仓库默认 8080） | vLLM 的 serve，只绑 loopback |
+| `MONITOR` | 8181 | 独立的 Monitor 页（`serve/webui.sh`）—— 派生：`ENGINE+1` |
+| `EMBED` / `EMBED_WATCH` | 8090 / 8091 | Qwen3-Embedding-0.6B（`serve/embed.sh`，核 16-31）和它的页面 |
+| `RERANK` / `RERANK_WATCH` | 8092 / 8093 | Qwen3-Reranker-0.6B（核 32-47）和它的页面 |
+| `PERCEPT_WATCH` | 8094 | 感知层的页面；那一层本身（diarize/align）是 CLI 形状的，不绑定任何端口 |
+
+派生的默认值是在被读到那一刻派生的，所以移动 `ENGINE` 会连带移动 `MONITOR`；而一张不再自洽的表换来的是一句指名双方的拒绝、外加该改哪个文件，不是别人日志里的一个 bind 错误（过去 `EMBED_PORT=8092` 会把 embedder 放到了 reranker 的套接字上，而输的那个把自己报告成已经起来）。
+
+`serve/sidecars.sh` 就是这一组：两个 0.6B 服务、它们各自的页面、感知层的页面，以及只要门的 `PAGES` 指名了这个端口就一起起来的独立 Monitor 页——因为一个没有任何东西去启动的 `PAGES` 就是一个返回 502 的 `/monitor`。`setup.py` 在一次启动回答 `/health` 之后运行它（`--no-sidecars` 可以推掉）：[serve/cpu-sidecars.md](serve/cpu-sidecars.md) 的顺序规则说引擎优先，而以 `exec vllm serve` 收尾的启动脚本不可能是启动"排在它后面的东西"的那个。它把守卫当众算出来——`MemAvailable` 高于 `MEM_FLOOR`、每个 serve 一个核区间、每个名字一个端口——每个组件打印一行，包括它不肯启动某个组件的原因（没有 GGUF、sherpa 的 ONNX 一对还没取）：
+
+```
+bash serve/sidecars.sh            # 起这一组（一次启动默认就是这么做的）
+bash serve/sidecars.sh STATUS     # 端口表 + 守卫 + 现在跑着什么；什么都不启动
+STOP=1 bash serve/sidecars.sh     # 这一组下去；./stop.sh 按序放下整台机器
+DRY=1  bash serve/sidecars.sh     # 计划；什么都不启动，什么都不下载
+```
+
+整组对一个跑满的四卡启动的实测代价：ITL 0.0-0.2 ms、聚合吞吐 0.3 %，权重在页缓存里、不产生 anon（[notes/embed-sidecar-box-test.md](notes/embed-sidecar-box-test.md)）。它花掉的核与内存就是 [serve/cpu-sidecars.md](serve/cpu-sidecars.md) 里的那份预算；`tests/test_sidecars.py` 守着这张表、这份分配和那条顺序规则。
+
 这条管道也是整个拓扑上唯一同时握着一个请求**和**它的应答的东西，这就是 Monitor 的每请求正文捕获挂在它上面的原因：`GATEWAY_CAPTURE=<bytes>` 加上请求头 `X-R9K-Capture: 1`，把该请求每侧的前 N 个字节存进一个最近 50 行的环形缓冲，放在内存里，从 `/api/capture` 读——带密钥、从不公开，因为那些行是提示文本。没提出要求的请求只付一个头部正则的代价，且哪里都不存。没有它时，详情面板只能说自己没有什么：引擎的 `FinishedRequestStats` 记录携带计时、token 计数，不带正文——连路径或模型名都没有。
 
 最后那个从句正是“把门当作做决定的地方”的理由，而自 2026-11-19 起有两个决定住在那儿。它**不转发引擎的控制面**——23 条路径（`/sleep`、`/reset_prefix_cache`、`/collective_rpc`、权重更新一族），vLLM 自己的 `--api-key` 从未守卫过它们：`GUARDED_PREFIX` 是 `/v1`、`/v2`、`/inference`、`/cohere`，这也让 `/tokenize` 和 `/classify` 无人看守。它们在门这里应答 404，引擎根本不会被联系；`GATEWAY_ADMIN=1` 把它们转发给一个 loopback 对端。而 `GATEWAY_KEY` 按路径给**模型流量**设密钥——敞开：`/health`、`/metrics`、Monitor 及其数据端点；设密钥：一切能到达模型的东西，外加 `/api/notify`——只对远端对端的请求校验，因为本地进程反正已经能到 `127.0.0.1:8180`。它出厂时和门禁一样**只观察**：在 `/api/gate` 上计数并点名一个密钥本来会拒绝的东西，`GATEWAY_KEY_ENFORCE=1` 是那个独立开关。`serve/native-flashnext.sh` 干脆拒绝把引擎绑到可路由地址上（要反对就大声说出来：`ALLOW_LAN_ENGINE=1`），而 `tools/recipe-check.py` 报告我们的哪些插座面向局域网，而不是信任那个以前写着 `HOST=0.0.0.0` 的机器本地文件。
