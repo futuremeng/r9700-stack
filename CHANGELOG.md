@@ -45,7 +45,15 @@ turns a row into a claim about order.
 Honest edges, still open: the gate row's second card is 72% filled rather than 100% -- the first card carries the
 gate's waveform and the blob publishes no per-poll *holds* series, so the line that fills the space is a line of
 counters the door already answers with (`inflight / polls / prem`), not a chart invented to fill space; the door's
-own use of `fleet.py` lands at its next restart (the running process still has the old inline fetch); and labels in
+own use of `fleet.py` needed a restart, which happened on 2026-12-01 at 15:11: `STOP=1 bash serve/gateway.sh &&
+bash serve/gateway.sh` -- down 3 s, `sidecars=3` in its own startup line, and after it `/health` `/api/sidecars`
+`/api/gate` `/monitor` `/about` all 200 through the door, `chat`/`embeddings`/`rerank` 200 with the door's key,
+`/api/sidecars` answering in 20 ms off the TTL cache, and `/api/status` reached through the door carrying
+`perception` and the asset fingerprint (the door forwards the page sidecar's ETag and `Cache-Control` unchanged).
+What stopping the door prints: **9 `RuntimeError: coroutine ignored GeneratorExit` lines** plus "Task was destroyed
+but it is pending" for the in-flight client tasks -- counted again 60 s into the new process's life, still 9, so it is
+the old process's teardown and not a leak. It is what a clean `SIGTERM` looks like in this log, worth knowing before
+the next time someone reads a traceback and starts a bisect; and labels in
 other rows ("Decode · total this launch", "Hardware: page faults ...") wrap at the 248 px four-up width between 980
 and ~1212 px -- pre-existing, recorded, not touched here.
 

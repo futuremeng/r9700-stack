@@ -2412,6 +2412,10 @@ would repaint the embed card with the perception watcher's numbers the day a wat
 the route they front.
 
 Open, said plainly: the gate row's second card is 72% filled (no per-poll holds series exists to draw, so the line
-added there is `inflight / polls / prem` from the door's own gauges); the door's switch to `fleet.py` lands at its
-next restart, the running process still carries the inline fetch; and several pre-existing labels wrap at the 248px
+added there is `inflight / polls / prem` from the door's own gauges); the door's switch to `fleet.py` needed a restart: done
+2026-12-01 15:11 (down 3 s, `sidecars=3` in its startup line, `/api/sidecars` 20 ms off the cache, and through the
+door `/api/status` now carries `perception` plus the asset fingerprint with the sidecar's ETag/`Cache-Control`
+forwarded). Stopping the door logs 9 `RuntimeError: coroutine ignored GeneratorExit` lines and "Task was destroyed
+but it is pending" for in-flight client tasks; counted 60 s later, still 9 -- teardown of the old process, not a
+leak. Read that before bisecting it; and several pre-existing labels wrap at the 248px
 four-up width between 980 and ~1212px, which this pass did not attempt.
