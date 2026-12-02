@@ -135,6 +135,51 @@ docs give `model: openai/tts-1-1106` with an `api_key` and spell no `mode:` anyw
 that and invents nothing. Registration and the worked curl lines are in `serve/cpu-sidecars.md`
 ("HTTP front (:8095)"), which also now carries `PERCEPT 8095` in the port-map line.
 
+## Looped Qwen3.8-Flash-Next gets re-scored from its own published traces and stays out: the technique is real, and it spends the one thing we do not have
+
+Asked whether `alesha-pro/Strata@feat/looped-qwen4exp` plus `alesha-pro/Looped-Qwen3.8-Flash-Next` is worth bringing
+in. It is not a retrain: a **268 MB FP32 overlay** (70.2M params, 0.056 % of base) that runs layers **16..31** of
+Qwen3.8-Flash-Next more than once (`T=1..8`, `T=2` = 48 layers behaving as 64), plus a real `vllm.general_plugins`
+package whose `SlicedLoRALinear` wraps vLLM's own parallel linears and proxies `quant_method` -- so it stacks on a
+quantized checkpoint instead of fighting it. MIT, 0.33 GB total, and it publishes **731 x 2 per-item eval traces**,
+which makes its claim checkable. So we checked it (zero GPU):
+
+```
+livecodebench_v6       n=175  136 -> 150   +18/-4   z=2.98     (their +8.00 pp: real)
+humaneval_plus_direct  n=164  138 -> 131   +1/-8    z=2.33     (their -4.27 pp: also real)
+humaneval_plus_think   n=164  135 -> 136   +5/-4    z=0.33     (noise)
+their aggregate        +29/-22                       z=0.98    (not distinguishable from noise)
+```
+
+Token/truncation claims reproduce too (direct 250.8 -> 220.6 avg, LCB 26,116 -> 17,379, 64k caps 30 -> 11). Read the
+shape, not the headline: a long-horizon-coding specialist that regresses on short direct answers, and their own
+wall-clock columns show the -34 % token saving does **not** repay 33 % more compute per token when outputs are short
+(HumanEval+ wall +74 % think, +61 % direct, against LCB -5.1 %).
+
+Cost on our line (Expected, arithmetic on `notes/decode-step.md`): `T=2` is +33 % of ~12.5 ms of per-layer work =
+**+4.1 ms on a 16.4 ms step**, about -25 % tok/s; and the plugin's `WeightsMapper` maps `"mtp.": None` -- **the looped
+model has no drafter at all**, so our `num_speculative_tokens=2` goes with it (their Strata engine needed explicit
+`dflash_bridges` at layers [5,15,25,35,45] to keep drafting alive under a loop; nobody has done that for vLLM's MTP).
+Stacked: ~2.5-3x slower per token than the line we run.
+
+Version was not the blocker, and that is worth writing down because it refutes an assumption: with the package merely
+on `PYTHONPATH` (no install, devices hidden), `build_qwen4_exp_classes()` binds fine under **both** our interpreters --
+
+```
+LoopedQwen4ExpModel -> vllm.models.qwen4_exp.amd.model.Qwen4ExpModel   (0.32.0+rocm723 and 0.34.0+rocm100)
+```
+
+-- i.e. it takes their ROCm branch and lands on the stock class our own plugin wraps. Which is the actual problem:
+`R9kQwen4ExpForCausalLM` contributes `construction_scope()`, ten installers (qsa, ple_conv, hc, router, hc_mix,
+shared, route, fold, pipe, memsnap), the checkpoint-name compat, the quantized heads and three GDN state-sizing
+classmethods, and the looped container defines none of it. A faithful port is ~40 lines **plus** re-validating ten
+installers against a trunk whose layers now run more than once.
+
+**Decision: not introduced.** `notes/looped-qwen38-flash-next.md` keeps the recipe (`ckpt_final.json` verbatim), the
+re-score (with the exact command, since their traces are public), the cost arithmetic and the port inventory, so a
+future 0.34/ROCm-10 window can run it as a *third arm* -- `T=1` with `VLLM_LOOPED_CKPT=none` as the identity control
+first, long generations only, MTP off and reported separately.
+
 ## vLLM 0.34.0 gets audited against this box without touching a card, and the one thing that broke was my own command
 
 0.34.0 shipped 2026-11-16 and the pin is still `0.32.0+rocm723`. The last release audit (`notes/vllm-0.33.md`) was a
@@ -811,6 +856,7 @@ page unfolding the **last** assignment reported the default profile's models as 
 refuses instead of falling back silently, the fetch needed `curl -C -` twice because the proxy drops connections at these sizes, and
 `tests/test_percept.py` covers both profiles' flag spellings, the line-for-line punctuation mapping, `PUNCT=0`, and the journal's new
 `engine`/`punct`/`punct_ms` keys.
+
 ## the perception layer grows asr and tts, the flag spellings get checked against the binary, and the L2 choice is made on measured cost
 
 `serve/percept.sh` now answers four tasks (`diarize`, `asr`, `tts`, `align`) and three of them run: fetched 304 MB of models and one
@@ -1923,6 +1969,7 @@ a request declaring a body <= 8192 B passes a shut door (header only, still no b
 most 8 are ever held before the gate admits instead of queueing, and the ceiling is 5 s because a bound reached by
 9 of 14 holds is a delay. `notes/admission-gate.md` §6 has the ledger; `tests/test_gateway.py` now tests the shipped
 defaults, not the tuned ones.
+
 ## Production moves to `R9K_GDN_PREFILL_MAX=1024`: a mitigation whose price was measured, not a fix
 
 The knob decides per step whether the GDN core is ours or stock's `_forward_core`; the six device faults arrived on
@@ -2553,6 +2600,7 @@ applied for Qwen4Exp — `gdn.py:325` logs "stock mamba pages" at boot — so `g
 `_forward_core`), and the kernel's three-level block indirection is **off** for this call site
 (`IS_APC_ENABLED` needs `block_idx_last_scheduled_token`, which the Qwen GDN call passes nowhere), leaving the
 single 1-D `cache_indices[idx_seq]` = column 0 of the mamba group's block table as the surviving suspect.
+
 ## the embedding sidecar: Qwen3-Embedding-0.6B on the EPYC, mmap-only, with its own page on :8091
 
 The RAG path needed vectors and the cards have no room for a second process: the standing launch sits at
@@ -3229,6 +3277,7 @@ gained a deadline every fetch threw inside the vm and the harness printed **0 ro
 Four words spent on a fact nobody needed reminded of, next to chains that do have numbers. It is now a bare
 `--`, with the meaning in the tooltip ("no AER counter on this chain has moved since boot"). Slots 1 and 3 have
 been that dash all day.
+
 ## The PCIe row's third level: at most one counter a minute collapses to an info glyph
 
 ... and the criterion changed on the way there. The first pass dimmed a chain after 300 s with no counter move, with 300 s anchored on the weight-load windows
