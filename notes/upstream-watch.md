@@ -124,3 +124,17 @@ A number taken from a PR body is labelled **Reported** and is not comparable to 
 plugin kernels, our `probe32` / `bench.py` shapes). Converting someone else's percentage into ours means
 multiplying it by the family's share of *our* step -- the table in section 2 is the denominator, and it has to be
 re-measured after any engine upgrade rather than reused.
+
+## 6. Release audits are executable now: `tools/vllm-compat-probe.py`
+
+Section 2's denominator needs re-measuring after an upgrade; the question *before* that is whether our plugin still
+attaches at all. Until 2026-12-02 that was answered by hand-reading a commit diff (`notes/vllm-0.33.md`). It is now
+a command, run twice -- once under the pin we ship, once under the release under test -- with the cards hidden so
+the answer costs nothing and touches nothing:
+
+    ~/venv-r9700/bin/python3 tools/vllm-compat-probe.py --apply --jobs 3
+    ~/venv-034/bin/python3    tools/vllm-compat-probe.py --apply --jobs 3
+
+The 0.34.0+rocm100 pass and what it found (one patch whose target no longer exists, one missing new hard
+dependency, 98/98 other requirements already satisfied, and the actual cost sitting in the ROCm-10 Python stack
+rather than in our code): **`notes/upstream-0.34-audit.md`**.

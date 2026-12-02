@@ -135,6 +135,54 @@ docs give `model: openai/tts-1-1106` with an `api_key` and spell no `mode:` anyw
 that and invents nothing. Registration and the worked curl lines are in `serve/cpu-sidecars.md`
 ("HTTP front (:8095)"), which also now carries `PERCEPT 8095` in the port-map line.
 
+## vLLM 0.34.0 gets audited against this box without touching a card, and the one thing that broke was my own command
+
+0.34.0 shipped 2026-11-16 and the pin is still `0.32.0+rocm723`. The last release audit (`notes/vllm-0.33.md`) was a
+hand-read 107-commit diff. This one is a command: **`tools/vllm-compat-probe.py`** imports each of the 18 things
+`r9700_vllm.register()` attaches, one piece per process, with `HIP_VISIBLE_DEVICES`/`CUDA_VISIBLE_DEVICES` forced
+empty -- because the engine holds all four cards at 0.96 and this box has a documented amdgpu SVM / GPU-fence wedge
+(`notes/load-oom-svm-wedge.md`). With `--apply` it also calls each piece's own `register()`/`patch()`/`install()` and
+keeps the `r9700:` stderr line explaining a refusal, which is where the finding lives. Run twice and read the rows
+that change; the hidden-device confound is identical on both sides.
+
+Staging was `cp -al ~/venv-r9700 ~/venv-034` (2.7 s, no disk) plus the release wheel, which is not where the index
+says it is (`/rocm/0.34.0/rocm100/vllm/` 404s; the file lives under the commit directory
+`/rocm/62d4bc3c.../rocm100-wheels/`). Then:
+
+```
+~/venv-034/bin/pip uninstall -y -q vllm        # deleted vllm from ~/venv-r9700
+```
+
+A copied venv's console scripts still carry the **shebang of the venv that made them**, so that pip resolved the
+production `site-packages`. One `cp -al` restored the tree from the clone's hard links; verified by `import vllm`
+(0.32.0), identical `_C` / `_C_stable_libtorch` byte sizes, and the running engine never restarted or blinked.
+**In a copied venv, only `<venv>/bin/python -m pip` is safe** -- `sys.prefix` comes from `pyvenv.cfg` and is right,
+the script shebang is not.
+
+What the audit says (`notes/upstream-0.34-audit.md`, production engine up the whole time):
+
+- 0.34.0+rocm100 **imports clean against the torch we already have** (`2.13.0+git733fca1`, `torch.version.hip`
+  7.2.53211): `_C`, `_C_stable_libtorch` and our `R9700Platform` plugin all load. Loads is not serves.
+- **18/18 pieces import clean on both vLLMs.** Exactly one verdict changes: `spec/mtp_rocm.py` declines on 0.34 --
+  `vllm.v1.spec_decode.llm_base_proposer` is gone, and `allowed_attn_types` appears nowhere in the 0.34 tree, so the
+  ROCm-only allowlist the patch appended to is gone with the spec-decode rewrite. Either our patch retires (the
+  restriction went with it) or `num_speculative_tokens=2` fails at setup on 0.34; only a launch says which.
+- `compat/mm_last_turn` declined at first for a reason that was not vLLM moving: 0.34 makes `orjson>=3.11.6` a hard
+  dep and the chat-serving module imports it. With orjson present it applies at the same seam
+  (`render_chat_request`, line 258 -> 265) -- that patch is what keeps a history-replaying client from re-encoding
+  every old picture and from a `400` on the turn that adds a fifth.
+- **The cost of 0.34 is not in our plugin**: 98 of its requirements are already satisfied (transformers, numba,
+  fastapi, an identical triton string); what is missing/mismatched is the ROCm-10 Python stack --
+  `torch/torchaudio/torchvision ==2.13.0+rocm10.0.0`, `rocm-sdk-device-gfx1201`, `amdsmi 27`, `amd-aiter 0.1.28.post1`
+  (0.62 GB), `runai-model-streamer 0.17.1`. This box runs a ROCm-7.2 Python userspace on a ROCm-10.1 system and a
+  7.1.9 KMD today, so `+rocm100` is a Python-side ROCm migration, not a wheel swap.
+- Verdict: **pin stays**. Port work is two lines plus a dep; the gate's "untested on 0.34.0" warning printed on every
+  0.34 row and must stay un-satisfied until a launch validates it. Machine state left behind: `~/venv-034`.
+
+`tests/test_vllm_compat_probe.py` (9 checks, no vLLM needed): the table may not name a module that is gone, may not
+fall behind `register()`, must hide every card from its own subprocesses, and must not count "apply function returns
+None" among the patches that declined.
+
 ## the perception dot stops calling a 7-hour-old benchmark accident the same red as "the last thing I tried failed"
 
 Asked why the Perception card showed a red dot, the answer was one line in the page:
