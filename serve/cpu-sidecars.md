@@ -25,7 +25,8 @@ one budget and it has to be readable next to the launchers that spend it.
 | L3 — the rest | ~13 GiB left as the load shock absorber (page cache / SVM margin) | — | 8–15, 64–191 mostly idle | no model; this is what the cold start spends | — |
 
 The ports are deliberately not in that table: they come from `serve/lib/ports.sh` (DOOR 8080, ENGINE 8180 on
-this box, MONITOR 8181, EMBED 8090 / EMBED_WATCH 8091, RERANK 8092 / RERANK_WATCH 8093, PERCEPT_WATCH 8094),
+this box, MONITOR 8181, EMBED 8090 / EMBED_WATCH 8091, RERANK 8092 / RERANK_WATCH 8093, PERCEPT_WATCH 8094 /
+PERCEPT 8095),
 which every launcher reads and which refuses a box where two names want one socket. `bash serve/sidecars.sh
 STATUS` prints the resolved map with the provenance of every row (typed / machine-local file / repo default).
 
@@ -136,6 +137,141 @@ One rule that surfaced while wiring the card and was caught by `tests/test_webui
 draws a missing-glyph box. The ledger's own page (this one) is Chinese and uses system fonts, so the shared module
 keeps the *data* language-neutral (`"unknown"`) and each surface labels it in its own language. That is the same
 rule the recipe line follows: one source (`asr-auto.py --recipe`), rendered per surface.
+
+## HTTP front (:8095)
+
+The layer was CLI-only: `TASK=asr INPUT=clip.wav bash serve/percept.sh`. That is the right shape for a layer that
+should hold nothing between files, and the wrong shape for a client that speaks a URL -- LiteLLM, the OpenAI SDK,
+and anything else with a base URL cannot run a shell command. `serve/percept-api.py` (`PERCEPT` :8095 in the port
+map, started by `serve/percept-api.sh`, which mirrors `serve/percept-watch.sh`) is the wire in front of it: a
+stdlib `ThreadingHTTPServer` bound to loopback, owning the request and nothing else, shelling each request to the
+launcher the way an operator does (`TASK=asr|tts` with `INPUT` / `TEXT` / `OUT` / `OUT_TXT` / `LOG` / `JOURNAL`).
+It is the one resident piece of this layer: `serve/sidecars.sh` takes it as part of `auto`, and `stop.sh` stops it.
+
+**Why a façade and not a model server.** `serve/percept.sh` is the single owner of this layer's contract: the pinned
+core ranges, the mmap-first model paths, the `MemAvailable` floor, binary resolution, the run journal. A resident
+model server would be a second copy of all of that, and a copy is what goes stale -- the same rule
+`serve/lib/percept-models.py` states about the pages, and a serve that re-typed those defaults would refuse on a
+different day than the launcher does. So this file owns the wire: it asks the launcher to run the model, per
+request, and the guards that decide whether a run may happen at all stay where they are enforced. The layer stays
+CLI-shaped underneath, which is also what keeps it off the core budget this page guards.
+
+| Route | Request | Returns |
+|---|---|---|
+| `POST /v1/audio/transcriptions` | multipart: `file=` + `model=` | `{"text": "..."}` (`response_format=text` returns the same text unwrapped -- the segment bounds are cut in both shapes) |
+| `POST /v1/audio/speech` | json: `{"model","input","voice",...}` | `audio/wav` -- 22.05 kHz mono (`response_format=pcm` returns the samples with no header) |
+| `GET /v1/models` | -- | the ids this front accepts, each with its task and a description |
+| `GET /` | -- | the whole shape in one answer: the ids per route, the `accepted_but_ignored` fields per route, the aliases, and which launcher it shells to |
+| `GET /health` | -- | 200 with the queue state; the watchers' liveness probe |
+
+The door routes both audio paths here (`serve/gateway.py` / `.sh`), by **exact** path and not by a `/v1/audio/`
+prefix: a client that typos `/v1/audio/transcriptions-x` reaches the engine's 404, which at least names a server
+that exists. The front itself binds loopback, and this box's LiteLLM hosts are other machines on the LAN, so the
+address a caller is given is always the door's.
+
+**The ids.** `sensevoice`, `firered`, `aed`, `auto` on `/v1/audio/transcriptions` and `matcha-zh` on
+`/v1/audio/speech`; the id is the launcher's `ASR_ENGINE`, so the four rows are the four the launcher already
+documents and nothing here invents a fifth. `whisper-1`, `tts-1` and `tts-1-1106` are accepted as aliases so a
+config copied off a vendor's page starts, and are deliberately **not** listed by `/v1/models` -- a listing that
+showed both would make one capability look like two. An unknown id is a 400/404 that names the ids that do exist,
+because a front that silently ran `sensevoice` for a config that said `aed` would report accuracy this box never
+paid for.
+
+**What every request pays.** Nothing is resident between requests, so every request pays the model wake: 237 MB
+read for the SenseVoice row, 776 MB for the firered row, 1.2 GB for the aed one. 432.3 s of real speech is 81 s on
+the sensevoice row (5.3× realtime) and 348 s on the aed row; TTS is the cheap one, 7.2 s of speech in 1.64 s
+(4.4×), out of the model as a 22.05 kHz mono wav. So a request here is seconds to minutes, not milliseconds, and
+the timeout a caller sets has to be sized against the audio, not against a chat request.
+
+**No streaming, and no partial result.** The answer is the whole transcript when the run ends. A client with a
+60-second HTTP timeout will give up on a long file while the run keeps going -- and the run still writes its
+ledger row, so the work is findable afterwards in `.r9700-state/percept-runs.jsonl` even though the socket is gone.
+
+**One run per family, and the 429.** One `asr` run and one `tts` run at a time (asr and tts share cores 64-79; diarize
+owns 48-63), because the launcher owns no lock and two runs of one family land on the same pinned range and each
+gets about half the throughput its card promises -- worse than waiting. Waiting is bounded: a busy family queues a
+limited number of requests, and past that the answer is 429 with a `Retry-After` rather than a queue that grows
+until somebody's timed-out client retries and buys the box another minute of CPU. Every request gets its own
+directory under `.r9700-state/percept-api/`, so two callers uploading the same file name never write one artifact.
+
+**Fields it accepts and cannot honour.** The OpenAI API offers these; this front takes them, does nothing with
+them, and says so -- in the `X-R9K-Ignored` header on the response and in the root answer's `accepted_but_ignored`,
+because the honest failure of an ignored field is that everything looks fine while the caller's assumption quietly
+dies.
+
+| Route | Field | Why it is a no-op here |
+|---|---|---|
+| `/v1/audio/speech` | `voice` | one speaker on this box: `matcha-icefall-zh-baker`, SID=0 |
+| `/v1/audio/speech` | `speed` | the launcher passes no `--speed` to `sherpa-onnx-offline-tts` |
+| `/v1/audio/transcriptions` | `language` | SenseVoice tags the language itself; the row is not pinned to one |
+| `/v1/audio/transcriptions` | `prompt` | no decoding prompt exists in the sherpa path |
+
+**`response_format`, and what the upload may be.** ASR takes `json` and `text`, and both answer with the same text:
+the `"<start> - <end>: "` bounds the VAD path puts in each artifact line are stripped for `text` exactly as they are
+for the json field, because switching `response_format` is supposed to change the wrapper and not what the caller
+reads. The timestamped form stays in the run's artifact, whose path is in the ledger. `verbose_json` is refused,
+because per-word timestamps need `TASK=align`, which is parked (sherpa's own aligner is GMM/MFA and its lexicons do
+not cover Chinese). TTS takes `wav` and `pcm`; `mp3`/`aac` are refused, because the model emits a 22.05 kHz mono wav
+and this layer owns no encoder. On the way in, a PCM16 mono WAV goes to the launcher untouched (it resamples and
+downmixes what its own `wave` probe can open); anything else is ffmpeg'd to 16 kHz mono here, because the launcher's
+rate probe reports "unknown" for mp3/flac/m4a and would hand such a file straight to a binary expecting PCM. The
+ffmpeg half is this front's own dependency, not the launcher's (which falls back to a stdlib resampler): on a box
+without ffmpeg -- which is what the KeSpeech note above records for this one -- a non-WAV upload gets a 415 that
+names the format, not a decode of garbage.
+
+**Registering it in LiteLLM.** Verified against LiteLLM's own docs on 2026-12-03; everything below is what those
+docs spell, and nothing about the proxy beyond them is claimed here.
+
+```yaml
+model_list:
+  - model_name: sensevoice                    # ASR: the default row
+    litellm_params:
+      model: openai/sensevoice                # one of the ids the front accepts, NOT the public model_name
+      api_base: http://<box>:8080/v1          # the door; must end in /v1 for the OpenAI-SDK path
+      api_key: none
+    model_info:
+      mode: audio_transcription               # this is what registers an audio-transcription deployment
+
+  - model_name: r9700-tts                     # TTS
+    litellm_params:
+      model: openai/tts-1-1106                # an alias -> matcha-zh; "matcha-zh" works too
+      api_base: http://<box>:8080/v1
+      api_key: none
+```
+
+The address in both rows is the door's, never the front's: `serve/percept-api.py` binds loopback, and the only
+LAN-facing socket on this box is `serve/gateway.py`. On this box that door is **:8080** -- the port map above and
+`serve/gateway.sh` both land there, and a box runs a door at all only if its machine-local file declares
+`GATEWAY_PORT` (the map gives `DOOR` no repo default on purpose). `serve/gateway.py`'s own 18080 is a fallback for
+a box that declares nothing, so dial the port `GATEWAY_PORT` says, which is what the About page does: it prints the
+origin it was served from rather than a number this file typed.
+
+The `mode` line is not decoration, and it is the one line a copied config loses. What this repo measured on
+litellm 1.109.1 (the 2026-11-15 embedding work in `CHANGELOG.md`, verified against the engine behind this same
+door): without `model_info.mode` the calls still work, but the proxy health-checks the deployment with a chat
+completion, and the engine answers that the model does not exist. The audio front has the same shape of answer for
+the same probe -- it serves two audio paths and 404s everything else -- so an ASR deployment registered without
+`mode: audio_transcription` reads as broken in the proxy while it is serving. LiteLLM's docs spell **no** `mode:`
+for text-to-speech anywhere, so the TTS row carries only `model` / `api_base` / `api_key`, and this page does not
+invent one.
+
+```bash
+# from the LAN, through the door
+curl -s http://<box>:8080/v1/audio/transcriptions \
+     -F file=@clip.wav -F model=sensevoice                      # -> {"text": "..."}
+
+curl -s http://<box>:8080/v1/audio/speech \
+     -H 'Content-Type: application/json' \
+     -d '{"model":"matcha-zh","input":"开放时间早上九点至下午五点。"}' \
+     --output speech.wav                                        # -> 22.05 kHz mono wav
+
+# on the box itself, straight to the front (it is loopback; the door is the LAN path)
+curl -s http://127.0.0.1:8095/v1/models
+```
+
+A hand-rolled curl needs `-F file=@clip.wav` -- the endpoint takes `multipart/form-data` with a `file=` part, which
+is what LiteLLM and the SDK send. And the sizes to expect: 7.2 s of speech came back in 1.64 s, so TTS is the one
+family that feels interactive; ASR on anything longer than a sentence is a run, not a request.
 
 ## Runtime pinning status (honest column)
 

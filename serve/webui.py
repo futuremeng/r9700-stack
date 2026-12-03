@@ -1107,6 +1107,10 @@ PERCEPT_JOURNAL = os.environ.get("PERCEPT_JOURNAL",
                                  str(Path(__file__).resolve().parent.parent
                                      / ".r9700-state" / "percept-runs.jsonl"))
 PERCEPT_PAGE = os.environ.get("PERCEPT_PAGE", "").strip()
+# The perception layer's HTTP front (serve/percept-api.py, PERCEPT in the port map). webui.sh hands the URL over
+# from the map for the same reason it hands PERCEPT_PAGE over: this file does not own port numbers, and a page
+# that guessed one would advertise an address nothing is listening on.
+PERCEPT_API_URL = os.environ.get("PERCEPT_API_URL", "").strip()
 
 
 def _load_percept_stats():
@@ -1210,9 +1214,16 @@ def perception_view(now=None):
     if PERCEPT_USAGE is not None and getattr(PERCEPT_USAGE, "MODELS", None) is not None:
         meta = percept_defaults()
         inv = PERCEPT_USAGE.MODELS.model_inventory(meta)
-        view["usage"] = [{"id": i, "caption": c, "cmd": t} for i, c, t in PERCEPT_USAGE.blocks(inv)]
+        view["usage"] = [{"id": i, "caption": c, "cmd": t}
+                         for i, c, t in PERCEPT_USAGE.blocks(inv, PERCEPT_API_URL)]
         view["model_rows"] = [{"label": l, "value": v} for l, v in PERCEPT_USAGE.model_rows(inv)]
         view["summary"] = PERCEPT_USAGE.summary(PERCEPT_JOURNAL, inv, meta)
+        # The HTTP half, read from the front's own tables through the same module: the ids a reader pastes and
+        # the ids the front answers with have to be one fact. `front` is the URL serve/webui.sh handed over from
+        # the port map; unset means this process does not know it, and the page then shows one address (the
+        # door's) rather than guessing a second.
+        if getattr(PERCEPT_USAGE, "http_facts", None) is not None:
+            view["http"] = PERCEPT_USAGE.http_facts(PERCEPT_API_URL)
     return view
 
 # The webhook's wire format is not reimplemented here: setup.py raises the alert and this process configures and

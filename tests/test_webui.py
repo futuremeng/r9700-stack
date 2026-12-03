@@ -3592,6 +3592,49 @@ ck("the About markup carries the facts list the layer's identity lives in (weigh
 # `overflow-wrap:anywhere`. The fix pairs a text cap with a column floor, and a cap without the floor (or the
 # floor without the cap) is half a claim, so both are checked here.
 _ck_len = 68
+# --- the two HTTP panes: markers, the SUBSTITUTED length, and being open by default -----------------
+# The HTTP blocks carry {{BASE}}/{{FRONT}}/{{KEY}} in place of addresses: an origin belongs to the reader who
+# loaded the page, and a key is never printed. Two consequences, both silent if lost. An unknown marker renders as
+# literal braces in the pane, so every marker a block carries must have a join in about.js. And the cap above is
+# a layout number measured on RENDERED text, while {{BASE}} is 8 characters that expand to 27 -- so the same cap
+# is measured again here on each line with every marker replaced by the widest thing it can become on any box: an
+# IPv4 literal with a 5-digit port for the origin, the env-reference spelling for the key.
+_r = subprocess.run(["bash", "-c", '. serve/lib/localenv.sh; . serve/lib/ports.sh; r9k_port PERCEPT'],
+                    cwd=ROOT, capture_output=True, text=True, timeout=60)
+_pport = _r.stdout.strip()
+_front_url = f"http://127.0.0.1:{_pport}" if _pport.isdigit() else ""
+ck("the front's own URL comes from the port map read the way serve/webui.sh reads it (no port typed here)",
+   _pport.isdigit() and 'PERCEPT_API_URL=${PERCEPT_API_URL:-http://127.0.0.1:$PAP}' in _wsh
+   and 'PAP=$(r9k_port PERCEPT)' in _wsh, (_pport,))
+_pb2 = (W.PERCEPT_USAGE.blocks(_pinv, _front_url) if getattr(W, "PERCEPT_USAGE", None) else [])
+_pf_http = (W.PERCEPT_USAGE.http_facts(_front_url) if getattr(W, "PERCEPT_USAGE", None) else None)
+_markers = {m for _i, _c, _t in _pb2 for m in re.findall(r"\{\{[A-Z]+\}\}", _t)}
+ck("the HTTP blocks' markers are exactly the three the page knows how to substitute",
+   bool(_pb2) and _markers == ({"{{BASE}}", "{{FRONT}}", "{{KEY}}"} if _front_url
+                               else {"{{BASE}}", "{{KEY}}"}), sorted(_markers))
+ck("and about.js substitutes every marker the blocks actually carry (one it does not know renders as braces)",
+   all(f'.split("{m}")' in abjs for m in _markers), sorted(_markers))
+ck("the front's own address is in the audio pane only, and only when the page was told it: a page may not invent "
+   "an address the box never declared",
+   not any("{{FRONT}}" in _t for _i, _c, _t in _pb)
+   and any("{{FRONT}}" in _t for _i, _c, _t in _pb2 if _i == "http-audio") == bool(_front_url)
+   and not any("{{FRONT}}" in _t for _i, _c, _t in _pb2 if _i == "http-litellm"),
+   sorted({(_i, m) for _i, _c, _t in _pb2 for m in re.findall(r"\{\{[A-Z]+\}\}", _t)}))
+_worst = {"{{BASE}}": "http://255.255.255.255:65535/v1", "{{FRONT}}": _front_url,
+          "{{KEY}}": "os.environ/LITELLM_API_KEY"}
+ck(f"and no line is longer than {_ck_len} characters once the markers are substituted (the template clearing the "
+   f"cap proves nothing: {{{{BASE}}}} is 8 characters that expand to 27)",
+   all(max(len(l.replace(m, v)) for m, v in _worst.items()) <= _ck_len
+       for _i, _c, _t in _pb2 for l in _t.split("\n")),
+   sorted({(len(l.replace(m, v)), _i, l[:24]) for _i, _c, _t in _pb2 for l in _t.split("\n")
+           for m, v in _worst.items()}, reverse=True)[:3])
+# Placement, not existence: an endpoint a reader has to open a details to find is the thing this card was added
+# to stop being. The split mirrors the sh-* claim below -- the open half of the card, not the whole file.
+_aperc_http = abhtml.split('id="percept-card"')[1].split('<details id="percept-more">', 1)[0]
+ck("and both HTTP panes are in the part of the card that is open by default (an endpoint nobody can paste is "
+   "the failure this card exists to fix)",
+   all(f'id="http-{k}"' in _aperc_http for k in ("audio", "litellm")),
+   [k for k in ("audio", "litellm") if f'id="http-{k}"' not in _aperc_http])
 ck(f"no usage line exceeds {_ck_len} characters (the pane must be able to show a line whole)",
    all(len(l) <= _ck_len for _i, _c, cmd in _pb for l in cmd.split("\n")),
    sorted({len(l) for _i, _c, cmd in _pb for l in cmd.split("\n") if len(l) > _ck_len})[:6])
@@ -3622,7 +3665,11 @@ _pfacts = [("Weights", _psum.get("model_dir") or "", True),
            ("Cores", _psum.get("cores") or "", False),
            ("Runtime", _psum.get("sherpa_home") or "", True),
            ("Ledger", _psum.get("journal") or "", True),
-           ("Its own page", "http://127.0.0.1:8094/monitor", True)]
+           ("Its own page", "http://127.0.0.1:8094/monitor", True),
+           # The two HTTP rows, mirrored in the order about.js lists them: the front's own URL (the only address
+           # that answers /v1/models with the audio ids) and the id list that page prints.
+           ("HTTP front", (_pf_http or {}).get("front") or "", True),
+           ("HTTP models", (_pf_http or {}).get("models_label") or "", False)]
 _pfacts += [(r[0], r[1], False) for r in _prows2]
 _pfacts.append(("On disk", f"{_psum.get('model_mb_total')} MB across {len(_prows2)} groups", False))
 ck("no facts value is longer than its column can show (496px / 7.22px = 68 chars, 62 once a Copy button is inline)",
@@ -3632,8 +3679,8 @@ ck("and no facts label is wider than its 124px track (18 characters at this face
    all(len(l) <= 18 for l, _v, _c in _pfacts),
    sorted([(len(l), l) for l, _v, _c in _pfacts if len(l) > 18], reverse=True)[:3])
 ck("and the pair grid gets an even number of rows (an odd count leaves a hole in the card's bottom right)",
-   '["On disk"' in abjs and "across ${prows.length} groups" in abjs,
-   [l for l in abjs.splitlines() if "On disk" in l][:2])
+   '["On disk"' in abjs and "across ${prows.length} groups" in abjs and len(_pfacts) % 2 == 0,
+   [len(_pfacts), [l for l, _v, _c in _pfacts]])
 _apercept = abhtml.split('id="percept-card"')[1]
 _open, _folded = _apercept.split('<details id="percept-more">', 1)
 ck("two recipes are open by default (the default ASR row and the meeting recipe), and the other four are behind "

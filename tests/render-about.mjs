@@ -244,6 +244,11 @@ document.querySelectorAll("pre.code").forEach((pre) => {
   if (!txt.trim()) return;                  // a family this port does not answer: the block is empty and hidden
   const over = txt.split("\n").map((l) => l.length).filter((n) => n > CAP);
   if (over.length) B(`${pre.id || "?"} has ${over.length} line(s) over ${CAP} characters (widest ${Math.max(...over)}): it will wrap mid-token in the pane`);
+  // The HTTP blocks arrive with {{BASE}}/{{FRONT}}/{{KEY}} in place of an address and a key, which about.js fills
+  // in from the origin this page was served on. A marker that reaches the screen is the page not knowing its
+  // own address, and a reader who pastes it gets a curl with literal braces in it.
+  const left = [...new Set(txt.match(/\{\{[A-Z]+\}\}/g) || [])];
+  if (left.length) B(`${pre.id || "?"} still shows ${left.join(" ")} -- about.js has no substitution for it`);
 });
 
 const cbase = t("ep-chat-base"), ROOT = ORIGIN.replace(/\/$/, ""), cmodel = t("ep-chat-model"), cenv = t("agent-env");
@@ -376,7 +381,7 @@ console.log(`\nsections the page wrote into: ${shown.sort().join(" ")}`);
 // render them wrong, hide a block, or advertise a knob the launcher does not take. These checks run against the
 // launcher's own source, so a flag that stopped existing on the shell side stops appearing here.
 const PER = S && S.perception ? S.perception : null;      // S is the /api/status payload in both modes
-const PER_IDS = ["sh-diar", "sh-asr", "sh-aed", "sh-tts", "sh-meeting", "sh-flags"];
+const PER_IDS = ["sh-diar", "sh-asr", "sh-aed", "sh-tts", "sh-meeting", "sh-flags", "http-audio", "http-litellm"];
 if (!PER || !(PER.usage || []).length) {
   if (!$("percept-card").hidden) B("the perception card is on screen with no usage blocks in the payload");
 } else {
@@ -407,6 +412,21 @@ if (!PER || !(PER.usage || []).length) {
   const fp = $("facts-percept").innerHTML;
   if (PER.journal && !fp.includes(PER.journal)) B("facts-percept does not show the ledger path the payload names");
   if ((PER.summary || {}).model_dir && !fp.includes(PER.summary.model_dir)) B("facts-percept omits the weights directory");
+  if (PER.http && PER.http.front && !fp.includes(PER.http.front)) B("facts-percept omits the front's own URL: it is the only address that lists the audio ids");
+  if (PER.http && PER.http.models_label && !fp.includes(PER.http.models_label)) B("facts-percept omits the ids the front accepts");
+  // The two lines a hand-copied litellm config loses, both learned from a proxy that failed rather than from
+  // prose: the base has to end in /v1, and an ASR deployment without mode: audio_transcription is health-checked
+  // as a chat completion -- while TTS has no mode in the docs at all, so one there is a config that will not load.
+  const lite = t("http-litellm");
+  if (!new RegExp("api_base: " + ROOT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "/v1").test(lite))
+    B(`the litellm block's api_base is not this origin plus /v1 (${ROOT}/v1)`);
+  if (!/mode: audio_transcription/.test(lite)) B("the litellm block omits mode: audio_transcription -- the proxy would health-check ASR as a chat completion");
+  // Anchored on the line start on purpose: the block also carries a COMMENT saying a mode is not defined for
+  // TTS, and counting the word `mode:` anywhere would read that comment as a second setting.
+  if ((lite.match(/^\s*mode:/gm) || []).length !== 1) B("the litellm block sets mode: on more than one deployment -- litellm defines none for TTS");
+  const aud = t("http-audio");
+  for (const p of ["/audio/transcriptions", "/audio/speech"])
+    if (!aud.includes(ROOT + "/v1" + p)) B(`the audio block does not show ${ROOT}/v1${p} -- the address this page was served on`);
 }
 
 // --- is this tab older than the files behind it? -------------------------------------------------------

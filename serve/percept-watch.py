@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """serve/percept-watch.py - the perception layer's Monitor: a stdlib-only observer of the run journal and of the box.
 
-The perception layer is CLI-shaped (serve/percept.sh runs sherpa binaries per file), so there is no
+The perception layer is CLI-shaped (serve/percept.sh runs sherpa binaries per file), so its metrics have no
 :PORT to poll -- the data source is the run journal percept.sh appends (.r9700-state/percept-runs.jsonl,
 one line per run) plus a live look at the same things the launcher's own guards check: the binary, the
 two model files, the pinned core range, MemAvailable against MEM_FLOOR. Observe only, like embed-watch:
 nothing written, nothing in any path a diarization takes.
+
+One thing does get polled: serve/percept-api.py, the front that publishes the two OpenAI audio endpoints, is
+resident, so its /health answers for whether a reader's LiteLLM config has anything behind it. That is a
+liveness check only -- the runs it causes still arrive through the journal, which is where the per-run numbers
+on this page come from.
 
 Why it looks like embed-watch.py: the contract is the same -- a tiny page per sidecar family, webui.py's
 machinery is vLLM-shaped and a sherpa binary publishes nothing. Same first card as the embedding page
@@ -21,10 +26,44 @@ import json
 import re
 import shutil
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 STATE = {"meta": {}}
+FRONT = {"url": None}                       # --api-url, set by main(); None = this watcher was never told
+_probe = {"at": 0.0, "value": None}         # one /health per 2 s: a page that polls per second must not
+
+
+def front_probe(ttl=2.0, timeout=0.35, now=None):
+    """Does the HTTP front answer? Cached, because this is called on every page render and every state.json.
+
+    Three answers, not two: `None` means this watcher was never given a URL, and printing "down" for a front
+    nobody configured would send an operator to look for a process that was never meant to exist.
+    """
+    url = (FRONT.get("url") or "").strip()
+    if not url:
+        return None
+    now = time.time() if now is None else now
+    if _probe["value"] is not None and now - _probe["at"] < ttl:
+        return _probe["value"]
+    out = {"url": url.rstrip("/"), "http": None, "error": None}
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=timeout) as r:
+            out["http"] = getattr(r, "status", None)
+            try:
+                body = json.loads(r.read().decode("utf-8", "replace"))
+            except (ValueError, UnicodeDecodeError):
+                body = {}
+            if isinstance(body, dict):
+                out["queue"] = body.get("queue")
+    except urllib.error.HTTPError as exc:           # answering is answering, even a 401
+        out["http"] = getattr(exc, "code", None)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        out["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+    _probe["at"], _probe["value"] = now, out
+    return out
 
 
 def journal_tail(path, n=200):
@@ -217,6 +256,7 @@ def state_json():
     s["host"] = read_host()
     s["meta"] = STATE["meta"]
     s["inventory"] = inventory(STATE["meta"])
+    s["front"] = front_probe()
     return s
 
 
@@ -301,6 +341,34 @@ def html():
     recipe = card("percept.sh recipe",
                   "<p>" + "<br>".join(f"{k} <b>{v}</b>" for k, v in meta.items() if v) + "</p>"
                   if meta else "<p>未读到 serve/percept.sh</p>")
+    # The one part of this layer that a URL can reach, and so the one part a poll can answer for. Worth its own
+    # card because the two questions are different: "is the front up" is this line, and "what did a run cost"
+    # is the ledger card -- a front that answers /health in 2 ms still spends 81 s on a 432 s file.
+    front = s.get("front")
+    if front is None:
+        front_c = card("HTTP 前端（这一层唯一常驻的部分）",
+                       "<p><b class='y'>本监视器没拿到 --api-url</b><br>"
+                       "两个 OpenAI 音频端点由 serve/percept-api.py 提供，本页不知道它绑在哪个端口，"
+                       "所以这里既不报「在线」也不报「挂了」。启动时由 serve/percept-watch.sh 从端口表传入。</p>",
+                       "y")
+    else:
+        q = front.get("queue") or {}
+        bits = []
+        for fam in sorted(q):
+            v = q[fam] or {}
+            bits.append(f"{fam}：跑 {v.get('running', '?')} 排队 {v.get('waiting', '?')}")
+        if front.get("error"):
+            front_c = card("HTTP 前端（这一层唯一常驻的部分）",
+                           f"<p>{front['url']} <b class='r'>不应答</b><br>"
+                           f"{front['error']}<br><small>这是 serve/percept-api.sh 起的前端，不是模型本身："
+                           f"它挂了只说明没人起它。台账照旧记每一次运行。</small></p>", "r")
+        else:
+            front_c = card("HTTP 前端（这一层唯一常驻的部分）",
+                           f"<p>{front['url']} <b class='g'>应答 {front.get('http')}</b><br>"
+                           + (" ｜ ".join(bits) if bits else "队列状态未上报") + "<br>"
+                           "<small>/v1/audio/transcriptions 与 /v1/audio/speech 走这里；"
+                           "每个请求都是一次 serve/percept.sh，所以端点通了不等于快，"
+                           "成本看台账那张卡。</small></p>", "g")
     return f"""<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="5">
 <title>r9700 perception monitor</title><style>
 body{{background:#111;color:#ddd;font:14px/1.5 system-ui;margin:24px}}
@@ -310,7 +378,7 @@ h1{{font-size:18px}} h3{{margin:0 0 6px;font-size:13px;color:#8ab}}
 b.g{{color:#6c6}} b.y{{color:#ec6}} b.r{{color:#e66}} .c.g{{border-color:#3a5}} .c.y{{border-color:#a83}} .c.r{{border-color:#a44}}
 small{{color:#778}} p{{margin:6px 0}} a{{color:#8ab}}</style></head><body>
 <h1>r9700 · perception layer monitor <small>observe only · <a href="/state.json">state.json</a></small></h1>
-<div class="grid">{runs_c}{inv_c}{mem_c}{recipe}</div>
+<div class="grid">{runs_c}{front_c}{inv_c}{mem_c}{recipe}</div>
 </body></html>"""
 
 
@@ -351,8 +419,11 @@ def main():
     ap.add_argument("--seg-model", default=None)
     ap.add_argument("--spk-model", default=None)
     ap.add_argument("--sherpa-home", default=None, help="one sherpa install; each task takes its binary from $SHERPA_HOME/bin")
+    ap.add_argument("--api-url", default=None,
+                    help="the HTTP front's base URL (serve/percept-api.py); polled for /health only")
     a = ap.parse_args()
     Handler.KEY = a.key
+    FRONT["url"] = a.api_url
     here = Path(__file__).resolve().parent
     STATE["journal"] = a.journal or str(here.parent / ".r9700-state" / "percept-runs.jsonl")
     src = Path(a.launcher) if a.launcher else here / "percept.sh"

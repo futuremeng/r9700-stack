@@ -237,19 +237,47 @@
         The API key is never printed here: if the serve has one, name it in the environment.</p>
     </section>
 
-  <!-- The perception layer (diarize / asr / tts / align) is the one family on this box that takes no request: it
-       is a launcher that pins cores, mmaps its models, refuses when memory is under the floor, and appends one row
-       per run to a ledger. The curl blocks above cannot answer "how do I run the models this box has", which is why
-       this card exists. The commands and the measured costs are NOT typed here: they come from
-       serve/lib/percept-usage.py, beside the file table that knows which weights are present, so the page cannot
-       drift from the launcher. Latin strings only -- the body font ships a Latin subset, and tests/test_webui.py
-       fails the build over a glyph it cannot draw. -->
+  <!-- The perception layer (diarize / asr / tts / align) is the family on this box that holds nothing between
+       files: a launcher pins the cores, mmaps the models, refuses when memory is under the floor, and appends one
+       row per run to a ledger. Since 2026-12-03 it also answers a URL: serve/percept-api.py publishes the two
+       OpenAI audio endpoints and shells every request to that same launcher, so a client that speaks a base URL --
+       LiteLLM, the OpenAI SDK -- can reach the layer without anyone logging in. The curl blocks above cannot
+       answer "how do I call the models this box has", which is why this card exists. The commands, the endpoints
+       and the measured costs are NOT typed here: they come from serve/lib/percept-usage.py, which reads the
+       model ids out of the front's own table and the weights out of the file table, so the page cannot drift from
+       either. Latin strings only -- the body font ships a Latin subset, and tests/test_webui.py fails the build
+       over a glyph it cannot draw. -->
   <section class="card c-percept" id="percept-card" hidden>
-    <h2>Perception layer — diarize / asr / tts <span class="small">(CPU, on demand, no port)</span></h2>
-    <p class="small note">Nothing here is an endpoint. <code>serve/percept.sh</code> is the entry point, and every
-      knob is an environment variable. Run the blocks below from the repository root. The costs in the comments are
-      measured on this box; the whole account, including what each measurement cost and what it did not settle, is
+    <h2>Perception layer — diarize / asr / tts <span class="small">(CPU, woken per request, two HTTP endpoints)</span></h2>
+    <p class="small note">Two of these capabilities are endpoints: <code>POST /v1/audio/transcriptions</code> and
+      <code>POST /v1/audio/speech</code>, answered by <code>serve/percept-api.py</code> on its own loopback port and
+      routed by the front door. Every request is one run of <code>serve/percept.sh</code>: nothing is resident
+      between requests, so each one pays the model wake and waits if its family is busy. Diarization and alignment
+      stay command-line only. Run the blocks below from the repository root; the costs in the comments are measured
+      on this box, and the whole account, including what each measurement cost and what it did not settle, is
       <code>serve/cpu-sidecars.md</code>.</p>
+    <!-- The HTTP pair first, open: it is what a reader who arrived asking "how do I call this from LiteLLM" needs,
+         and it was the gap -- the card used to say nothing here was an endpoint. Two blocks open, four CLI blocks
+         one labelled click away, and that split is arithmetic, not taste: every line in these panes is hard-wrapped
+         at 68 characters so nothing wraps inside a filename (pre.code is pre-wrap with overflow-wrap:anywhere),
+         which makes each pane 8-27 lines tall. Eight of those side by side is far past one screen of card before
+         its facts, and the two things a reader who arrived by URL actually asks for (the endpoint pair, the proxy
+         config) would drown in them.
+         Open by default: the endpoints and the LiteLLM registration, then the default ASR row and the meeting
+         recipe. Behind one details, with its own count in the summary: diarize, the hard-cases ASR row, TTS, and
+         every knob. Same rule the LiteLLM pair on the connect card above already follows. -->
+    <div class="code-grid">
+      <div class="code-col">
+        <div class="label code-cap" id="cap-http-audio">The two audio endpoints over HTTP</div>
+        <div class="code-block"><pre class="code" id="http-audio"></pre>
+          <button class="st-btn st-btn--copy" data-copy-target="http-audio">Copy</button></div>
+      </div>
+      <div class="code-col">
+        <div class="label code-cap" id="cap-http-litellm">Registering both in LiteLLM</div>
+        <div class="code-block"><pre class="code" id="http-litellm"></pre>
+          <button class="st-btn st-btn--copy" data-copy-target="http-litellm">Copy</button></div>
+      </div>
+    </div>
     <!-- Two blocks open; four are one labelled click away. That split is arithmetic, not taste: every line in
          these panes is hard-wrapped to 60 characters so nothing wraps inside a filename (pre.code is pre-wrap with
          overflow-wrap:anywhere), which makes each pane 14-15 lines tall -- 297-316 px at 12px/1.6 mono plus 28 px

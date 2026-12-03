@@ -104,7 +104,7 @@ v = d.get(sys.argv[2]); print("" if v is None else v)' "$STATE" "$1" 2>/dev/null
 
 recipe=$(REC recipe); sess=$(REC session); eport=$(REC port); epath=$(REC path)
 say "stopping what this checkout started ($(pwd))$([ "$CHECK" = 1 ] && echo ' -- check only, nothing is stopped')"
-say "ports (serve/lib/ports.sh): $(mp DOOR) door / $(mp ENGINE) engine / $(mp MONITOR) page / $(mp EMBED) embed / $(mp RERANK) rerank / $(mp EMBED_WATCH) embed-page / $(mp RERANK_WATCH) rerank-page / $(mp PERCEPT_WATCH) percept-page"
+say "ports (serve/lib/ports.sh): $(mp DOOR) door / $(mp ENGINE) engine / $(mp MONITOR) page / $(mp EMBED) embed / $(mp RERANK) rerank / $(mp EMBED_WATCH) embed-page / $(mp RERANK_WATCH) rerank-page / $(mp PERCEPT_WATCH) percept-page / $(mp PERCEPT) percept-http"
 
 # ------------------------------------------------------- 1. the monitors, because they poll -------
 mons=""
@@ -168,6 +168,13 @@ if [ "$EMB" = 1 ]; then
     say "  percept TASK=$t: stopping any in-flight run (no port; CLI-shaped)"
     run env STOP=1 TASK="$t" bash serve/percept.sh
   done
+  # The HTTP front is the one resident piece of that layer, and it belongs in THIS phase rather than the
+  # monitors' (stop.sh's ordering note at the top): it fronts nothing that polls, but the door in front of it is
+  # already closed by now, so no client is mid-request into a front that is going away. Its own STOP kills its
+  # pattern and leaves any in-flight sherpa run to the loop above -- which is the right split, because the front
+  # does not own those processes.
+  say "  percept-api: the HTTP front on :$(mp PERCEPT)"
+  run env STOP=1 bash serve/percept-api.sh
 fi
 
 # --------------------------------------------------------------- 4. the engine, the expensive one
@@ -215,16 +222,17 @@ n=$(left); n=${n:-0}
 m=$(count "llama-server")
 w=$(count "$(pat_any serve/embed-watch.sh)")
 w2=$(count "$(pat_any serve/percept-watch.sh)")
+a=$(count "$(pat_any serve/percept-api.sh)")
 u=$(count "$(pat_any serve/webui.sh)")
 d=$(count "$(pat_any serve/gateway.sh)")
 p=$(count "sherpa-onnx")
-if [ "$n$m$w$w2$u$d$p" = 0000000 ]; then
-  say "nothing left running: 0 vLLM, 0 llama-server, 0 sherpa-onnx, 0 embedding monitor, 0 perception monitor, 0 Monitor page, 0 door"
+if [ "$n$m$w$w2$a$u$d$p" = 00000000 ]; then
+  say "nothing left running: 0 vLLM, 0 llama-server, 0 sherpa-onnx, 0 embedding monitor, 0 perception monitor, 0 HTTP front, 0 Monitor page, 0 door"
   [ "$DRY" = 1 ] && say "  (a preview: nothing above was run, and those counts are what is up right now)"
   say "bring it back: ./setup.sh   (with a stored launch configuration it re-asks nothing, and the CPU sidecar"
   say "group comes up with the launch unless --no-sidecars says otherwise: bash serve/sidecars.sh STATUS)"
 else
-  say "still up: $n vLLM, $m llama-server, $p sherpa-onnx, $w embedding monitor(s), $w2 perception monitor(s), $u Monitor page, $d door$([ "$DRY" = 1 ] && echo '  (a preview: nothing above was run)')"
+  say "still up: $n vLLM, $m llama-server, $p sherpa-onnx, $w embedding monitor(s), $w2 perception monitor(s), $a HTTP front(s), $u Monitor page, $d door$([ "$DRY" = 1 ] && echo '  (a preview: nothing above was run)')"
   if [ "${n:-0}" != 0 ] && [ "$DRY" != 1 ]; then
     say "  those vLLM processes are what the next launch refuses to start over: it reads them as your cards"
     say "  being allocated -- rerun this, or STOP=1 bash serve/${recipe:-native-flashnext}.sh, or FORCE=1 anyway"

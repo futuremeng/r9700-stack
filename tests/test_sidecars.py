@@ -20,6 +20,7 @@ uses on purpose -- a refused bring-up is the safe one to exercise.
 Run: ./.venv/bin/python3 tests/test_sidecars.py     (stdlib only)
 """
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -43,8 +44,9 @@ def sh(script, env=None, timeout=60):
     e = dict(os.environ)
     # start from a clean slate: the caller's own environment must not decide what a check sees
     for k in ("PORT", "MODEL", "EMBED_PORT", "EMBED_WATCH_PORT", "RERANK_PORT", "RERANK_WATCH_PORT",
-              "PERCEPT_WATCH_PORT", "WATCH_PORT", "WEBUI_PORT", "GATEWAY_PORT", "ENGINE_PORT", "SIDECARS",
-              "CORES", "CTX", "LLAMA_SERVER", "LOCAL_ENV", "SIDECARS_WAIT", "MEM_FLOOR", "TASK", "PAGES"):
+              "PERCEPT_WATCH_PORT", "PERCEPT_PORT", "WATCH_PORT", "WEBUI_PORT", "GATEWAY_PORT", "ENGINE_PORT",
+              "SIDECARS", "CORES", "CTX", "LLAMA_SERVER", "LOCAL_ENV", "SIDECARS_WAIT", "MEM_FLOOR", "TASK",
+              "PAGES"):
         e.pop(k, None)
     if env:
         e.update(env)
@@ -107,7 +109,7 @@ env = {"LOCAL_ENV": BOXENV}
 # WOULD start must not be answered by "something is already up on that port" on a box that is running.
 FREE = dict(env)
 FREE.update(EMBED_PORT="8390", EMBED_WATCH_PORT="8391", RERANK_PORT="8392", RERANK_WATCH_PORT="8393",
-            PERCEPT_WATCH_PORT="8394", WEBUI_PORT="8381", PAGES="http://127.0.0.1:8381")
+            PERCEPT_WATCH_PORT="8394", PERCEPT_PORT="8395", WEBUI_PORT="8381", PAGES="http://127.0.0.1:8381")
 rc, out = sh(f'DRY=1 TASK=embed  bash serve/embed.sh', env=env)
 rc2, out2 = sh(f'DRY=1 TASK=rerank bash serve/embed.sh', env=env)
 ck("(6) with the box file present, the embedder is on 8090 and the reranker on 8092 (not the engine's 8180)",
@@ -165,7 +167,11 @@ ck("(20) the perception layer gets an honest row even though it is not a residen
    "diarize" in out and ("skip" in out or "ready" in out or "no sherpa" in out), out[:700])
 rc, out = sh('DRY=1 SIDECARS=embed,rerank bash serve/sidecars.sh', env=FREE)
 ck("(21) SIDECARS=... narrows the group to what it names",
-   "embed-watch" not in out and "would start" in out, out[:400])
+   "embed-watch" not in out and "percept-api" not in out
+   and ("would start" in out or "skip:" in out), out[:400])
+# The disjunction is not hedging: on a box with no /proc/meminfo the memory floor reads 0 and embed/rerank come
+# out as skips, so "would start" is a fact about the box, while what THIS check is about is that the unnamed
+# components -- including the HTTP front, which belongs to the auto group -- are not in the plan at all.
 rc, out = sh('DRY=1 SIDECARS=nonsense bash serve/sidecars.sh', env=env)
 ck("(22) an unknown component is refused, not ignored", rc != 0 and "unknown component" in out, out[:300])
 rc, out = sh('DRY=1 SIDECARS=off bash serve/sidecars.sh', env=FREE)
@@ -173,12 +179,48 @@ ck("(23) SIDECARS=off brings up nothing and exits clean", rc == 0 and "would sta
 
 print("serve/gateway.sh -- the door reads the same map as what it fronts")
 rc, out = sh('DRY=1 bash serve/gateway.sh', env=env)
-ck("(26) the door's own line names the engine and the two 0.6B serves from the map",
+ck("(26) the door's own line names the engine, the two 0.6B serves and the audio front from the map",
    "GATEWAY_PORT=8080" in out and "ENGINE=http://127.0.0.1:8180" in out
-   and "EMBED=http://127.0.0.1:8090" in out and "RERANK=http://127.0.0.1:8092" in out, out[:400])
+   and "EMBED=http://127.0.0.1:8090" in out and "RERANK=http://127.0.0.1:8092" in out
+   and "PERCEPT=http://127.0.0.1:8095" in out, out[:400])
 rc, out = sh('DRY=1 GATEWAY_PORT=8180 bash serve/gateway.sh', env=env)
 ck("(27) a door declared onto the engine's port is refused, with the fix named",
    rc != 0 and "collision" in out and "DOOR" in out and "ENGINE" in out, out[:500])
+
+print("serve/percept-api.sh -- the perception layer's HTTP front reads the same map")
+# The front exists so a client that speaks a URL can reach the layer at all, which makes its port a fact four
+# files need: the launcher that binds it, the door that routes to it, the watcher that probes it, and stop.sh
+# that takes it down. Every one of them must take it from the map, because a second copy is how an About page
+# ends up advertising a socket nothing listens on.
+ck("(28) the map gives PERCEPT a repo default (8095), so an undeclared box still has an address to print",
+   rows.get("PERCEPT") == 8095, str(rows))
+rc, out = sh('DRY=1 bash serve/percept-api.sh', env=FREE)
+ck("(29) the front binds the map's PERCEPT (8395 here) and hands the work to serve/percept.sh",
+   rc == 0 and "--port 8395" in out and "percept-api.py" in out and "percept.sh" in out, out[:300])
+# Why the last check is worth having: the first cut of this launcher said `PORT=$(r9k_port PERCEPT)`, and in this
+# map PORT IS the engine's knob. Every later r9k_port ENGINE in that process then read the front's own socket, so
+# the collision check compared the front against itself: a clean box got refused, and an engine actually sitting
+# on the front's port got reported as nowhere. serve/webui.sh may assign PORT because there the port it asks for
+# genuinely IS the engine's.
+_api = (Path(ROOT) / "serve" / "percept-api.sh").read_text()
+ck("(29b) and the front's launcher never assigns the bare name PORT (that knob belongs to the engine here)",
+   not [l for l in _api.splitlines() if re.match(r"^\s*PORT=", l)] and "APORT=$(r9k_port PERCEPT)" in _api,
+   [l for l in _api.splitlines() if re.match(r"^\s*PORT=", l)])
+rc, out = sh('DRY=1 PERCEPT_PORT=8392 bash serve/percept-api.sh', env=FREE)
+ck("(30) a front declared onto the reranker's port is refused, naming both sides",
+   rc != 0 and "collision" in out and "PERCEPT" in out and "RERANK" in out, out[:400])
+rc, out = sh('DRY=1 bash serve/percept-watch.sh', env=FREE)
+ck("(31) the perception page is handed the front's URL to probe, from the map, and starts nothing itself",
+   "--api-url http://127.0.0.1:8395" in out, out[:300])
+rc, out = sh('DRY=1 bash serve/sidecars.sh', env=FREE)
+ck("(32) the group brings the front up as a resident and names the two endpoints on its row",
+   "would start" in out and "percept-api" in out and "/v1/audio/transcriptions" in out
+   and "/v1/audio/speech" in out, out[:700])
+_stop = (Path(ROOT) / "stop.sh").read_text()
+ck("(33) stop.sh stops the front by name and counts it in its own honest tail (a resident nothing stops is a port that stays held)",
+   "env STOP=1 bash serve/percept-api.sh" in _stop
+   and 'a=$(count "$(pat_any serve/percept-api.sh)")' in _stop and "HTTP front" in _stop,
+   [l for l in _stop.splitlines() if "percept-api" in l][:3])
 
 print("setup.py reads the same map (no second copy of the numbers)")
 os.environ["LOCAL_ENV"] = BOXENV   # the check is about the map, not about whose box this test runs on
@@ -189,8 +231,9 @@ ck("(24) setup.py's port_map() returns the map, with this box's file applied",
 
 print("everything this touches still parses")
 for f in ("serve/sidecars.sh", "serve/embed.sh", "serve/embed-watch.sh", "serve/percept.sh",
-          "serve/percept-watch.sh", "serve/webui.sh", "serve/gateway.sh", "serve/lib/ports.sh",
-          "serve/lib/localenv.sh", "stop.sh", "setup.py"):
+          "serve/percept-watch.sh", "serve/percept-api.sh", "serve/webui.sh", "serve/gateway.sh",
+          "serve/lib/ports.sh", "serve/lib/localenv.sh", "stop.sh", "setup.py",
+          "serve/percept-api.py", "serve/percept-watch.py", "serve/lib/percept-usage.py"):
     p = Path(ROOT) / f
     if f.endswith(".py"):
         import ast

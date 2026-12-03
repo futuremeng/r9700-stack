@@ -12,7 +12,8 @@
 # Knobs: PERCEPT_WATCH_PORT (the page's own port, from the map: PERCEPT_WATCH :8094; WATCH_PORT still works as
 #        the legacy spelling, but see serve/lib/ports.sh -- a typed WATCH_PORT moves BOTH watchers, which is
 #        why the map names them separately and refuses the collision), WATCH_BIND (loopback default, same chain
-#        as embed-watch.sh), KEY, JOURNAL, LOCAL_ENV, LOG.
+#        as embed-watch.sh), KEY, JOURNAL, LOCAL_ENV, LOG. The front it probes is the map's PERCEPT row (:8095),
+#        passed as --api-url; PERCEPT_PORT moves that probe with it, and starts nothing here.
 # The machine-local file FIRST: it stays a DEFAULT -- what the caller exported wins (serve/lib/localenv.sh).
 . "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/lib/localenv.sh"
 . "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/lib/ports.sh"
@@ -30,6 +31,10 @@ if [ "${STOP:-0}" = 1 ]; then
 fi
 
 ARGS=(--port "$WPORT" --bind "$BIND" --launcher "$DIR/percept.sh")
+# The HTTP front's address comes from the map, not from this file: the page reports whether the two OpenAI audio
+# endpoints a LiteLLM config dials actually answer, and a page that typed 8095 would keep saying "up" after the
+# row moved. Nothing here starts it -- observing is all this script does.
+ARGS+=(--api-url "http://127.0.0.1:$(r9k_port PERCEPT)")
 # the native.env paths the launcher would resolve at run time -- pass them through so the inventory card
 # reports what a real run would find, not just what the regex can see in the script.
 [ -n "$SHERPA_BIN" ] && ARGS+=(--sherpa-bin "$SHERPA_BIN")

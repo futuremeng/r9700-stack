@@ -2,11 +2,16 @@
 """serve/lib/percept-usage.py -- how to call the perception layer, in one file, Latin-only.
 
 The engine, the embedder and the reranker are all reachable over HTTP, so the About page can hand a reader a curl
-and be done with it. The perception layer has no port: it is a launcher (`serve/percept.sh`) that pins cores, mmaps
-models, refuses when memory is under the floor, and appends one row per run to a ledger. A reader who has never run
-it cannot guess `TASK=asr ASR_ENGINE=aed INPUT=clip.wav`, and cannot guess which of the four ASR rows to ask for --
-so this file spells the commands out, with the measured cost next to each one, and every surface that shows them
-shows these same strings.
+and be done with it. The perception layer was a launcher only (`serve/percept.sh`: pins cores, mmaps models, refuses
+when memory is under the floor, appends one row per run to a ledger), and a reader who has never run it cannot guess
+`TASK=asr ASR_ENGINE=aed INPUT=clip.wav`, let alone which of the four ASR rows to ask for -- so this file spells the
+commands out, with the measured cost next to each one, and every surface that shows them shows these same strings.
+
+Since 2026-12-03 the layer also answers a URL (`serve/percept-api.py`), because a launcher is not something LiteLLM
+or the OpenAI SDK can be pointed at. The two HTTP blocks below are the other half of this file's job, and they read
+their model ids, their aliases and their accepted-but-ignored fields out of that module rather than typing them:
+the ids in a curl block and the ids the front actually answers are one fact, and a page that re-typed them is how
+a reader ends up pasting a model name that 404s.
 
 Two rules the rest of the repo already enforces and this file follows:
   * **one source for the values.** The meeting flags come from asr-auto.py's constants, the model paths from
@@ -38,6 +43,24 @@ def _load(name):
 ASR_AUTO = _load("asr-auto.py")
 MODELS = _load("percept-models.py")
 
+
+def _load_sibling(name):
+    """The front lives in serve/, one level up from this file, and is loaded for its tables only -- importing it
+    starts nothing, which is what makes it safe to read from a page."""
+    spec = importlib.util.spec_from_file_location("percept_front", HERE.parent / name)
+    if spec is None:
+        return None
+    m = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(m)
+        return m
+    except Exception:                                             # noqa: BLE001 -- a page degrades, it does not die
+        return None
+
+
+FRONT = _load_sibling("percept-api.py")
+ROUTES = ("/v1/audio/transcriptions", "/v1/audio/speech")
+
 # What each file group IS, for the facts row. The MB numbers are not written here: they come from stat() through
 # percept-models.py, so a re-fetched model changes the page instead of turning it into a stale claim.
 LABELS = {
@@ -61,12 +84,38 @@ def _meeting_cmd():
     return extra, eng
 
 
-def blocks(models=None):
+def _ids(task):
+    """The ids the front accepts for one task, read from its own table (never a list typed here)."""
+    if FRONT is None:
+        return []
+    return [m for m, v in FRONT.MODELS.items() if v["task"] == task]
+
+
+def http_facts(front=None):
+    """The HTTP half of the payload: what the front answers, with what ids, and where it listens.
+
+    `front` is the front's own loopback URL (serve/webui.sh hands it over from the port map). None means this
+    process does not know it, and the blocks then show one address instead of two -- the door's -- because that
+    is the only address a reader on the LAN can use anyway."""
+    if FRONT is None:
+        return None
+    asr, tts = _ids("asr"), _ids("tts")
+    return {"asr_models": asr, "tts_models": tts, "aliases": dict(FRONT.ALIASES),
+            "ignored": {r: dict(v) for r, v in FRONT.IGNORED.items()},
+            "tts_max_chars": FRONT.TTS_MAX_CHARS, "front": (front or "").strip() or None,
+            "models_label": ", ".join(asr + tts)}
+
+
+def blocks(models=None, front=None):
     """(id, caption, command-text) for the About page and anything else that needs Latin usage text.
 
     `models` is percept-models.model_inventory() or None. When a group is missing its block says so inside the
     block: a command that would refuse, printed without a word about it, reads as "this box is broken" instead of
     "this box does not have that capability".
+
+    `front` is the front's own loopback URL, or None. With it the HTTP block shows the two addresses a reader
+    actually has (the door and the front); without it the block shows the door only, because that is the address
+    anyone on the LAN can dial and a page should not invent the other.
 
     **Line length is a layout number: every line is hard-wrapped at 68 characters.** Rendered in a browser at
     1400 px, this card's panes are 638 px wide, `pre.code` is 12px/1.6 monospace at a measured 7.22 px per glyph,
@@ -75,6 +124,10 @@ def blocks(models=None):
     34rem = 544px -> (544-28)/7.22 ~ 71 characters, so 68 is the largest wrap that stays safe at the narrowest
     column. `tests/test_webui.py` holds the 68 and the 34rem together; they are one claim. Commands that need
     more than one line split with a shell backslash, which the reader runs as-is.
+
+    The two HTTP blocks carry three markers instead of addresses -- `{{BASE}}`, `{{FRONT}}`, `{{KEY}}` -- because
+    an address is the reader's origin, not this file's fact, and a key is never inlined. about.js substitutes
+    them; the cap counts the EXPANDED line, which is what tests/render-about.mjs measures.
     """
     models = models or {}
     extra, eng = _meeting_cmd()
@@ -158,7 +211,78 @@ MODEL_DIR=$HOME/models/percept    SHERPA_HOME=<one sherpa install>
             ("sh-aed", "ASR — the profile for meeting / far-field / accented speech", aed),
             ("sh-tts", "TTS — Chinese, on CPU", tts),
             ("sh-meeting", "A whole meeting, as a searchable record", meet),
-            ("sh-flags", "Knobs and guards (all of it is env, no config file)", flags)]
+            ("sh-flags", "Knobs and guards (all of it is env, no config file)", flags)] + http_blocks(front)
+
+
+def http_blocks(front=None):
+    """The two HTTP blocks, or [] when this tree has no front to describe.
+
+    Same rule as every other block here: the ids are read from serve/percept-api.py's own table, so the curl a
+    reader pastes and the 404 that names the ids back to them are one fact rather than two that can disagree. The
+    addresses and the key are markers about.js fills in, because an origin belongs to the reader and a key is
+    never printed.
+    """
+    if FRONT is None:
+        return []
+    asr_ids, tts_ids = _ids("asr"), _ids("tts")
+    if not asr_ids or not tts_ids:
+        return []
+    aliases = ", ".join(sorted(FRONT.ALIASES))
+    audio = [
+        "# The two audio endpoints, at the address this page was",
+        "# served from. Only the front door (serve/gateway.sh)",
+        "# routes these two paths to the layer, and on this box",
+        "# the door is the only LAN socket; the front is loopback.",
+        "curl {{BASE}}/audio/transcriptions \\",
+        "  -F file=@clip.wav -F model=" + asr_ids[0],
+        '#   -> {"text": "..."}; the VAD segment bounds cut',
+        "curl {{BASE}}/audio/speech \\",
+        "  -H 'Content-Type: application/json' \\",
+        '  -d \'{"model": "' + tts_ids[0] + '", "input": "<a sentence>",',
+        '       "voice": "any"}\' --output say.wav',
+        "",
+        "# response_format: json|text for ASR, wav|pcm for TTS;",
+        "# verbose_json and mp3 are refused, not faked. A non-WAV",
+        "# upload wants ffmpeg; without it, a 415 that says so.",
+        "# What each id is, and which fields are taken and then",
+        "# ignored: GET /v1/models on the front. The door's own",
+        "# /v1/models is the engine's: only audio routes here.",
+    ]
+    if (front or "").strip():
+        audio += ["", "# Past the door, straight to the front itself:",
+                  "curl {{FRONT}}/v1/audio/transcriptions \\",
+                  "  -F file=@clip.wav -F model=" + ("aed" if "aed" in asr_ids else asr_ids[-1])]
+    litellm = [
+        "# litellm.yaml -- register both, then start the proxy:",
+        "#   litellm --config litellm.yaml --port 4000",
+        "model_list:",
+        "  - model_name: asr-zh",
+        "    litellm_params:",
+        "      model: openai/" + asr_ids[0],
+        "      # the base ends in /v1; litellm appends the route",
+        "      api_base: {{BASE}}",
+        "      api_key: {{KEY}}",
+        "    model_info:",
+        "      mode: audio_transcription",
+        "      # without this line the calls still work, but the",
+        "      # proxy health-checks the deployment with a chat",
+        "      # completion and the engine answers that the model",
+        "      # does not exist. Measured here, litellm 1.109.1.",
+        "  - model_name: tts-zh",
+        "    litellm_params:",
+        "      model: openai/" + tts_ids[0],
+        "      api_base: {{BASE}}",
+        "      api_key: {{KEY}}",
+        "      # no mode: for TTS. Its docs spell none anywhere,",
+        "      # and a mode the proxy does not know is a config",
+        "      # that will not load: inventing one is worse here.",
+    ]
+    if aliases:
+        litellm += ["", "# " + aliases + " are accepted aliases, so a",
+                    "# vendor's page pastes; they are not listed, because",
+                    "# one capability shown twice reads as two capabilities."]
+    return [("http-audio", "The two audio endpoints over HTTP", "\n".join(audio)),
+            ("http-litellm", "Registering both in LiteLLM", "\n".join(litellm))]
 
 
 def model_rows(models=None):

@@ -376,6 +376,7 @@ function render() {
   // model" notes all come from serve/lib/percept-usage.py, next to the file table that stats which weights exist.
   // Typing them into this file would make the page a second claim about what serve/percept.sh takes.
   const per = s.perception || null;
+  const phttp = (per && per.http) || null;
   const pblk = (id) => (per && (per.usage || []).find((x) => x.id === id)) || null;
   const pcmd = (id) => { const b = pblk(id); return b ? b.cmd : ""; };
   const pcap = (id) => { const b = pblk(id); return b ? b.caption : ""; };
@@ -412,6 +413,10 @@ function render() {
     ["Runtime", psm.sherpa_home || null, true],
     ["Ledger", ((per && per.journal) || psm.journal) || null, true],
     ["Its own page", (per && per.page) || null, true],
+    // The front's own URL is the one address a reader on the box dials to see what the endpoints accept: the
+    // door's /v1/models is the engine's, and the audio ids live only on the front.
+    ["HTTP front", (phttp && phttp.front) || null, true],
+    ["HTTP models", (phttp && phttp.models_label) || null],
   ].concat(prows.map((r) => [r.label, r.value])).concat([
     ["On disk", psm.model_mb_total
       ? `${psm.model_mb_total.toLocaleString("en-US")} MB across ${prows.length} groups` : null],
@@ -461,6 +466,22 @@ function render() {
   // lesson the Monitor's slot table learned -- a write path the checker cannot see is a check that goes blind).
   document.querySelector("[data-copy-target=litellm-yaml]").dataset.copy = yaml;
   document.querySelector("[data-copy-target=litellm-py]").dataset.copy = py;
+  // The perception layer's two HTTP blocks, and here rather than with the CLI blocks because they need `kp`: the
+  // key form is one fact with one spelling on this page. The addresses stay markers in the payload for the reason
+  // the curl blocks above spell the base out in full: an address belongs to the reader -- the origin that actually
+  // answered this page, and the front's port, which arrives from the port map -- and a page that baked in a server
+  // side address advertises a socket nobody can dial from where they are sitting.
+  const psub = (txt) => txt.split("{{BASE}}").join(apiBase)
+    .split("{{FRONT}}").join((phttp && phttp.front) || "")
+    .split("{{KEY}}").join(kp);
+  const httpAudio = psub(pcmd("http-audio"));
+  const httpLitellm = psub(pcmd("http-litellm"));
+  $("http-audio").textContent = httpAudio;
+  document.querySelector("[data-copy-target=http-audio]").dataset.copy = httpAudio;
+  text("cap-http-audio", pcap("http-audio"));
+  $("http-litellm").textContent = httpLitellm;
+  document.querySelector("[data-copy-target=http-litellm]").dataset.copy = httpLitellm;
+  text("cap-http-litellm", pcap("http-litellm"));
 
   facts($("facts-self"), [
     ["Dials upstream", s.upstream || null],

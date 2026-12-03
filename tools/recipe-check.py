@@ -315,7 +315,7 @@ def exposure(gateway_port, engine_port):
     # intra-rank sockets on 127.0.1.1 and 192.168.1.120 -- and a report that sweeps them in is a wall of noise
     # whose one real finding is impossible to see.
     ours = {str(p) for p in (gateway_port, engine_port)}
-    for name in ("WEBUI_PORT", "GATEWAY_PORT", "ENGINE_PORT", "EMBED_PORT", "RERANK_PORT"):
+    for name in ("WEBUI_PORT", "GATEWAY_PORT", "ENGINE_PORT", "EMBED_PORT", "RERANK_PORT", "PERCEPT_PORT"):
         if os.environ.get(name, "").isdigit():
             ours.add(os.environ[name])
     for name in ("R9K_WEB_PORT", "EMBED_PORT", "RERANK_PORT"):

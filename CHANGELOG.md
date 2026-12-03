@@ -1,5 +1,73 @@
 # Changelog
 
+## the perception layer gets a URL: two OpenAI audio endpoints that wake a model per request and say what that costs
+
+The layer has been reachable one way since it shipped: `TASK=asr INPUT=clip.wav bash serve/percept.sh`. That is the
+right shape for a layer that should hold nothing between files, and it is not something LiteLLM, the OpenAI SDK, or
+any other client that speaks a base URL can use. So there is an HTTP front now: `serve/percept-api.py`, started by
+`serve/percept-api.sh` (same shape as `serve/percept-watch.sh`), on the port map's new `PERCEPT` row (**:8095**,
+loopback), in `serve/sidecars.sh`'s `auto` group and stopped by `stop.sh`. `serve/gateway.py` routes
+`/v1/audio/transcriptions` and `/v1/audio/speech` to it -- exact paths, not a `/v1/audio/` prefix, so a typo like
+`/v1/audio/transcriptions-x` still gets the engine's 404 rather than a 404 from a server the client has never heard
+of. It owns no model, no cores and no state between requests: each request shells to `serve/percept.sh`
+(`TASK=asr|tts`, `INPUT`/`TEXT`/`OUT`/`OUT_TXT`/`LOG`/`JOURNAL`), which stays the one owner of the core pinning,
+the mmap-first model paths, the `MemAvailable` floor, binary resolution and the run journal. A resident model
+server would have been a second copy of that list, and a copy is what goes stale.
+
+What a reader can do that they could not before: point a proxy at the box and transcribe or synthesize, from
+another machine, without anyone logging in to run a command.
+
+```bash
+curl -s http://<box>:8080/v1/audio/transcriptions -F file=@clip.wav -F model=sensevoice   # -> {"text": "..."}
+curl -s http://<box>:8080/v1/audio/speech -H 'Content-Type: application/json' \
+     -d '{"model":"matcha-zh","input":"开放时间早上九点至下午五点。"}' --output speech.wav
+```
+
+The address in both lines is the door's, never the front's: the front binds loopback. On this box that door is
+**:8080** -- the port map and `serve/gateway.sh` both land there, and a box runs a door at all only if its
+machine-local file declares `GATEWAY_PORT` (`serve/lib/ports.sh` gives `DOOR` no repo default on purpose).
+`serve/gateway.py`'s own 18080 is a fallback for a box that declares nothing, so dial the port `GATEWAY_PORT` says,
+which is what the About page does: it prints the origin it was served from rather than a number this file typed.
+
+The ids are the launcher's own (`sensevoice` / `firered` / `aed` / `auto`, and `matcha-zh` for TTS; `whisper-1`,
+`tts-1`, `tts-1-1106` accepted as aliases and not listed by `/v1/models`, because a listing that showed both would
+make one capability look like two), and an id this front does not answer is refused with the list of the ones it
+does -- a front that quietly ran `sensevoice` for a config that said `aed` would report accuracy the box never paid
+for.
+
+**The cost, stated rather than discovered.** Nothing is resident between requests, so every request pays the model
+wake: 237 MB read for the SenseVoice row, 776 MB for the firered row, 1.2 GB for the aed one. 432.3 s of real
+speech is **81 s** on the sensevoice row (5.3× realtime) and **348 s** on the aed row; TTS is 7.2 s of speech in
+1.64 s (4.4×), out as a 22.05 kHz mono wav. There is no streaming and no partial result -- the answer is the whole
+transcript when the run ends -- so a client with a 60-second HTTP timeout gives up on a long file while the run
+continues, and the run still writes its ledger row. One `asr` run and one `tts` run at a time (asr and tts share
+cores 64-79, diarize owns 48-63); the launcher owns no lock, so a busy family queues a bounded number of requests
+and then answers **429 with `Retry-After`** rather than letting two runs halve each other's throughput.
+
+Fields the real API offers that this front cannot honour are accepted, named back in `X-R9K-Ignored` and listed by
+the front's root answer under `accepted_but_ignored` instead of being silently dropped: `voice` (one speaker:
+`matcha-icefall-zh-baker`, SID=0) and `speed` (the launcher passes no `--speed` to `sherpa-onnx-offline-tts`) on
+TTS; `language` (SenseVoice tags the language itself) and `prompt` (no decoding prompt exists in the sherpa path)
+on ASR. `response_format` is `json|text` for ASR (`verbose_json` refused -- `TASK=align` is parked, sherpa's
+aligner is GMM/MFA with no Chinese lexicon), and the VAD segment bounds are stripped in **both** of those: which
+one a caller picks changes how the text is wrapped, not what it reads, and the timestamped form stays only in the
+run's artifact. TTS takes `wav|pcm` (`mp3`/`aac` refused -- the model emits a wav and this layer owns no encoder).
+A PCM16 mono WAV goes to the launcher untouched; anything else is ffmpeg'd to 16 kHz mono, because the launcher's
+rate probe is Python's `wave` and reports "unknown" for mp3/flac/m4a -- and the ffmpeg is the front's own
+dependency, so a box without it answers a non-WAV upload with a 415 that names the format rather than a decode of
+garbage.
+
+LiteLLM, checked against its own docs on 2026-12-03: an audio-transcription deployment is registered with
+`model_info: {mode: audio_transcription}`, the curl form is `--form 'file=@…' --form 'model="…"'`, and for the
+OpenAI-SDK path `api_base` must end in `/v1`. This repo already measured the `mode` line's other half on litellm
+1.109.1 (the 2026-11-15 embedding entry): without `model_info.mode` the calls still work, but the proxy
+health-checks the deployment with a chat completion and the engine answers that the model does not exist -- and the
+audio front, which answers two audio paths and 404s everything else, is the same shape of answer to the same probe,
+so an ASR deployment without its `mode` reads as broken in the proxy while it is serving. For text-to-speech the
+docs give `model: openai/tts-1-1106` with an `api_key` and spell no `mode:` anywhere, so the TTS row says exactly
+that and invents nothing. Registration and the worked curl lines are in `serve/cpu-sidecars.md`
+("HTTP front (:8095)"), which also now carries `PERCEPT 8095` in the port-map line.
+
 ## the perception dot stops calling a 7-hour-old benchmark accident the same red as "the last thing I tried failed"
 
 Asked why the Perception card showed a red dot, the answer was one line in the page:

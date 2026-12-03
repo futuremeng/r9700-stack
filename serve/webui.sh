@@ -46,6 +46,11 @@ fi
 # inventory and guards.
 PWP=$(r9k_port PERCEPT_WATCH)
 export PERCEPT_PAGE=${PERCEPT_PAGE:-http://127.0.0.1:$PWP/monitor}
+# The same layer's HTTP front, from the same map. The About page needs it because "how do I call ASR?" now has two
+# honest answers -- the door's /v1/audio/* route for anything on the LAN, and this loopback address for anything
+# on the box -- and a page that printed neither would leave the reader to guess which port the front is on.
+PAP=$(r9k_port PERCEPT)
+export PERCEPT_API_URL=${PERCEPT_API_URL:-http://127.0.0.1:$PAP}
 # The CPU serves this page should be able to talk about, and the door that fronts them -- both from the SAME map the
 # door builds its own SIDECAR_STATE from (r9k_sidecar_state in serve/lib/ports.sh), so the Monitor cannot disagree
 # with the launcher about which socket is whose. Before this, a Monitor on this port polled /api/sidecars and

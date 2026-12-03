@@ -14,8 +14,11 @@ Each check exists because the thing it covers was wrong or nearly was:
       stopped at step two. The launcher resamples and says how; that is checked from inside the run,
       because the launcher removes its temp file on exit and "what rate the model would have seen" is only
       knowable while the process is alive.
-  (c) the perception layer publishes no port, so serve/percept-watch.py reads the run journal. A row
-      missing rt or out is a page that quietly shows "-"; the row's shape is therefore contractual here.
+  (c) nothing in the perception layer keeps a model resident to be measured, so serve/percept-watch.py reads
+      the run journal for every number it prints. A row missing rt or out is a page that quietly shows "-"; the
+      row's shape is therefore contractual here. What changed on 2026-12-03 is only liveness: the layer now has
+      a resident HTTP front (serve/percept-api.py), and the watcher probes its /health beside reading the
+      journal -- that port and that probe are pinned in tests/test_sidecars.py, not here.
   (d) CORES is a budget line of serve/cpu-sidecars.md (48-63 perception, 64-79 L2; embed 16-31 and rerank
       32-47 belong to serve/embed.sh). Two servers on one range share threads and neither gets the
       throughput its card claims, so the ranges are pinned as data, not prose.
@@ -343,8 +346,13 @@ with tempfile.TemporaryDirectory() as td:
                                                "TTS_MODEL_DIR": "$MODEL_DIR/matcha"}))
     pu = _loadlib("percept-usage.py")
     ids = [b[0] for b in pu.blocks()]
-    ck("the usage blocks are a fixed set of ids, because the About page's Copy buttons are wired one literal line each",
-       ids == ["sh-diar", "sh-asr", "sh-aed", "sh-tts", "sh-meeting", "sh-flags"], ids)
+    ck("the usage blocks are a fixed set of ids, because the About page's Copy buttons are wired one literal line "
+       "each (the two http- ones carry markers instead of an address, but each is still one literal line)",
+       ids == ["sh-diar", "sh-asr", "sh-aed", "sh-tts", "sh-meeting", "sh-flags",
+               "http-audio", "http-litellm"], ids)
+    ck("and only the http blocks carry markers: a shell recipe with a {{MARKER}} in it would paste as braces",
+       all(("{{" in cmd) == (i.startswith("http-")) for i, _cap, cmd in pu.blocks()),
+       [i for i, cmd in ((i, c) for i, _cap, c in pu.blocks()) if ("{{" in cmd) != i.startswith("http-")])
     meet = [c for i, _cap, c in pu.blocks() if i == "sh-meeting"][0]
     ck("the meeting block is built from the same constants the Chinese recipe sentence is",
        pu.ASR_AUTO.MEETING_DIAR_EXTRA in meet and pu.ASR_AUTO.MEETING_ASR_ENGINE in meet, meet[:160])

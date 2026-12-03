@@ -3,15 +3,17 @@
 # what is up. It is the DEFAULT: setup.py runs it after a launch answers /health, and a hand-started launch
 # gets the same line printed at the end of its own output.
 #
-#   bash serve/sidecars.sh                 # bring the group up (embed, rerank, their pages, the perception page)
+#   bash serve/sidecars.sh                 # bring the group up (embed, rerank, their pages, the perception page
+#                                          # and the perception layer's HTTP front)
 #   bash serve/sidecars.sh STATUS          # the map, the guards, and what is actually running
 #   STOP=1 bash serve/sidecars.sh          # the group down, through each launcher's own STOP=1
 #   DRY=1  bash serve/sidecars.sh          # the plan with every guard evaluated; start nothing, fetch nothing
 #
 # Knobs:
-#   SIDECARS=auto | off | <comma list>     the group. auto = embed,rerank,embed-watch,rerank-watch,percept-watch
-#                                          plus monitor when the door's PAGES names the MONITOR port. Names:
-#                                          embed rerank embed-watch rerank-watch percept-watch monitor
+#   SIDECARS=auto | off | <comma list>     the group. auto = embed,rerank,embed-watch,rerank-watch,
+#                                          percept-watch,percept-api plus monitor when the door's PAGES names
+#                                          the MONITOR port. Names:
+#                                          embed rerank embed-watch rerank-watch percept-watch percept-api monitor
 #   SIDECARS_FETCH=0                       a missing GGUF is a SKIP with the exact fetch line, not a 640 MB
 #                                          download started by something nobody asked for (embed.sh itself
 #                                          still fetches when YOU run it; this file is the unattended path)
@@ -65,7 +67,7 @@ ENGINE_URL=http://127.0.0.1:$(r9k_port ENGINE)
 _resolve_group() {
   local g=$SIDECARS
   if [ -z "$g" ] || [ "$g" = auto ]; then
-    g=embed,rerank,embed-watch,rerank-watch,percept-watch
+    g=embed,rerank,embed-watch,rerank-watch,percept-watch,percept-api
     # The standalone Monitor page is only part of the group when something points the door at it. With
     # WEBUI=same the pages live inside the serve; a PAGES of http://127.0.0.1:8181 is a promise that the
     # page OUTLIVES the engine (native.env's reason for it, notes/launch-methodology.md §5), and a promise
@@ -225,18 +227,34 @@ for c in $GROUP; do
              if out=$(PERCEPT_WATCH_PORT=$p bash serve/percept-watch.sh 2>&1); then
                row "$c" ":$p" "-" "$(printf '%s' "$out" | grep -m1 'monitor up:' || printf '%s' "$out" | tail -1)"
              else row "$c" ":$p" "-" "FAILED: $(printf '%s' "$out" | tail -1)"; ok=0; fi ;;
+    percept-api) p=$(r9k_port PERCEPT)
+             if up_pid "percept-api.py --port $p"; then row "$c" ":$p" "-" "already up (HTTP front for serve/percept.sh)"; continue; fi
+             # The one resident piece of a layer that is otherwise CLI-shaped, and it is in the group because a
+             # URL-speaking client (LiteLLM, the OpenAI SDK) has no other way to reach it. It owns no model and no
+             # cores -- a request shells to serve/percept.sh, which is where the guards live -- so the group can
+             # bring it up even on a box whose weights are not fetched yet: it answers /health and /v1/models, and
+             # refuses per request with what is missing. That is the honest state; no row would be the lie.
+             if [ "${DRY:-0}" = 1 ]; then
+               why=$(skip_reason diarize)
+               row "$c" ":$p" "-" "would start (HTTP front: POST /v1/audio/transcriptions, POST /v1/audio/speech)$([ -n "$why" ] && echo " -- the layer behind it: $why")"
+               continue
+             fi
+             if out=$(PERCEPT_PORT=$p bash serve/percept-api.sh 2>&1); then
+               row "$c" ":$p" "-" "$(printf '%s' "$out" | grep -m1 'HTTP front up:' || printf '%s' "$out" | tail -1)"
+             else row "$c" ":$p" "-" "FAILED: $(printf '%s' "$out" | tail -1)"; ok=0; fi ;;
     monitor) p=$(r9k_port MONITOR)
              if up_pid "webui.py --port $p"; then row "$c" ":$p" "-" "already up (the door serves /monitor through it)"; continue; fi
              if [ "${DRY:-0}" = 1 ]; then row "$c" ":$p" "-" "would start (the page the door serves: PAGES=${PAGES:-unset})"; continue; fi
              if out=$(PORT=$(r9k_port ENGINE) WEBUI_PORT=$p bash serve/webui.sh 2>&1); then
                row "$c" ":$p" "-" "$(printf '%s' "$out" | grep -m1 'monitor:' || printf '%s' "$out" | tail -1)"
              else row "$c" ":$p" "-" "FAILED: $(printf '%s' "$out" | tail -1)"; ok=0; fi ;;
-    *) echo "  unknown component: $c (SIDECARS takes: embed rerank embed-watch rerank-watch percept-watch monitor)" >&2; ok=0 ;;
+    *) echo "  unknown component: $c (SIDECARS takes: embed rerank embed-watch rerank-watch percept-watch percept-api monitor)" >&2; ok=0 ;;
   esac
 done
 
 # The perception layer itself is never a resident row: it is CLI-shaped (serve/percept.sh runs a sherpa binary
-# per file), so the honest line says how to ask for it and what is missing.
+# per file), so the honest line says how to ask for it and what is missing. Its HTTP front IS resident, and it is
+# the row above; diarize and align are still CLI-only, so this line stays even on a box with the front up.
 if [ "$STATUS" = 1 ] || [ "${DRY:-0}" = 1 ]; then
   why=$(skip_reason diarize)
   line diarize "-" "$(_range_of diarize)" "$([ -n "$why" ] && echo "$why" || echo 'ready: TASK=diarize INPUT=file bash serve/percept.sh')"
@@ -251,6 +269,7 @@ if [ "${STOP:-0}" = 1 ]; then
     embed-watch)  env STOP=1 WATCH_OF=embed bash serve/embed-watch.sh ;;
     rerank-watch) env STOP=1 WATCH_OF=rerank bash serve/embed-watch.sh ;;
     percept-watch) env STOP=1 PERCEPT_WATCH_PORT=$(r9k_port PERCEPT_WATCH) bash serve/percept-watch.sh ;;
+    percept-api) env STOP=1 PERCEPT_PORT=$(r9k_port PERCEPT) bash serve/percept-api.sh ;;
     monitor)      env STOP=1 WEBUI_PORT=$(r9k_port MONITOR) bash serve/webui.sh ;;
   esac; done
   printf '{"at": %s, "map": "%s", "stopped": "%s"}\n' "$(date +%s)" \
@@ -266,10 +285,15 @@ if [ "$STATUS" = 1 ]; then
   for w in "embed-watch:embed-watch.py --port $(r9k_port EMBED_WATCH)" \
            "rerank-watch:embed-watch.py --port $(r9k_port RERANK_WATCH)" \
            "percept-watch:percept-watch.py --port $(r9k_port PERCEPT_WATCH)" \
+           "percept-api:percept-api.py --port $(r9k_port PERCEPT)" \
            "monitor:webui.py --port $(r9k_port MONITOR)"; do
     n=${w%%:*}; pat=${w#*:}
     line "$n" ":${pat##* }" "-" "$(count "$pat") instance(s)"
   done
+  # ... and the one piece of that layer that IS resident: the HTTP front, which owns a port and no model. It is
+  # here rather than only in the list above because "is ASR up?" has two honest answers on this box -- the front
+  # answers /health whatever the weights do, and a run only works when serve/percept.sh's own guards pass.
+  echo "  resident front: serve/percept-api.py on :$(r9k_port PERCEPT) -- POST /v1/audio/transcriptions, POST /v1/audio/speech (the door routes both)"
   # The L2 tasks are on demand: nothing is resident between runs, so "is it up?" is the wrong question --
   # the right one is "could it run, on which cores, and how fast did it last go". Their models are mmap'd
   # per run and the budget row in serve/cpu-sidecars.md is paid only while a file is being processed, so

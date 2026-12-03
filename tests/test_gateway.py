@@ -17,10 +17,10 @@ nonzero exit. So this file tests framing, not features:
       would have refused and names the paths; enforce mode 401s them, accepts the right Bearer token and rejects a
       wrong one, and never reports the key itself -- only its length and where it was read from.
   (1) routing, including the /api/sidecars the gateway answers itself, and a path that merely STARTS with a
-      routed prefix (/v1/embeddings-x) taking the default instead -- plus the paths it refuses to route at all:
-      the engine's control plane (/sleep, /reset_prefix_cache, /collective_rpc, /update_weights, ...), which
-      vLLM's --api-key does not guard and which therefore may not be reachable through a door that answers on
-      a LAN interface. GATEWAY_ADMIN=1 forwards them, loopback only.
+      routed prefix (/v1/embeddings-x, /v1/audio/transcriptions-x) taking the default instead -- plus the paths it
+      refuses to route at all: the engine's control plane (/sleep, /reset_prefix_cache, /collective_rpc,
+      /update_weights, ...), which vLLM's --api-key does not guard and which therefore may not be reachable
+      through a door that answers on a LAN interface. GATEWAY_ADMIN=1 forwards them, loopback only.
   (2) a large body arriving byte-identical. A 60 KB chat request through the gateway: the upstream's copy must
       match by length and digest.
   (3) `Expect: 100-continue`. read_headers() used to loop until the bytes it had collected ended in \\r\\n\\r\\n,
@@ -75,7 +75,9 @@ def free_port():
 
 
 # -- fake upstreams -------------------------------------------------------------------------------------
-# One server, three roles: it answers with what it received, so the body checks need no fixture.
+# One server, one shape: it answers with what it received, so the body checks need no fixture. `upstream()` adds
+# its own role to this table -- a role listed here and nowhere else is a fourth upstream that dies in the thread
+# the first time the door routes anything to it (which is exactly how the audio front arrived here).
 LOG = {"engine": [], "embed": [], "rerank": []}
 STATE_HITS = {"n": 0}
 # What the fake engine says about itself. Mutable from the checks, because the gate's decision variable is the
@@ -128,6 +130,7 @@ def _read_request(c, on_headers=None):
 
 
 def upstream(role, port, slow_stream=False):
+    LOG.setdefault(role, [])
     srv = socket.socket()
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", port))
@@ -256,12 +259,14 @@ def http(port, path, method="GET", body=None, headers=None, timeout=10):
 # -- bring it up ---------------------------------------------------------------------------------------
 random.seed(os.getpid())
 ENG, EMB, RER = (free_port() for _ in range(3))
+PER = free_port()
 STA, GW = free_port(), free_port()
 SLOW = free_port()
 upstream("engine", ENG)
 upstream("engine", SLOW, slow_stream=True)
 upstream("embed", EMB)
 upstream("rerank", RER)
+upstream("percept", PER)
 state_server(STA)
 
 env = {**os.environ, "GATEWAY_PORT": str(GW), "GATEWAY_BIND": "127.0.0.1",
@@ -270,6 +275,9 @@ env = {**os.environ, "GATEWAY_PORT": str(GW), "GATEWAY_BIND": "127.0.0.1",
        # pages really go to a different upstream than the chat path does.
        "ENGINE": f"http://127.0.0.1:{SLOW}", "EMBED": f"http://127.0.0.1:{EMB}",
        "RERANK": f"http://127.0.0.1:{RER}", "PAGES": f"http://127.0.0.1:{ENG}",
+       # the perception layer's HTTP front: a fourth upstream, because the two OpenAI audio paths are the door's
+       # route to a process that is neither the engine nor one of the two 0.6B llama.cpp serves
+       "PERCEPT": f"http://127.0.0.1:{PER}",
        "SIDECAR_STATE": f"/v1/embeddings=http://127.0.0.1:{STA}/state.json,embed=http://127.0.0.1:{STA}/state.json",
        # no caching in the main run, so the checks below really do drive watcher fetches; the cache gets its own
        # gateway a few lines further down, with its own port
@@ -303,6 +311,21 @@ try:
     ck("/monitor goes to the pages upstream (the engine's plugin)", json.loads(b)["path"] == "/monitor", b[:80])
     st, b = http(GW, "/v1/embeddings-x", "POST", "{}")
     ck("a path that merely starts with a routed prefix is not captured by it",
+       json.loads(b)["role"] == "engine", b[:80])
+    # The audio pair, routed exactly, with the path handed on unchanged -- which is what lets the front answer
+    # /v1/audio/* by its own name instead of having the door rewrite it into something the front does not know.
+    # The 404 rule matters more here than anywhere else on this port: the About page tells a reader to point a
+    # LiteLLM config at this door, and a config with a typo must meet the engine's 404, which at least names a
+    # server that exists, not a fourth server the reader has never heard of.
+    for p in ("/v1/audio/transcriptions", "/v1/audio/speech"):
+        st, b = http(GW, p, "POST", '{}')
+        d = json.loads(b)
+        ck(f"{p} reaches the perception front, at its own path", d["role"] == "percept" and d["path"] == p, b[:80])
+    st, b = http(GW, "/v1/audio/transcriptions-x", "POST", "{}")
+    ck("/v1/audio/transcriptions-x is not captured by an /v1/audio/ prefix: the engine answers it",
+       json.loads(b)["role"] == "engine", b[:80])
+    st, b = http(GW, "/v1/models")
+    ck("the door's /v1/models stays the engine's, so the page may say the audio ids live only on the front",
        json.loads(b)["role"] == "engine", b[:80])
     st, b = http(GW, "/api/sidecars")
     d = json.loads(b)

@@ -40,12 +40,17 @@ r9k_port_check >/dev/null || r9k_port_refuse "serve/gateway.sh --port $GATEWAY_P
 ENGINE_PORT=$(r9k_port ENGINE)              # the map's answer, not this file's guess
 EMBED_PORT=$(r9k_port EMBED)
 RERANK_PORT=$(r9k_port RERANK)
+PERCEPT_PORT=$(r9k_port PERCEPT)
 WATCH_PORT=$(r9k_port EMBED_WATCH)
 RERANK_WATCH_PORT=$(r9k_port RERANK_WATCH)
 PERCEPT_WATCH_PORT=$(r9k_port PERCEPT_WATCH)
 ENGINE=${ENGINE:-http://127.0.0.1:$ENGINE_PORT}
 EMBED=${EMBED:-http://127.0.0.1:$EMBED_PORT}
 RERANK=${RERANK:-http://127.0.0.1:$RERANK_PORT}
+# The perception layer's HTTP front, from the same map. The two OpenAI audio paths are the only way a client that
+# speaks a URL reaches this layer, and this box's LiteLLM hosts are on the LAN, so the door is the address they
+# get given -- the front itself stays loopback.
+PERCEPT=${PERCEPT:-http://127.0.0.1:$PERCEPT_PORT}
 PAGES=${PAGES:-$ENGINE}                     # or the webui sidecar (http://127.0.0.1:8081) for a page that
                                            # survives the engine dying -- see notes/launch-methodology.md §5
 # name=url pairs. The name IS the route the serve answers on (/v1/embeddings=..., /v1/rerank=...), so the
@@ -94,7 +99,7 @@ if [ "${STOP:-0}" = 1 ]; then
 fi
 
 ARGS=()
-[ "${DRY:-0}" = 1 ] && { echo "launch: GATEWAY_PORT=$GATEWAY_PORT GATEWAY_BIND=$BIND ENGINE=$ENGINE EMBED=$EMBED RERANK=$RERANK PAGES=$PAGES${GATEDESC:+ gate:$GATEDESC} $PYTHON $HOME/r9700-stack/serve/gateway.py  (log: $LOG)"; exit 0; }
+[ "${DRY:-0}" = 1 ] && { echo "launch: GATEWAY_PORT=$GATEWAY_PORT GATEWAY_BIND=$BIND ENGINE=$ENGINE EMBED=$EMBED RERANK=$RERANK PERCEPT=$PERCEPT PAGES=$PAGES${GATEDESC:+ gate:$GATEDESC} $PYTHON $HOME/r9700-stack/serve/gateway.py  (log: $LOG)"; exit 0; }
 
 # bind first, then health: an engine that still owns this port answers /health on it, so a /health-only check
 # would congratulate a process that never bound (the exact mistake serve/embed.sh learned on 2026-11-15).
@@ -105,13 +110,15 @@ if ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":$GATEWAY_PORT\$"; then
   exit 1
 fi
 
-echo "launch: GATEWAY_PORT=$GATEWAY_PORT GATEWAY_BIND=$BIND ENGINE=$ENGINE EMBED=$EMBED RERANK=$RERANK PAGES=$PAGES${GATEDESC:+ gate:$GATEDESC} $PYTHON serve/gateway.py  (log: $LOG)"
+echo "launch: GATEWAY_PORT=$GATEWAY_PORT GATEWAY_BIND=$BIND ENGINE=$ENGINE EMBED=$EMBED RERANK=$RERANK PERCEPT=$PERCEPT PAGES=$PAGES${GATEDESC:+ gate:$GATEDESC} $PYTHON serve/gateway.py  (log: $LOG)"
 if [ "${FORE:-0}" = 1 ]; then
   exec env GATEWAY_PORT="$GATEWAY_PORT" GATEWAY_BIND="$BIND" ENGINE="$ENGINE" EMBED="$EMBED" RERANK="$RERANK" \
+      PERCEPT="$PERCEPT" \
       PAGES="$PAGES" SIDECAR_STATE="$SIDECAR_STATE" ${GATEENV[@]+"${GATEENV[@]}"} \
       "$PYTHON" "$HOME/r9700-stack/serve/gateway.py"
 fi
 nohup env GATEWAY_PORT="$GATEWAY_PORT" GATEWAY_BIND="$BIND" ENGINE="$ENGINE" EMBED="$EMBED" RERANK="$RERANK" \
+    PERCEPT="$PERCEPT" \
     PAGES="$PAGES" SIDECAR_STATE="$SIDECAR_STATE" ${GATEENV[@]+"${GATEENV[@]}"} \
     "$PYTHON" "$HOME/r9700-stack/serve/gateway.py" >>"$LOG" 2>&1 &
 PID=$!

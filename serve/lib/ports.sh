@@ -35,6 +35,8 @@
 #   RERANK        8092  serve/embed.sh TASK=rerank
 #   RERANK_WATCH  +1    serve/embed-watch.sh   :8093
 #   PERCEPT_WATCH 8094  serve/percept-watch.sh journal-driven; the CLI sidecars it reports bind no port
+#   PERCEPT       8095  serve/percept-api.sh   the perception layer's HTTP front: /v1/audio/transcriptions
+#                                              and /v1/audio/speech, each request shelled to serve/percept.sh
 #
 # The two rules that keep the map true:
 #   (1) a derived default is derived at read time, so moving ENGINE to 8180 moves MONITOR to 8181 without a
@@ -45,7 +47,7 @@
 #       "which of my three places set this port" is the question that made this file necessary.
 
 # The names, in the order the table above reads. Anything iterating the map uses this list.
-R9K_PORT_NAMES="DOOR ENGINE MONITOR EMBED EMBED_WATCH RERANK RERANK_WATCH PERCEPT_WATCH"
+R9K_PORT_NAMES="DOOR ENGINE MONITOR EMBED EMBED_WATCH RERANK RERANK_WATCH PERCEPT_WATCH PERCEPT"
 
 # The knob a caller (or the machine-local file) may type for a name, most specific first. In ONE place so a
 # launcher's `${X:-}` line, setup.py's `NAME=` regex and this map are reading the same fact.
@@ -59,6 +61,7 @@ r9k_knobs() {
     RERANK)        echo "RERANK_PORT" ;;
     RERANK_WATCH)  echo "RERANK_WATCH_PORT" ;;
     PERCEPT_WATCH) echo "PERCEPT_WATCH_PORT WATCH_PORT" ;;
+    PERCEPT)       echo "PERCEPT_PORT" ;;
     *) echo "" ;;
   esac
 }
@@ -109,6 +112,7 @@ _r9k_default() {
     RERANK)        echo 8092 ;;
     RERANK_WATCH)  local e; e=$(_r9k_resolved RERANK); [ -n "$e" ] && echo $((e + 1)) || echo "" ;;
     PERCEPT_WATCH) echo 8094 ;;
+    PERCEPT)       echo 8095 ;;
     *) echo "" ;;
   esac
 }

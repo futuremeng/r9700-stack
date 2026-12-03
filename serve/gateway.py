@@ -18,6 +18,8 @@ not notice this exists):
 
     /v1/embeddings                         -> EMBED   (llama-server, :8090)
     /v1/rerank /rerank /reranking          -> RERANK  (llama-server, :8092)
+    /v1/audio/transcriptions /v1/audio/speech -> PERCEPT (serve/percept-api.py, :8095: the ASR and TTS fronts;
+             the layer behind them is still CLI-shaped and runs one family at a time)
     /monitor /about /web/* /api/* /favicon -> PAGES   (default the engine's own plugin pages)
     /api/sidecars                          -> this file: the embed-watch pages' state, for one Monitor page
     /api/gate                              -> this file: the admission gate's own state (see "the gate" below)
@@ -63,7 +65,7 @@ boundary that matters is the one the LiteLLM hosts cross, and that is what this 
 watcher (serve/embed-watch.py). Each sidecar's /health stays internal; the gateway's /health answers for the
 engine, which is what setup.py's watcher and every client already poll.
 
-Knobs (all env): GATEWAY_PORT (18080), GATEWAY_BIND (127.0.0.1), ENGINE, EMBED, RERANK,
+Knobs (all env): GATEWAY_PORT (18080), GATEWAY_BIND (127.0.0.1), ENGINE, EMBED, RERANK, PERCEPT,
 PAGES (default ENGINE; point it at the webui sidecar http://127.0.0.1:8081 for a page that survives the
 engine dying), SIDECAR_STATE (comma-separated embed-watch state URLs, e.g.
 http://127.0.0.1:8091/state.json,http://127.0.0.1:8093/state.json), and the gate's own GATE_* set below.
@@ -203,6 +205,9 @@ import urllib.request
 ENGINE = os.environ.get("ENGINE", "http://127.0.0.1:8080")
 EMBED = os.environ.get("EMBED", "http://127.0.0.1:8090")
 RERANK = os.environ.get("RERANK", "http://127.0.0.1:8092")
+# The perception layer's HTTP front (serve/percept-api.py). It is the door's route for the two OpenAI audio
+# paths; the layer itself stays CLI-shaped behind it (serve/percept.sh runs the model per request).
+PERCEPT = os.environ.get("PERCEPT", "http://127.0.0.1:8095")
 PAGES = os.environ.get("PAGES", ENGINE)
 SIDECAR_STATE = [s.strip() for s in os.environ.get("SIDECAR_STATE", "").split(",") if s.strip()]
 BIND = os.environ.get("GATEWAY_BIND", "127.0.0.1")
@@ -219,7 +224,11 @@ CHUNK = 64 * 1024
 # this time on a path the gateway should never have claimed. So API paths match EXACTLY (query string
 # stripped); only the two namespaces the pages own match as prefixes.
 EXACT = {"/v1/embeddings": EMBED, "/v1/embeddings/": EMBED, "/v1/rerank": RERANK, "/rerank": RERANK,
-         "/reranking": RERANK, "/monitor": PAGES, "/about": PAGES, "/favicon.svg": PAGES}
+         "/reranking": RERANK, "/monitor": PAGES, "/about": PAGES, "/favicon.svg": PAGES,
+         # Exact again, and deliberately not "/v1/audio/": the audio front answers two paths, and a client that
+         # typos /v1/audio/transcriptions-x should get the engine's 404 (which at least names a server that
+         # exists) rather than this front's -- the /v1/embeddings-x lesson, one row per route.
+         "/v1/audio/transcriptions": PERCEPT, "/v1/audio/speech": PERCEPT}
 PREFIX = (("/web/", PAGES), ("/api/", PAGES))
 
 # The engine's control plane, spelled as the installed wheel spells it. These change engine state or run code
@@ -1143,6 +1152,7 @@ async def main():
     # front door is actually configured to do stayed invisible in the log while its tracebacks (stderr, line
     # buffered) filled the file. The gate's thresholds belong in the log for the same reason the launch line does.
     print(f"gateway: http://{BIND}:{PORT}/  engine={ENGINE} embed={EMBED} rerank={RERANK} pages={PAGES} "
+          f"percept={PERCEPT} "
           f"sidecars={len(SIDECAR_STATE)}  control-plane={'loopback only' if ADMIN_ON else 'not forwarded'} "
           f"({len(ADMIN)} paths)", flush=True)
     kmode = "loopback keyed too" if KEY_LOCAL else "loopback exempt: bench/, tools/ and the sidecar ride it"
