@@ -1309,7 +1309,8 @@ document.addEventListener("keydown", (e) => {
 // Which cards exist, written out rather than derived from the payload: a card the page builds from a JSON
 // field is a card whose slots no static check can see, and "every slot in the markup is written"
 // (tests/test_webui.py) is exactly the check that would go blind. A third serve on the box shows up in
-// /api/sidecars but not here -- adding it means adding a row here and a card in monitor.html.
+// /api/sidecars but not here -- adding it means adding a row here and a one-line card in monitor.html
+// (one card = one line since 2026-12-03; the seven ids per row are that line's seven parts).
 const SIDECAR_CARDS = [
   ["embed-card", "embed-dot", "embed-name", "embed-rate",
    "embed-args", "embed-slots", "embed-mem"],
@@ -1374,6 +1375,10 @@ async function paintSidecars() {
                 + `${isnum(r.deferred) ? dnum(r.deferred, 1) : "\u2014"}`,
          "busy slots and requests deferred per second (llama.cpp runs 4 slots by default; past that, concurrency "
          + "buys nothing -- raise --parallel instead of the client count)");
+    // `embed_rss_kb` on BOTH cards is not a copy-paste: the rerank watcher IS this same script started with
+    // WATCH_OF=rerank (serve/sidecars.sh), and that sets PGREP to `llama-server.*--port <its own port>`
+    // (serve/embed-watch.py), so every entry's host block is that serve's own RSS. The key is named after the
+    // script that reads /proc, not after the serve it was read for.
     slot(mem, `rss ${isnum(h.embed_rss_kb) ? dnum(h.embed_rss_kb / 1048576, 2) : "\u2014"} \u00b7 host `
               + `${isnum(h.committed_as_kb) ? dnum(h.committed_as_kb / 1048576, 1) : "\u2014"}`,
          "this serve's RSS (weights touched + its KV pool) and the host's Committed_AS: the GGUF maps clean and "
@@ -1390,8 +1395,11 @@ async function paintSidecars() {
 }
 
 // -- the perception layer (diarize / asr / tts) ----------------------------------------------------------------
-// On demand, so it owns no port to poll: these numbers come from the run ledger, aggregated by
-// serve/lib/percept-stats.py and carried on /api/status (the payload this page already polls). Three facts the
+// Nothing is resident between requests, so these numbers come from the run ledger, aggregated by
+// serve/lib/percept-stats.py and carried on /api/status (the payload this page already polls). One thing changed
+// when the HTTP front arrived (serve/percept-api.py): the layer does have a socket now, and serve/percept-watch.py
+// probes its /health -- but that probe is a yes/no about a process, not a number, and every figure on this card is
+// still the ledger's. Three facts the
 // card exists to keep visible, each measured rather than assumed: which ASR profile answered (the profiles
 // differ by 7-25 CER points per accent group), how often ASR_ENGINE=auto paid for a SECOND decode (measured to
 // fire on everything this box feeds it, so the counter is a cost readout, not a feature), and which way the VAD
@@ -1437,7 +1445,8 @@ function paintPerception(per) {
   // two processes, two import times: the honest answer there is "this payload cannot tell me how recent it is".
   $("percept-dot").title = `ledger state: ${st}` + (per.state_why ? ` -- ${per.state_why}`
                           : stKnown ? "" : " -- conservative reading: this payload reports no ledger state")
-                          + " (the run ledger, not a service port: this layer is on demand)";
+                          + " (what this dot reads is the ledger; the HTTP front's /health is the watcher's"
+                          + " own liveness probe, and it answers nothing about runs)";
   slot("percept-last",
        `${last.task || "never run here"} \u00b7 ${isnum(last.audio_s) ? dnum(last.audio_s, 1) : "\u2014"} s audio`
        + ` / ${isnum(last.wall_s) ? dnum(last.wall_s, 1) : "\u2014"} s wall`,

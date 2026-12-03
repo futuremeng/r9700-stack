@@ -184,31 +184,39 @@ sidecar has only been up a few minutes - the label says what was averaged.">1 h<
        itself -- with a line in the band saying why, rather than a row that simply is not there. Since 2026-12-01
        the webui sidecar answers it too (serve/webui.py, through serve/lib/fleet.py, the same read the door uses):
        a Monitor opened on this port used to take a 404 from /api/sidecars and /api/gate on every tick and hide the
-       band on the one machine where those serves are running. -->
+       band on the one machine where those serves are running. Since 2026-12-03 each sidecar is ONE LINE rather
+       than a card-shaped box: the content-sized row gave the two serves 661 px each at a 1400 px viewport and
+       about two thirds of every track held nothing, so the row is one column and a card lays its five parts on one
+       shared baseline (serve/web/monitor.css owns the parts' columns; the ids below are what the ladder rides on).
+       -->
   <section class="grid grid--4 sidecars scr-now" id="sidecars" hidden>
 
     <div class="card" id="embed-card">
       <div class="label"><span class="dot" id="embed-dot"></span><span id="embed-name">Embed</span> · CPU</div>
       <div class="value" id="embed-rate">—<span class="unit">tok/s</span></div>
-      <div class="small slot slot--lead" id="embed-args">—</div>
+      <div class="small slot" id="embed-args">—</div>
       <div class="small slot" id="embed-slots">—</div>
       <div class="small slot" id="embed-mem">—</div>
     </div>
     <div class="card" id="rerank-card">
       <div class="label"><span class="dot" id="rerank-dot"></span><span id="rerank-name">Rerank</span> · CPU</div>
       <div class="value" id="rerank-rate">—<span class="unit">tok/s</span></div>
-      <div class="small slot slot--lead" id="rerank-args">—</div>
+      <div class="small slot" id="rerank-args">—</div>
       <div class="small slot" id="rerank-slots">—</div>
       <div class="small slot" id="rerank-mem">—</div>
     </div>
   </section>
-  <!-- NOT inside the section above: it is a grid child, and a grid child changes how many columns auto-fit creates.
-       Measured with it inside: the row's tracks went 661/661 (two cards, two collapsed) to 323.5 x4 with two cards
-       filled and two empty -- the explanation itself opened the hole it was describing. -->
+  <!-- NOT inside the section above: it is a note ABOUT the row, not a line IN it. It got pushed out when the row
+       was auto-fit tracks and a grid child literally changed the column count (measured then: 661/661 became
+       323.5 x4 with two cards filled and two empty -- the explanation opened the hole it was describing). With
+       one track per line that hazard is gone but the placement is not arbitrary: a grid child would take a line
+       among the sidecars, and test_webui.py pins it outside. -->
   <div class="small" id="sidecars-extra" hidden></div>
 
-  <!-- The perception layer (diarize / asr / tts) is on demand: nothing resident between files, so there is no
-       port to poll and its live numbers ARE its run ledger. It rides /api/status -- the payload this page already
+  <!-- The perception layer (diarize / asr / tts) holds no model between files, so its live numbers ARE its run
+       ledger. One thing changed on 2026-12-03: the layer has a resident socket now -- the HTTP front
+       (serve/percept-api.py, the port map's PERCEPT row), and serve/percept-watch.py probes its /health. That
+       probe is liveness for the front, not a number for this card: nothing here is read off that socket. It rides /api/status -- the payload this page already
        polls -- rather than a new endpoint, and it keeps answering when the engine itself is unreachable, because
        the CPU layer does not depend on the GPU one. The card exists because three measured facts were otherwise
        invisible here: which ASR profile answered, how often ASR_ENGINE=auto paid for a second decode, and which

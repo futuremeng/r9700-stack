@@ -1,5 +1,37 @@
 # Changelog
 
+## the Monitor's CPU sidecar row becomes one line per sidecar
+
+The two CPU serves sat on the first screen as two cards in a content-sized row, and the row's own CSS comment
+recorded what that measured: two tracks of **661/661 px** at a 1400 px viewport -- each card about two thirds
+air (`tests/measure-monitor.mjs` Q4 called it "a hole inside the card" when it was 4-up, and auto-fit shrunk
+the hole without closing it). The operator's word was to put the sidecars on one line each. That is what the row
+is now: one column, and each card a flex row on one shared baseline --
+
+```
+● /v1/embeddings · CPU   1,112 tok/s   · -t 15 · -c 8192   · busy 0.0 · def 0.0   · rss 1.54 · host 85.3
+● /v1/rerank · CPU       1,014 tok/s   · -t 16 · -c 4096   · busy 1.0 · def 0.0   · rss 1.12 · host 85.3
+```
+
+The five parts ride on fixed flex bases (name 216 px, rate 120 px, each slot 148 px, the last growing to the
+right edge) so the two lines form a ladder the eye can read across, and -- the page's own rule for number lines
+-- a number that changes width moves nothing around it. The middle dot between the parts is printed in CSS
+(`\00b7`), not typed into the markup. Past a part's base it ellipsizes and the full text rides in its title, like
+every slot elsewhere on the page; below the 980 px breakpoint the parts wrap onto a second line rather than
+ellipsize a whole measurement away. Nothing about what the row says changed: same watcher numbers, same
+per-entry hiding rule (a box running one serve hides the other's line), same "not drawn here" note outside the
+section, same ids -- which is why the JS is untouched apart from one comment, and the change is CSS plus one
+class removed from two elements.
+
+Honesty about the geometry: puppeteer is not installed on this machine, so the AFTER widths above are CSS
+arithmetic (bases + gaps inside a 1294 px line), not a re-measurement; the 661/661 before is the file's own
+recorded browser measurement. `tests/test_webui.py` pins the new shape in source -- one column, baseline flex
+row, middle-dot separator, no `slot--lead` border cut through the line -- and its hole rule now names the two
+honest shapes for a short row: tracks sized by contents (auto-fit) or one line per item (one column). The
+render harness gained a per-entry sidecar check in the gate row's style: the line is FILLED while
+`/api/sidecars` answers for that sidecar, HIDDEN while it does not, and no part of a visible line holds a
+placeholder the page never wrote.
+
 ## the perception layer gets a URL: two OpenAI audio endpoints that wake a model per request and say what that costs
 
 The layer has been reachable one way since it shipped: `TASK=asr INPUT=clip.wav bash serve/percept.sh`. That is the

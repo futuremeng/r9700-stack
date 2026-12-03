@@ -87,6 +87,8 @@ const store = () => { const m = new Map(); return { getItem: (k) => (m.has(k) ? 
 
 let LAST_STATUS = null;
 let LAST_GATE = null;                         // the gate payload the PAGE was fed, same reason as LAST_STATUS
+let LAST_SIDECARS = null;                     // the sidecar list the PAGE was fed: a line is checked against the
+                                              // entry that painted it, never against a second fetch
 let LAST_REQUESTS = null;                     // the list the PAGE was fed: rendered rows are compared against the
                                               // payload that produced them, never against a second fetch
 const ctx = {
@@ -111,6 +113,12 @@ const ctx = {
       if (String(u).split("?")[0] === "/api/gate") {
         try { LAST_GATE = await r.clone().json(); } catch (e) { /* ditto */ }
       }
+      if (String(u).split("?")[0] === "/api/sidecars") {
+        // The LIST only, like /api/requests: only a payload with the array can paint a line, and anything else
+        // (an error body on a port that answers no such route) must leave LAST_SIDECARS at the last real answer.
+        try { const j = await r.clone().json(); if (Array.isArray(j?.sidecars)) LAST_SIDECARS = j; }
+        catch (e) { /* ditto */ }
+      }
       if (String(u).split("?")[0] === "/api/requests") {
         // The LIST only. The same path answers `/api/requests?id=...` with ONE request, and overwriting the list
         // with a detail payload is what made the row checks below match nothing and look like a broken page.
@@ -125,6 +133,7 @@ const ctx = {
                : p === "/api/gate" ? (FIX.gate ?? null) : null;
     if (p === "/api/status") LAST_STATUS = body;                  // the harness reads the same payload
     if (p === "/api/gate") LAST_GATE = body;
+    if (p === "/api/sidecars" && Array.isArray(body?.sidecars)) LAST_SIDECARS = body;
     if (p === "/api/requests" && Array.isArray(body?.requests)) LAST_REQUESTS = body;
     if (body === null) return { ok: false, status: 404, json: async () => ({ error: "not in fixture" }) };
     return { ok: true, status: 200, json: async () => body };
@@ -747,6 +756,50 @@ if (t("trend-note") !== fastNote) {
   console.log("BAD  pressing the 90 s trend button did not restore the fast ring"); process.exitCode = 1;
 }
 console.log(`  caption slots now: ${t("gen-note1")} | ${t("gen-note2")}`);
+
+// -- the CPU sidecar line (serve/gateway.py's GET /api/sidecars) ---------------------------------
+// Since 2026-12-03 the row is ONE LINE per sidecar instead of two content-sized cards (serve/web/monitor.css), so
+// this prints each line's five parts the way the card now shows them: name, rate, args, slots, memory. The rules
+// it enforces are the gate row's below, applied PER ENTRY: a line is FILLED while /api/sidecars answers for that
+// sidecar, and HIDDEN -- never an em-dash line -- while it does not. The per-entry half is the addition: a box
+// that runs only the embedder must hide the rerank's line and keep its own, which no whole-section rule can say.
+{
+  const SPAY = LAST_SIDECARS && Array.isArray(LAST_SIDECARS.sidecars) ? LAST_SIDECARS : null;
+  const sec = byId.get("sidecars") || new El();
+  const s2 = (id) => (t(id) || "").replace(/\s+/g, " ").trim();   // t() already flattens innerHTML to text
+  const nEnt = (SPAY?.sidecars || []).length;
+  console.log(`\nsidecar row: hidden=${sec.hidden} (${nEnt} entries answered)`);
+  if (nEnt && sec.hidden) {
+    console.log(`BAD  /api/sidecars answered ${nEnt} entries and the row is hidden`);
+    process.exitCode = 1;
+  }
+  // The per-line checks only mean something while the ROW is visible: with nothing answered the page hides the
+  // section whole and never touches a card's own flag, and the stub DOM (it does not parse monitor.html) leaves
+  // every card defaulting to visible. A box whose fleet reports no running serves must pass with lines printed
+  // blank; a box running one of the two is where the hiding rule has its teeth.
+  if (!sec.hidden) for (const want of ["embed", "rerank"]) {
+    const ent = SPAY?.sidecars?.find((x) => (x.name || "").includes(want) || (x.url || "").includes(want));
+    const line = byId.get(`${want}-card`) || new El();
+    console.log(`  ${want} line: hidden=${line.hidden} | ${s2(`${want}-name`)}`
+                + ` | ${s2(`${want}-rate`)}`
+                + ` | ${s2(`${want}-args`)} | ${s2(`${want}-slots`)} | ${s2(`${want}-mem`)}`);
+    if (ent && line.hidden) {
+      console.log(`BAD  /api/sidecars answers for ${want} and its line is hidden -- this row is the only ` 
+                  + "place the CPU serves print");
+      process.exitCode = 1; }
+    if (!ent && !line.hidden) {
+      console.log(`BAD  /api/sidecars carries no ${want} entry and its line is showing anyway (em-dashes ` 
+                  + "left in the row)");
+      process.exitCode = 1; }
+    // The stub DOM starts every element empty, so "nothing while visible" is exactly what a stuck placeholder
+    // looks like here; an em-dash the PAYLOAD earns -- a serve that answered no request in the window has no
+    // rate to print -- comes back through slot() as real text and is not this.
+    if (ent) for (const id of [`${want}-name`, `${want}-rate`, `${want}-args`, `${want}-slots`, `${want}-mem`]) {
+      if (!s2(id)) {
+        console.log(`BAD  #${id} holds nothing while its line is visible`); process.exitCode = 1; }
+    }
+  }
+}
 
 // -- the admission gate row (serve/gateway.py's GET /api/gate) ------------------------------------
 // Two things worth a check, both learned from the sidecar row above: the row is there and FILLED when the route

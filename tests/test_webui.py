@@ -4005,29 +4005,41 @@ ck("the payload carries the slow ring and says how far apart its points are, cap
 _wh = open(os.path.join(ROOT, "serve/web/monitor.html")).read()
 _wc = open(os.path.join(ROOT, "serve/web/web.css")).read()
 _mcss = open(os.path.join(ROOT, "serve/web/monitor.css")).read()
-# The CPU-sidecar row used to inherit the page's fixed 4-up grid and hold two cards: a quarter of the row was
-# empty, which reads as two serves missing rather than as a box that runs two. The rule below sizes the row by
-# its contents instead. Pinned in source because a rendered page shows the gap and nothing else says WHY.
-ck("the sidecar row sizes by its contents, not by a fixed 4-up track",
-   "section.sidecars{grid-template-columns:repeat(auto-fit" in _mcss, str(
-       [l for l in _mcss.splitlines() if "sidecars" in l][:2]))
+# The CPU-sidecar row went 4-up (two cards, a quarter of the row empty -- which reads as two serves missing rather
+# than as a box that runs two) to auto-fit (two 661 px tracks at a 1400 px viewport, about two thirds of each one
+# holding nothing) to ONE LINE PER SIDECAR on 2026-12-03: one column, each card laid out as a baseline flex row.
+# Pinned in source because a rendered page shows the lines and nothing else says WHY (and because the auto-fit
+# this replaced was itself a fix pinned here).
+ck("the sidecar row is one line per sidecar: one column, each card a baseline flex row",
+   "section.sidecars{grid-template-columns:minmax(0,1fr)" in _mcss
+   and "section.sidecars .card{display:flex;align-items:baseline" in _mcss, str(
+       [l for l in _mcss.splitlines() if "section.sidecars{" in l][:2]))
 _side_html = re.search(r'<section class="grid[^"]*sidecars[^"]*"[^>]*>(.*?)</section>', _wh, re.S)
 ck("and the row's card count is the number of sidecars the page builds cards for",
    _side_html is not None and _side_html.group(1).count('<div class="card"') == 2
    and len(re.findall(r'"(embed|rerank)-card"', _wh)) >= 2,
    str(_side_html.group(1).count('<div class="card"') if _side_html else None))
+# The line's parts are separated by a middle dot printed in CSS, not by slot--lead's border-top: that border is
+# the idiom for the FIRST line under a card's headline, and a one-line row has no first line under anything.
+# Pinned because slot--lead creeping back onto a line's first slot would draw a rule through the middle of it.
+ck("the sidecar line separates its parts with a middle dot, not with slot--lead's border-top",
+   _side_html is not None and "slot--lead" not in _side_html.group(1)
+   and "section.sidecars .slot::before{content:" in _mcss,
+   str([x for x in _mcss.splitlines() if "section.sidecars .slot::before" in x][:1]))
 # The hole rule, stated once for the whole page: a fixed 4-up section holding two cards leaves half a row empty,
-# and on this page an empty cell reads as a serve missing rather than as a row that does not divide by four. So a
-# short row must be sized by its contents in CSS. Pinned as a rule because every future row is a chance to put a
-# hole back -- the gate row and the sidecar row both did.
+# and on this page an empty cell reads as a serve missing rather than as a row that does not divide by four. Two
+# honest shapes for a short row: tracks sized by the row's CONTENTS (auto-fit) or ONE LINE PER ITEM (a single
+# column, which is what the sidecar row chose on 2026-12-03). Pinned as a rule because every future row is a
+# chance to put a hole back -- the gate row and the sidecar row both did.
 _holes = []
 for _m in re.finditer(r'<section class="grid grid--4([^"]*)"[^>]*>(.*?)</section>', _wh, re.S):
     _cls, _body = _m.group(1).split(), _m.group(2)
     _n = len(re.findall(r'<div class="card"', _body))
     if _n and _n % 4:
-        _own = [c for c in _cls if f"section.{c}{{" in _mcss or f".{c}{{" in _mcss]
-        _sized = any("auto-fit" in _mcss.split(f"section.{c}{{", 1)[1].split("}")[0]
-                     for c in _own if f"section.{c}{{" in _mcss)
+        _decls = [(_mcss.split(f"section.{c}{{", 1)[1] if f"section.{c}{{" in _mcss
+                  else _mcss.split(f".{c}{{", 1)[1]).split("}")[0]
+                  for c in _cls if f"section.{c}{{" in _mcss or f".{c}{{" in _mcss]
+        _sized = any("auto-fit" in d or "grid-template-columns:minmax(0,1fr)" in d for d in _decls)
         if not _sized:
             _holes.append((" ".join(_cls) or "(no class)", _n))
 ck("no fixed 4-up row is left with empty cells: a short row is sized by its contents in CSS",
@@ -4442,12 +4454,13 @@ ck("the Now row's slot lines are all .slot (the page's own rule: a fixed line th
 ck("the sidecar row matches entries by the route they front, not by position in the payload",
    'const byRoute = (want)' in _mjs2 and 'byRoute(want)' in _mjs2,
    "an index turns the row into a claim about ORDER")
-ck("an entry the row has no card for is NAMED, not dropped -- and the note sits outside the grid, because a grid "
-   "child changes how many columns auto-fit creates",
+ck("an entry the row has no line for is NAMED, not dropped -- and the note sits outside the row it describes "
+   "(under the row's old auto-fit tracks a grid child changed the column count; with one track per sidecar it "
+   "would take a line among the sidecars, which is not what it is)",
    'id="sidecars-extra"' in _wh and "watcher reported and is not drawn here" in _mjs2
    and _wh.index('id="sidecars-extra"') > _wh.index('id="rerank-mem"')
    and _wh.index('id="sidecars-extra"') > _wh.rindex("</section>", 0, _wh.index('id="perception"')),
-   "measured inside the grid: the row went 661/661 to 323.5x4 with two columns empty")
+   "measured inside the old auto-fit grid: the row went 661/661 to 323.5x4 with two columns empty")
 ck("the requests panel's odd last fact spans its row (ten facts in three columns left a 248px row in a 765px area)",
    "#req-facts>:last-child:nth-child(3n+1){grid-column:1/-1}" in _mcss, "no half-empty row at the end of a list")
 

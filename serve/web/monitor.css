@@ -99,12 +99,31 @@ section{margin:18px 0}
 .gpu .gpu-holder{margin-top:5px;font:12px var(--st-font-mono);color:var(--st-ink-soft)}
 .gpu .gpu-holder b{color:var(--st-ink)}
 .gpu .gpu-fault{margin-top:5px;font:12px var(--st-font-mono);color:var(--st-danger-text)}
-/* The CPU sidecar row (embeddings, rerank) has one card per sidecar this box runs, and it inherited the page's
-   4-up grid: two cards, then two empty cells taking a quarter of the row each. auto-fit hands the row back to its
-   contents -- two cards fill it at half width, a third would narrow all three rather than leave a hole, and below
-   the breakpoint the tracks collapse the way .grid--4's media query does. The section is addressed as
-   `section.sidecars` so it outranks .grid--4 regardless of which file the cascade sees last. */
-section.sidecars{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
+/* The CPU sidecar row (embeddings, rerank): ONE LINE per sidecar since 2026-12-03. Both shapes before this one
+   were fixes that left air in the row: the page's 4-up grid gave two cards and two empty cells (an empty cell on
+   this page reads as a serve missing), and the auto-fit row that replaced it gave two tracks of 661 px at a
+   1400 px viewport with about two thirds of each track holding nothing. So the row is now a single column and
+   every card is a flex row on one shared baseline: dot+name, rate, args, slots, memory -- five parts, two lines,
+   the columns lining up into a ladder because the bases are FIXED (a number that changes width moves nothing,
+   the page's own rule for number lines). The parts ellipsize past their base -- the full text rides in the title,
+   like every slot -- and below the 980 px breakpoint, or below whatever window pushes the five parts past one
+   line, flex-wrap lets a part take a second line rather than ellipsize a whole measurement away. The section is
+   addressed as `section.sidecars` so it outranks .grid--4 regardless of which file the cascade sees last. */
+section.sidecars{grid-template-columns:minmax(0,1fr);gap:8px}
+section.sidecars .card{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 12px;
+  padding:7px var(--st-s-5)}
+/* 216 px carries the widest name the payload has ever sent uppercased ("/V1/EMBEDDINGS · CPU") plus its LED; the
+   dot drops its 2 px optical lift here so the label's baseline IS the text's, and the whole line sits on it. */
+section.sidecars .label{flex:0 1 216px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+section.sidecars .label .dot{vertical-align:baseline}
+/* 120 px for "8,481 tok/s" at --st-fs-lg; the base never moves, so no line shifts when the digits change width. */
+section.sidecars .value{flex:0 1 120px;min-width:0;margin-top:0;font-size:var(--st-fs-lg)}
+section.sidecars .slot{flex:0 1 148px}
+section.sidecars .slot:last-child{flex-grow:1}
+/* The middle dot between the line's parts, so a five-part line reads as five parts and the two lines scan the
+   same way at a glance. Written as an escape like every glyph these pages emit (the glyph check in
+   tests/test_webui.py is what keeps the body font's Latin subset true). */
+section.sidecars .slot::before{content:"\00b7";color:var(--st-ink-muted);margin-right:12px}
 /* Same for the admission gate: the row is the gate's state and its hold counter, two cards, and at 4-up it left
    half the row empty -- which on this page reads as a serve missing, not as a row that holds two things. The
    floor is wider than the sidecars' because both gate cards carry a sparkline and a 24-character slot line each. */
