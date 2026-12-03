@@ -1,5 +1,40 @@
 # Changelog
 
+## a request that sends no max_tokens was granted the rest of the window; a launch knob now caps what a request may commit
+
+Stock vLLM's default commitment for a request is **the rest of the window**: four arrived on 2026-11-16 with
+prompt 515-532, were each granted **261,612-261,629 tokens**, each ran 3,196-4,214 s at `finish_reason=length`,
+and 1,046,516 tokens of resident rows in a 902,153-token pool took aggregate decode down to 8.9-51.7 tok/s
+(`serve/gateway.py:136-143`). The door's own docstring had already named that fix and ruled itself out of doing
+it -- token arithmetic is what the engine can do and a byte pipe cannot (`serve/gateway.py:441-444`). This is the
+engine-side knob: `serve/native-flashnext.sh` now passes
+
+```bash
+--override-generation-config '{"max_new_tokens": 8192}'   # MAX_NEW_TOKENS=; 0 puts no flag on the line at all
+```
+
+and vLLM folds it in as a hard `min()` (`config/model.py:1869-1887` carries the name, `serve/utils/api_utils.py:195-204`
+folds it) -- so it clamps the client that sends nothing **and** the client that asks for 200k, on
+`/v1/completions` and `/v1/chat/completions` alike, with no request body ever read in this stack. 8,192 is the
+only judgement in the change, and it sits above the longest legitimate ask this box has measured: the 3,000-word
+essay benches (~6k tokens once thinking is counted, `bench/ds41/ledger/workload.py:18`) and the OCR paths, which
+cap themselves at 800 (`bench/mm_ocr_ab.py:147`). What it buys is wall clock: an uncapped collapse now ends in
+seconds with a visible `finish_reason=length`, not in hours with a wedged pool.
+
+The three faces that must not drift are wired: `tools/recipe-check.py` counts the flag (`JSON_FLAGS`) and the
+knob (`OPERATOR_KNOBS`) so a serve left running from a probe of it cannot look like production -- with 0 and
+"flag absent" normalised to the same state -- and the Monitor's restart hint replays `MAX_NEW_TOKENS` from the
+meta, because a hint that omits it silently restores an uncapped serve while the page describes a clamped one.
+`tests/test_webui.py` pins the gate in all four directions and both spellings of "cap off"; on a box without
+the machine-local `native.env` that file dies before reaching those pins (as it does at this revision), so the
+pins ride here **unproven on this machine**, not proven green.
+
+**The number and the clamp are in the tree, and neither has run on the box.** The three tests that confirm or
+drop 8,192 are P1's (a) no-`max_tokens` request ends at 8,192 with `usage.completion_tokens == 8192`, (b) a
+request that asks for 200k meets the same clamp, (c) the 3,000-word essay bench unchanged -- **drop the cap if
+(c) regresses** (`notes/repetition-loop-proposals.md`); the queue and the analysis behind it are in
+`notes/repetition-loop-{defenses,proposals}.md`.
+
 ## the Monitor's CPU sidecar row becomes one line per sidecar
 
 The two CPU serves sat on the first screen as two cards in a content-sized row, and the row's own CSS comment

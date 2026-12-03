@@ -250,6 +250,29 @@ fi
 # MAXLEN=262144: the default was the trap, so it is now that line's value. MAXLEN= still overrides.
 : ${MAXLEN:=262144}
 
+# What one request may COMMIT, and why raising MAXLEN made every collapse more expensive: stock's default
+# commitment is the REST OF THE WINDOW, so a request that sends no `max_tokens` is granted the whole context. Four
+# arrived on 2026-11-16 with prompt 515-532 and were each given 261,612-261,629 tokens, each ran 3,196-4,214 s at
+# finish_reason=length, and 1,046,516 tokens of resident rows in a 902,153-token pool took aggregate decode down to
+# 8.9-51.7 tok/s (serve/gateway.py:136-143). The door's own docstring had already named that fix and ruled itself out
+# of doing it (serve/gateway.py:441-444): "a limit on what a request may COMMIT ... token arithmetic the engine can
+# do and a byte pipe cannot". This line is that limit, and it is a CLAMP, not a default. vLLM's whitelist at
+# config/model.py:1869-1887 carries max_new_tokens, the serving layer turns it into override_max_tokens, and
+# serve/utils/api_utils.py:195-204 folds it in as min(model_max, fallback, override, platform) -- so it caps the
+# client that sends nothing AND the client that asks for 200k, on /v1/completions and /v1/chat/completions alike,
+# with no request body ever read here.
+#
+# 8,192 is the only judgement in this line, and it sits above the longest ask this box has measured needing: the
+# 3,000-word essay benches (bench/ds41/ledger/workload.py:18, ~6k tokens once thinking is counted) and the OCR paths,
+# which already cap themselves at 800 (bench/mm_ocr_ab.py:147). What it buys is wall clock: the `in in in in` shape --
+# ~19 collapses per 1,000 turns on the progress-reporting workload that produced notes/repetition-loop-defenses.md
+# §7 -- ends in seconds instead of hours, with a visible finish_reason=length instead of a wedged pool.
+#
+# MAX_NEW_TOKENS=0 passes no flag at all: stock behaviour back, the 2026-11-16 incident available again. Neither the
+# number nor the clamp has been measured on this box yet; the box test, and the essay-bench check that decides
+# whether 8,192 is too low, are proposals P1 in notes/repetition-loop-proposals.md.
+: ${MAX_NEW_TOKENS:=8192}
+
 # Main KV in e4m3. Twelve of the 48 layers do full attention, and their K/V is 12,288 of the 14,348 bytes a token
 # costs a card, so quantizing exactly those -- the side/indexer caches QSA selects with stay bf16, so top-k selection
 # does not move -- is a capacity change. Measured on this box 2026-11-03 with two paired fresh instances
@@ -455,6 +478,10 @@ fi
 [ -n "${KVDTYPE:-}" ] && ARGS+=(--kv-cache-dtype "$KVDTYPE")
 [ "$PREFIX_CACHE" = 0 ] && ARGS+=(--no-enable-prefix-caching)
 [ "${EAGER:-0}" = 1 ] && ARGS+=(--enforce-eager)
+# The committed-token clamp: what it is and why this number are the knob's comment above. This flag is the one
+# whose value reaches get_max_tokens as override_max_tokens -- the min() that makes it a CLAMP rather than a
+# suggestion -- which is why it is --override-generation-config and not --generation-config here.
+[ "${MAX_NEW_TOKENS:-0}" != 0 ] && ARGS+=(--override-generation-config "{\"max_new_tokens\": ${MAX_NEW_TOKENS}}")
 # Draft depth, measured 2026-11-01 on this box (fresh instances, 3 x 300-token @32 samples each side, plus ITL):
 #   MTP=2: @32 1,762 / 1,538 / 1,750 -> median 1,755 aggregate at 57.6 tok/s a stream; @16 1,265 / 83.4;
 #          median ITL 13.0 ms (1 stream), 20.8 (8), 37.1 (32); single-stream 179.8 tok/s; GSM8K 98/100, needles 3/3
@@ -536,7 +563,7 @@ if [ "${WEBUI:-0}" = 1 ] || [ "${WEBUI:-}" = same ]; then
       reasoning="${REASONING:-qwen3}" toolcall="${TOOLCALL:-qwen3_coder}" \
       util="${UTIL:-$([ "${TP:-4}" = 4 ] && echo 0.96 || echo 0.94)}" offload_gb="${OFFLOAD_GB:-0}" \
       kvdtype="${KVDTYPE:-}" mtp="$MTP" attn="${ATTN:-}" cg_sizes="${CGSIZES:-}" prefix_cache="$PREFIX_CACHE" \
-      host="$HOST" \
+      max_new_tokens="$MAX_NEW_TOKENS" host="$HOST" \
       eager="${EAGER:-0}" log="$LOG" fold="${R9K_FOLD:-1}" ar_quant="${R9K_AR_QUANT:-1}" hc_fp8="${R9K_HC_FP8:-r9k}" \
       hc_fp8_decode="${R9K_HC_FP8_DECODE:-1}" fp8_block="${R9K_FP8_BLOCK:-block}" fp8_qa="${R9K_FP8_QA:-1}" \
       target_lmhead="${R9K_TARGET_LMHEAD:-mxfp4}" draft_lmhead="${R9K_DRAFT_LMHEAD:-mxfp4}" \

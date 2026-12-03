@@ -1944,19 +1944,22 @@ def launch_hint(meta):
 
     The Monitor is the thing still standing when the serve is not, so it is where the command should be. Built
     from the recorded parameters rather than a hardcoded recipe, because the recipe is what the launch actually
-    used: maxlen / nseq / nbt / prefix_cache come from the meta, and the shell script is the entry point people
-    are meant to use (it is the one that checks for leftover ranks holding the GPUs).
+    used: maxlen / nseq / nbt / prefix_cache / max_new_tokens come from the meta, and the shell script is the entry
+    point people are meant to use (it is the one that checks for leftover ranks holding the GPUs).
     """
     if not meta:
         return None
     parts = []
     for key, env in (("maxlen", "MAXLEN"), ("nseq", "NSEQ"), ("nbt", "NBT"),
-                     ("prefix_cache", "PREFIX_CACHE")):
+                     ("prefix_cache", "PREFIX_CACHE"), ("max_new_tokens", "MAX_NEW_TOKENS")):
         if meta.get(key) not in (None, ""):
             parts.append(f"{env}={meta[key]}")
     # Multimodal is a launch choice too, and a restart command that drops it silently restores a text-only serve
     # while the page is describing an image-enabled one. The recipe records the knobs in exactly the env form the
-    # launcher reads (`MM_IMAGE=… MM_VIDEO=… MM_MAX_PIX=… MM_MIN_PIX=…`), so the hint replays them.
+    # launcher reads (`MM_IMAGE=… MM_VIDEO=… MM_MAX_PIX=… MM_MIN_PIX=…`), so the hint replays them. MAX_NEW_TOKENS
+    # is in the tuple above for the same reason and not left to the launcher's default: a hint that omits it
+    # restores an UNCAPPED commitment for whoever clicks restart -- the 2026-11-16 shape, four requests at 261,612
+    # tokens apiece (serve/gateway.py:136-143) -- while the page still describes a clamped launch.
     if str(meta.get("mm")) == "1":
         parts.append("MM=1")
         if meta.get("mm_if_on"):

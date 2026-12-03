@@ -42,7 +42,7 @@ TRUTH = {
     "kv_cache_dtype": ("--kv-cache-dtype", "kvdtype", str, "cache_dtype"),
 }
 BOOLS = {"enable_prefix_caching": ("--no-enable-prefix-caching", "prefix_cache")}
-JSON_FLAGS = ("--speculative-config", "--compilation-config")
+JSON_FLAGS = ("--speculative-config", "--compilation-config", "--override-generation-config")
 
 # The environment is part of the recipe too. Half of this stack's switches are `R9K_*` names that decide WHICH
 # KERNEL RUNS -- they change what a measured number means without appearing anywhere in the engine's measured
@@ -68,7 +68,11 @@ OPERATOR_KNOBS = ("MAXLEN", "NSEQ", "NBT", "UTIL", "KVDTYPE", "MTP", "PREFIX_CAC
                   # the knob that decides what an unset MM means -- and the About page now quotes that default from
                   # the recipe, so it has to be a knob the gate can see, not a second place to drift.
                   "MM", "MM_DEFAULT", "MM_IMAGE", "MM_VIDEO", "MM_MAX_PIX", "MM_MIN_PIX", "MM_EMBEDS",
-                  "MM_TP_MODE")
+                  "MM_TP_MODE",
+                  # MAX_NEW_TOKENS is on the list for the same reason NBT is: it is a clamp applied to every request
+                  # that sends no max_tokens, so a serve left running from a probe of it changes the meaning of every
+                  # token count the Monitor shows while its engine config looks exactly like production.
+                  "MAX_NEW_TOKENS")
 
 
 def clean_env(extra=None):
@@ -152,6 +156,24 @@ def compare(cmd, config, meta):
     mtp_prod = json.loads(args.get("--speculative-config", "{}")).get("num_speculative_tokens") if         "--speculative-config" in args else None
     if mtp_prod is not None and meta.get("mtp") is not None and str(mtp_prod) != str(meta.get("mtp")):
         dev.append({"key": "num_speculative_tokens", "production": mtp_prod, "engine": None, "meta": meta.get("mtp")})
+    # What a request may COMMIT is the fourth face, and the one the engine publishes least: --override-generation-
+    # config reaches a min() in vLLM's get_max_tokens, so a serve left running from a MAX_NEW_TOKENS probe answers
+    # every uncapped request at the probe's length while every measured knob still reads production. 0 and "the flag
+    # is not there" are the SAME state -- that is how the launcher spells stock behaviour -- so both sides are
+    # normalised before they are compared, and a recipe that records the cap while the flag is absent is a deviation
+    # in the other direction.
+    def committed_cap(value):
+        if value in (None, "", 0, "0"):
+            return None
+        try:
+            return int(str(value))
+        except ValueError:
+            return value
+
+    cap_prod = committed_cap(json.loads(args.get("--override-generation-config", "{}")).get("max_new_tokens"))
+    cap_meta = committed_cap(meta.get("max_new_tokens"))
+    if cap_prod != cap_meta:
+        dev.append({"key": "max_new_tokens", "production": cap_prod, "engine": None, "meta": cap_meta})
     return dev
 
 

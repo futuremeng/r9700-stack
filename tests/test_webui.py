@@ -2730,7 +2730,54 @@ ck("an NBT left at a probe value is caught, even though the engine publishes no 
 ck("MTP raised for a probe is caught, and so is a KV dtype the box ended up running without asking for",
    [d["key"] for d in rc.compare(_PROD_CMD, _CFG, {**_META, "mtp": "3"})] == ["num_speculative_tokens"]
    and [d["key"] for d in rc.compare(_PROD_CMD, {**_CFG, "cache_dtype": "auto"},
-                                     {**_META, "kvdtype": "auto"})] == ["kv_cache_dtype"])
+                                      {**_META, "kvdtype": "auto"})] == ["kv_cache_dtype"])
+# What a request may COMMIT is the fourth face, and the one the engine's measured config says least about: the
+# knob becomes --override-generation-config, which reaches a min() inside vLLM's get_max_tokens, so a serve left
+# running from a probe of it answers every request that sends no max_tokens at the probe's length while every knob
+# the engine publishes still reads production. The production value comes off this tree's launcher -- the rule two
+# cks above.
+def _cfg_of(cmd):
+    """An engine-config block consistent with a launch line's prefix-cache flag, so the ONLY thing that can differ
+    in a compare() of a real launcher line is the knob under test."""
+    return {**_CFG, "enable_prefix_caching": "False" if "--no-enable-prefix-caching" in cmd else "True"}
+
+
+def _meta_of(cmd):
+    """The same trick on the recipe side: the fixture's prefix_cache belongs to the hand-written _PROD_CMD above,
+    and a real launcher line that agrees with the engine on the cache must not be reported for disagreeing on it."""
+    return {**_META, "prefix_cache": "0" if "--no-enable-prefix-caching" in cmd else "1"}
+
+
+_PCMD = rc.production_args()
+_CAP = json.loads((rc.parse_args(_PCMD)[0].get("--override-generation-config") or "{}")).get("max_new_tokens") or 0
+ck("the launcher's production line carries the committed-token cap, so the gate has something to hold a live serve to",
+   "--override-generation-config" in _PCMD and _CAP and "MAX_NEW_TOKENS" in rc.OPERATOR_KNOBS, _PCMD)
+_CAP_CMD = _PROD_CMD + f' --override-generation-config {{"max_new_tokens": {_CAP}}}'
+ck("an MAX_NEW_TOKENS left at a probe value is caught, and so is a recipe file that records no cap while the "
+   "launcher passes one (a serve started by hand, or by a tree from before the clamp)",
+   [d["key"] for d in rc.compare(_CAP_CMD, _CFG, {**_META, "max_new_tokens": str(_CAP - 1)})] == ["max_new_tokens"]
+   and [d["key"] for d in rc.compare(_CAP_CMD, _CFG, _META)] == ["max_new_tokens"]
+   and rc.compare(_CAP_CMD, _CFG, {**_META, "max_new_tokens": str(_CAP)}) == [],
+   str(rc.compare(_CAP_CMD, _CFG, {**_META, "max_new_tokens": str(_CAP - 1)})))
+# ... and 0 is the launcher's own word for "no clamp", so the flag's ABSENCE and a recorded 0 are the same state. A
+# compare that treated them as two different recipes would name a deviation no operator could act on -- and would do
+# it on every serve started with the stock behaviour deliberately restored.
+_z = subprocess.run(["bash", str(rc.LAUNCHER)],
+                    env=rc.clean_env({"DRY": "1", "FORCE": "1", "MAX_NEW_TOKENS": "0"}),
+                    capture_output=True, text=True, timeout=120)
+_ZCMD = next((l for l in (_z.stdout + _z.stderr).splitlines() if l.startswith("launch:")), "")[len("launch:"):].strip()
+ck("MAX_NEW_TOKENS=0 sends no flag and records no cap: the two spellings of stock behaviour AGREE instead of "
+   "diverging, and a cap the launcher does not pass against a meta that still carries one is a deviation",
+   "--override-generation-config" not in _ZCMD
+   and rc.compare(_ZCMD, _cfg_of(_ZCMD), {**_meta_of(_ZCMD), "max_new_tokens": "0"}) == []
+   and rc.compare(_ZCMD, _cfg_of(_ZCMD), {k: v for k, v in _meta_of(_ZCMD).items() if k != "max_new_tokens"}) == []
+   and [d["key"] for d in rc.compare(_ZCMD, _cfg_of(_ZCMD), {**_meta_of(_ZCMD), "max_new_tokens": str(_CAP)})]
+   == ["max_new_tokens"], str(rc.compare(_ZCMD, _cfg_of(_ZCMD), {**_meta_of(_ZCMD), "max_new_tokens": "0"})))
+ck("a live serve launched with a DIFFERENT committed-token cap is caught flag by flag, not only through the recipe",
+   [(f, x, y) for f, x, y in rc.compare_flags(_PCMD, _PCMD.replace(f'"max_new_tokens": {_CAP}',
+                                                                  f'"max_new_tokens": {_CAP - 1}'))]
+   == [("--override-generation-config", f'{{"max_new_tokens": {_CAP}}}', f'{{"max_new_tokens": {_CAP - 1}}}')],
+   str(rc.compare_flags(_PCMD, _PCMD.replace(f'"max_new_tokens": {_CAP}', f'"max_new_tokens": {_CAP - 1}')))[:200])
 ck("a launch line's JSON-valued flags survive parsing (the launcher echoes ARGS unquoted, so the braces arrive "
    "spread across words)",
    rc.parse_args(_PROD_CMD)[0]["--speculative-config"].startswith('{"method"')
@@ -3452,6 +3499,19 @@ ck("and it follows what the launch recorded rather than what the defaults are to
    W.launch_hint({"maxlen": "262144", "nseq": "32", "nbt": "8192", "prefix_cache": "1", "host": "0.0.0.0"})
    == "MAXLEN=262144 NSEQ=32 NBT=8192 PREFIX_CACHE=1 WEBUI=same bash serve/native-flashnext.sh",
    W.launch_hint({"maxlen": "262144", "nseq": "32", "nbt": "8192", "prefix_cache": "1", "host": "0.0.0.0"}))
+# MAX_NEW_TOKENS is in the tuple for the reason the two above are: it is a clamp on what every request without a
+# max_tokens may COMMIT, so a hint that omits it quietly restores the 2026-11-16 shape (four requests at 261,612
+# tokens apiece, serve/gateway.py:136-143) on whoever clicks restart, while the page still describes a clamped
+# launch. MAX_NEW_TOKENS=0 is recorded and replayed as 0, which is the launcher's word for stock behaviour; a
+# recipe from before the key existed says nothing and inherits the launcher's default, which is the honest answer.
+ck("and it replays the committed-token cap, including the recipe that turned it off (a hint that dropped it would "
+   "restart the serve UNCLAMPED)",
+   W.launch_hint({"maxlen": "262144", "nseq": "32", "nbt": "8192", "prefix_cache": "1", "max_new_tokens": "8192"})
+   == "MAXLEN=262144 NSEQ=32 NBT=8192 PREFIX_CACHE=1 MAX_NEW_TOKENS=8192 WEBUI=same bash serve/native-flashnext.sh"
+   and W.launch_hint({"maxlen": "262144", "nseq": "32", "nbt": "8192", "prefix_cache": "1", "max_new_tokens": "0"})
+   == "MAXLEN=262144 NSEQ=32 NBT=8192 PREFIX_CACHE=1 MAX_NEW_TOKENS=0 WEBUI=same bash serve/native-flashnext.sh"
+   and "MAX_NEW_TOKENS" not in (W.launch_hint({"maxlen": "262144"}) or ""),
+   W.launch_hint({"maxlen": "262144", "nseq": "32", "nbt": "8192", "prefix_cache": "1", "max_new_tokens": "8192"}))
 cjs = open(os.path.join(ROOT, "serve/web/common.js")).read()
 ck("card rows carry the identity a person at the machine needs (BDF and slot), and every one of them is escaped",
    "PCI ${esc(g.bus)}" in cjs and "slot ${esc(g.slot)}" in cjs and "[g.card && esc(g.card), where]" in cjs
