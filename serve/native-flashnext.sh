@@ -2,7 +2,7 @@
 # Native (no-container) launch of Qwen3.8-Flash-Next on stock vLLM + the r9700_vllm plugin.
 # Same knobs as serve/serve.sh, but vllm runs straight out of a venv instead of the pinned ROCm 10 image.
 # Why: this box has no docker and no root (serve.sh's `sudo docker run` is not available).
-#   VENV=~/venv-r9700  GPUS=0,1,2,3 TP=4 OFFLOAD_GB=0 NSEQ=16 bash serve/native-flashnext.sh
+#   VENV=~/venv-r9700  GPUS=0,1,2,3 TP=4 DP=1 OFFLOAD_GB=0 NSEQ=16 bash serve/native-flashnext.sh
 # The machine-local file BEFORE any default in this script: `: ${NAME:=}` lines below honour what is
 # already in the environment, so a `${MODEL:-...}` frozen above the sourcing would outrank the file that
 # exists to state box facts (and outrank an operator typing MODEL=... too). Same order setup.py reads the
@@ -308,6 +308,47 @@ if [ ! -x "$VENV/bin/vllm" ]; then
   echo "r9700: WARN DRY=1 anyway, so the launch line below would fail at exec on this box" >&2
 fi
 
+# Data parallelism, and the two arithmetic checks that decide whether this box may even ask for it (gate G14,
+# notes/qwen4-35b-a3b.md). Why the arm exists at all: this checkpoint has TWO KV heads, so on TP4 a rank can hold at
+# most one of them (5,120 B/token at fp8) while our own boot measures 5,986 B/token/rank -- TP4 stores this model's KV
+# twice across four cards. Another box runs the same checkpoint at TP=2 in 24.18 GiB a card with a full 1,050,624-token
+# window (1,050,624 x 10,240 B / 2 cards = 5.01 GiB a card, plus ~18.5 GiB of weights = 23.5 against their 24.18), which is
+# the existence proof that the weights fit at TP2. So TP2 x DP2 should take the KV pool from 2.90M to roughly 5.0M tokens and give two schedulers instead
+# of one, at the cost of streaming 18.5 rather than 9.25 GiB of expert weights per card per token. UNMEASURED -- no such
+# boot has happened here yet, and NSEQ/NBT at TP2 are still inherited from the sibling launcher, not measured. One trap
+# to keep in mind when anyone compares the numbers: --max-num-seqs is PER ENGINE, so DP=2 with this family's NSEQ=16 is
+# 32 slots in flight across the box -- which is what `probe32.sh @32` already measures at TP4. Compare like for like.
+#
+# Guard one: TP x DP must equal the visible card count. vLLM fails later with something longer; say it now.
+#
+# Guard two, and the reason this is a pre-flight rather than a hope: DP REPLICATES this checkpoint's 19.07 GiB pinned
+# n-gram table per replica unless the engine is told otherwise. The wheel does share it (vllm/config/engram.py
+# `resolve_dp_shared_memory`: on whenever cpu_offload and DP>1 and use_thp is off), but our own `ENGRAM_THP=1`
+# silently cancels that, because `use_thp` requires `dp_shared_memory=False`. On a box that reads ~23 GiB of host RAM
+# available with production up, DP2 with the table copied would be an OOM discovered after the GPUs were taken.
+: ${DP:=1}
+NGPU=$(echo "${GPUS:-0,1,2,3}" | tr ',' '\n' | grep -c .)
+if [ "$(( ${TP:-4} * DP ))" != "$NGPU" ]; then
+  echo "refusing to launch: TP=${TP:-4} x DP=$DP = $(( ${TP:-4} * DP )) ranks, but $NGPU card(s) are visible (GPUS=${GPUS:-0,1,2,3})." >&2
+  echo "  the arm gate G14 wants is: GPUS=0,1,2,3 TP=2 DP=2 bash serve/native-flashnext.sh" >&2
+  [ "${DRY:-0}" = 1 ] || exit 1
+fi
+if [ "$DP" -gt 1 ]; then
+  "$VENV/bin/python3" "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../tools/plebudget-check.py" \
+      --model "$MODEL" --dp "$DP" --tp "${TP:-4}" \
+      --thp "${ENGRAM_THP:-}" --dpsh "${ENGRAM_DPSH:-}" --eadp "${ENGRAM_EADP:-}" >&2
+  rc=$?
+  # A contradiction (3) is not a pessimistic estimate: the engine raises on it, so FORCE does not make it legal and
+  # DRY still has to show the launch line it would have run. Only the fit (4) is overridable, because MemAvailable
+  # is a snapshot the operator may legitimately know better than this script.
+  if [ "$rc" = 3 ] && [ "${DRY:-0}" != 1 ]; then
+    exit 3
+  fi
+  if [ "$rc" -ne 0 ] && [ "${FORCE:-0}" != 1 ] && [ "${DRY:-0}" != 1 ]; then
+    exit "$rc"
+  fi
+fi
+
 # Defaults by tensor-parallel size. NBT=8192 / NSEQ=32 are measured at TP4 with everything resident in VRAM:
 # the chunk is +5.4% prefill at 7.8k (9,331 -> 9,831) and +3.5% at 31k, +4.4% aggregate at conc 16, for 64k KV
 # tokens (563,692 -> 499,815, still 15.2x at 32k); the slots are +18% aggregate at 32 clients in flight
@@ -594,10 +635,33 @@ fi
 #   ENGRAM_THP=1     pin the Engram/PLE n-gram table behind transparent huge pages (wheel default is False; its own
 #                    docstring says best effort, falling back to ordinary pinned pages, with slower prefault at
 #                    startup). Aimed straight at this family's 19.08 GiB pinned table.
+#   ENGRAM_DPSH=0/1  force the wheel's `dp_shared_memory` (one copy of the table per node, mapped into every
+#                    co-located DP rank). It defaults ON whenever DP>1 and use_thp is off, so this is only needed to
+#                    turn it OFF -- and note the wheel refuses use_thp together with it (see the DP pre-flight above).
+#   ENGRAM_EADP=1    `embedding_across_dp`: one logical table sharded across TP *and* all DP ranks, so a rank holds
+#                    table/(TP*DP) instead of a per-replica copy. The other way to keep DP from costing a second
+#                    19 GiB; unlike DPSH it needs no /dev/shm, at the cost of a lookup that can reach across ranks.
+# All three end up in ONE --engram-config JSON, built below so they compose instead of overwriting each other.
 [ "${ROUTED:-0}" = 1 ] && ARGS+=(--enable-return-routed-experts)
+ENGRAM_KEYS=()
 if [ -n "${ENGRAM_THP:-}" ] && [ "$ENGRAM_THP" != 0 ]; then
-  ARGS+=(--engram-config "{\"use_thp\": true}")
+  ENGRAM_KEYS+=("\"use_thp\": true")
 fi
+if [ -n "${ENGRAM_DPSH:-}" ]; then
+  [ "$ENGRAM_DPSH" = 0 ] && ENGRAM_KEYS+=("\"dp_shared_memory\": false") || ENGRAM_KEYS+=("\"dp_shared_memory\": true")
+fi
+if [ -n "${ENGRAM_EADP:-}" ] && [ "$ENGRAM_EADP" != 0 ]; then
+  ENGRAM_KEYS+=("\"embedding_across_dp\": true")
+fi
+if [ "${#ENGRAM_KEYS[@]}" -gt 0 ]; then
+  # One flag, composed keys: three separate --engram-config arguments would each replace the previous one, so the
+  # last knob typed would silently win. None of the values below contains a comma, which is what makes this join safe.
+  _ek="$(printf '%s,' "${ENGRAM_KEYS[@]}")"; _ek="${_ek%,}"; _ek="${_ek//,/, }"
+  ARGS+=(--engram-config "{${_ek}}")
+fi
+# DP is only passed when asked for: a default launch must keep the exact command line it has always had
+# (tests/test_qwen4moe_shim.py checks both halves of that).
+[ "${DP:-1}" -gt 1 ] && ARGS+=(--data-parallel-size "$DP")
 # The committed-token clamp: what it is and why this number are the knob's comment above. This flag is the one
 # whose value reaches get_max_tokens as override_max_tokens -- the min() that makes it a CLAMP rather than a
 # suggestion -- which is why it is --override-generation-config and not --generation-config here.

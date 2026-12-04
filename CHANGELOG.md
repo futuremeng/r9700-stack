@@ -1,5 +1,38 @@
 # Changelog
 
+## The TP2 x DP2 arm is wired, and the pre-flight that comes with it refuses the boot this box cannot afford (new `DP` env, `tools/plebudget-check.py`, `tests/test_plebudget.py`)
+
+Gate G14 pointed at one experiment: this checkpoint has two KV heads, so on TP4 a rank holds at most one of them (5,120
+B/token at fp8) while our own boot measures **5,986 B/token/rank** -- TP4 stores this model's KV twice across four cards. At
+TP=2 that duplication goes away, and sincoice's 24.18 GiB a card with a full 1,050,624-token window reproduces to **23.5** by
+the same arithmetic, which is the existence proof that the weights fit. So `serve/native-flashnext.sh` now takes `DP`:
+`TP=2 DP=2` emits `--tensor-parallel-size 2 --data-parallel-size 2` (0.32.0 defaults the local DP size to the global one,
+`arg_utils.py:2494`, so one flag is enough on a single node), and the default launch keeps its old command line byte for byte
+(`DP=1` adds nothing).
+
+**The thing that can kill this boot is host RAM, not VRAM.** The pinned n-gram table this family carries is **19.07 GiB**
+(`ngram_vocab_size_base` padded to 10,000,384 x `ple_embed_dim` 2048 x fp8 -- which is exactly the 19.08 GiB total / 4.77 GiB a
+rank the boot prints, and no, `heads_per_ngram = 8` does not multiply it, the lookup reduces heads). **DP replicates that
+table per replica** unless told otherwise; the wheel does tell itself otherwise (`resolve_dp_shared_memory`: sharing is on
+whenever `cpu_offload`, DP>1 and `use_thp` is off) and `/dev/shm` here is 47 GiB, so the default TP2 x DP2 plan costs 19.07 GiB
+once. But our own `ENGRAM_THP=1` silently cancels the sharing, and then the boot wants **38.15 GiB against 23.45 available**.
+`tools/plebudget-check.py` now runs before the GPUs are taken, prints the arithmetic, and refuses: measured on this box today,
+with the THP arm, it produced exactly that refusal. Three ways the table can be paid for are now reachable and compose into
+**one** `--engram-config` (three separate flags would each overwrite the last): `ENGRAM_THP`, `ENGRAM_DPSH=0/1`, and
+`ENGRAM_EADP=1` (`embedding_across_dp`: one table sharded across TP x DP, 4.77 GiB a rank, no `/dev/shm` needed).
+
+`tests/test_plebudget.py` is the new gate. It pins the table size to the boot log, pins the DP sharing decision to the wheel's
+own `resolve_dp_shared_memory` and ETP width (drift guard, skipped when no engine is importable), and pins the two numbers the
+G14 decision rests on: our 5,986 B/token/rank against the 5,120 single-head bound, and their 24.18 against our 23.5.
+
+Two of my own errors died in writing it. **GB vs GiB**: the previous entry's 10.75 GiB is really 10.02 GiB, so their box lands
+at 23.5 rather than 23.9 against the reported 24.18 -- still close enough to trust, now stated honestly. **A invented
+"contradiction"**: I had coded `use_thp` + DP>1 as illegal; it is not, it is the wheel's own default resolution (sharing off
+under THP). The gate caught it, and the real refusal is about fit, not legality.
+
+Still UNMEASURED. The recipe, when a window is available: `MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k TP=2 DP=2 bash
+serve/native-flashnext.sh` -- and remember `--max-num-seqs` is per engine, so `@16` per engine is 32 slots box-wide.
+
 ## Two traps in the test suite, both paid for once: sixty gates look dead without `LD_LIBRARY_PATH`, and the gateway's orphan check was a coin flip
 
 Running the whole suite to check the commit below nearly produced a false incident report. **Without
@@ -52,11 +85,13 @@ question list, count correct, count output tokens, wall-clock, publish the page-
 **Where their book audits ours (new gate G14).** Our own boot logs: 16.19 GiB a rank / 2,903,905 pool tokens = **5,986
 B/token/rank**. The model's theory is 10 x 2 KV heads x 256 x (K+V) x fp8 = **10,240 B/token** with no duplication; with two KV
 heads a TP4 rank can hold at most one head (5,120 B), so **we store this model's KV twice across four cards** (the ~0.9 KB over
-account is GDN state). Their side, from the other direction: 1,050,624 x 10,240 B = 10.75 GiB over two cards = 5.4 GiB a card,
-plus ~18.5 GiB a card of fp8 trunk+MTP = **23.9 against their reported 24.18 GiB a card**. Two engines, two boxes, agreeing to
-the GiB -- so the consequence gets an experiment arm instead of a comment: **`TP=2` with `--data-parallel-size 2
---data-parallel-size-local 2`** should take the pool 2.90M -> ~5.0M tokens with two schedulers, at the cost of streaming 18.5
-rather than 9.25 GiB of experts per card per token. Unmeasured; `TP` is already an env, the DP flags are not wired yet.
+account is GDN state). Their side, from the other direction: 1,050,624 x 10,240 B = **10.02 GiB** over two cards = 5.01 GiB a
+card, plus ~18.5 GiB a card of fp8 trunk+MTP = **23.5 against their reported 24.18 GiB a card** -- inside 0.7 GiB, which is what
+a drafter's rows, activations and graph pools would plausibly eat. Two engines, two boxes, agreeing that closely -- so the
+consequence gets an experiment arm instead of a comment (see the entry above: it is wired now).
+
+**Correction to this entry as first written:** it said 10.75 GiB and 23.9, because it mixed GB with GiB. The arithmetic above
+is what `tests/test_plebudget.py` now pins.
 
 **New gate G13, measured on production:** per-request `chat_template_kwargs {"reasoning_effort": ...}` is honored (`low` = 3
 reasoning tokens, `high` = 11, `xhigh` = out to the cap, anything else rejected) -- but **`off` is not off**: 3/3 probes came

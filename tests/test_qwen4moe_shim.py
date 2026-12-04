@@ -53,7 +53,11 @@ def pack(root: Path, *, hf_quant=False, quant=True, extra_dirs=True):
         "hidden_size": 2048,
         "num_hidden_layers": 40,
         "ple_layer_ids": [2],
-        "text_config": {"model_type": "qwen4_moe", "max_position_embeddings": 1048576},
+        "text_config": {"model_type": "qwen4_moe", "max_position_embeddings": 1048576,
+                        # the n-gram table the PLE pre-flight costs out (tools/plebudget-check.py reads exactly these,
+                        # and the real pack keeps them in text_config, so the fake one does too)
+                        "ple_layer_ids": [2], "ple_embed_dim": 2048, "heads_per_ngram": 8,
+                        "ngram_vocab_size_base": 10_000_000, "make_ngram_vocab_size_divisible_by": 512},
         "vision_config": {"deepstack_visual_indexes": []},
     }
     if quant:
@@ -206,10 +210,21 @@ with tmpdir() as t:
 # G8's whole point is that a missing chat template is silent until a client asks for /v1/chat/completions, so the
 # flag being on the launch line is the guard, and a DRY run is the way to read it without a card.
 def dry_launch(model_dir: Path, **extra) -> str:
+    # Just the `launch:` line -- what the launcher would exec. The negative assertions (no --enforce-eager, no
+    # --speculative-config) read against this alone, so it stays clean of log chatter.
     env = dict(os.environ, DRY="1", FORCE="1", MODEL=str(model_dir), **extra)
     r = subprocess.run(["bash", os.path.join(ROOT, "serve", "native-flashnext.sh")],
                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
     return next((ln for ln in r.stdout.splitlines() if ln.startswith("launch:")), "")
+
+
+def dry_launch_all(model_dir: Path, **extra) -> str:
+    # Everything the launcher printed: for assertions about what it SAYS (a pre-flight refusal) rather than what it runs.
+    env = dict(os.environ, DRY="1", FORCE="1", MODEL=str(model_dir), **extra)
+    r = subprocess.run(["bash", os.path.join(ROOT, "serve", "native-flashnext.sh")],
+                       cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+    return r.stdout + r.stderr
+
 
 
 with tmpdir() as t:
@@ -256,6 +271,32 @@ with tmpdir() as t:
        "--speculative-config" not in dry_launch(dst))
     ck("...and MTP=1 is a one-flag opt-in that still works (the pack ships exactly one mtp layer -- never more)",
        '"num_speculative_tokens": 1' in dry_launch(dst, MTP="1"))
+
+# ------------------------------------------------------------------------------------- gate G14's TP/DP arm
+# TP=2 x DP=2 is the capacity arm the KV arithmetic points at (5,986 B/token/rank against 5,120 for one KV head: TP4 holds
+# this model's KV twice). It is also the arm most likely to die AFTER the GPUs are taken, because DP replicates the 19.07
+# GiB pinned n-gram table per replica unless the engine shares it. So both halves get pinned here: the flags that must
+# appear on the line, and the pre-flight that must refuse when the box cannot pay for them.
+with tmpdir() as t:
+    src, dst = pack(t / "FP8"), t / "shim"
+    S.compose(src, dst)
+    ck("a default launch carries NO --data-parallel-size: DP=1 must keep the command line it has always had",
+       "--data-parallel-size" not in dry_launch(dst))
+    dp2 = dry_launch(dst, TP="2", DP="2")
+    ck("TP=2 DP=2 puts both halves of the arm on the line (local DP size defaults to the global one in 0.32.0, so one flag)",
+       "--data-parallel-size 2" in dp2 and "--tensor-parallel-size 2" in dp2, dp2[-180:] if dp2 else "no launch line")
+    ck("TP x DP that does not match the visible cards is refused while a refusal still costs nothing",
+       "ranks, but 4 card(s) are visible" in dry_launch_all(dst, TP="4", DP="2"))
+    ck("ENGRAM_THP=1 with DP=2 is said out loud to the operator: that arm costs one table per replica",
+       "one table per DP replica" in dry_launch_all(dst, TP="2", DP="2", ENGRAM_THP="1"))
+    ck("and the pre-flight costs the table at the size the boot prints, not a guess (19.07 GiB)",
+       "PLE table 19.07 GiB" in dry_launch_all(dst, TP="2", DP="2", ENGRAM_THP="1"))
+    both = dry_launch(dst, ENGRAM_THP="1", ENGRAM_DPSH="0", ENGRAM_EADP="1")
+    ck("the engram knobs compose into ONE --engram-config (separate flags would each silently overwrite the last)",
+       '--engram-config {"use_thp": true, "dp_shared_memory": false, "embedding_across_dp": true}' in both,
+       both[-200:] if both else "no launch line")
+    ck("...and one knob still reads exactly as it did before (nothing downstream parses a surprise shape)",
+       '--engram-config {"use_thp": true}' in dry_launch(dst, ENGRAM_THP="1"))
 
 print("PASS (0 failing)" if not fail else f"FAIL ({fail} failing)")
 sys.exit(1 if fail else 0)
