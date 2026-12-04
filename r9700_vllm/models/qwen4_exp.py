@@ -4,7 +4,10 @@ the stock ROCm class; forward/compute graphs are stock.
 
 What the subclasses add, all around construction and weight loading:
   * checkpoint compat for tcclaviger's quantizations: ``*.weight_scale_inv`` -> ``*.weight_scale`` (DeepSeek-
-    style block-fp8 scale names); drop the fork's fp8-attention q/k/v scales (no stock slot, bf16 KV); MTP: drop
+    style block-fp8 scale names) -- but only for packs whose layers are not stock Fp8 (the policy and its reason
+    are in ``utils/scales.py``; a native-fp8 pack already carries the parameter names stock Fp8 builds, and
+    renaming those is what killed Qwen4-35B-A3B-FP8 on 2026-12-04). Drop the fork's fp8-attention q/k/v scales
+    (no stock slot, bf16 KV); MTP: drop
     the fork-private 4-bit draft head (``mtp.lm_head.weight_q4/_scale/_zero``) and, with R9K_MTP_MLP=mxfp4
     (default), re-quantize the MTP experts' fp8 block-128 weights to MXFP4 on load (640-wide experts cannot
     shard by 128 at TP2; quant/ct.py drops that CT group). Draft-only: affects MTP acceptance, never output.
@@ -35,6 +38,7 @@ from vllm.models.qwen4_exp.amd.mtp import Qwen4ExpMTP
 
 from . import lm_heads
 from ..quant.nvfp4 import quantize_mxfp4_search
+from ..utils.scales import NATIVE_FP8, rename_scale, want_scale_rename
 from ..utils import prof, prestage
 from ..attn import qsa as _qsa
 from ..ple import short_conv as _ple_conv
@@ -53,11 +57,6 @@ _DROP_ATTN_SCALE = re.compile(r"\.self_attn\.(attn\.)?[qkv]_scale$")     # bf16 
 _MTP_MLP_FP8 = re.compile(r"(^|\.)mtp\.layers\.\d+\.mlp\.(experts\.\d+|shared_expert)\.(gate|up|down)_proj\."
                           r"weight(_scale_inv|_scale)?$")
 _MTP_EXPERTS_FUSED = re.compile(r"(^|\.)mtp\.layers\.\d+\.mlp\.experts\.(gate_up|down)_proj$")
-
-
-def rename_scale(name: str) -> str:
-    """``weight_scale_inv`` (dequant multiplier, same values/shape as CT's ``weight_scale``) -> CT's name."""
-    return name[: -len("_inv")] if name.endswith(".weight_scale_inv") else name
 
 
 def fp8_block_to_mxfp4(base: str, w: torch.Tensor, scale: torch.Tensor, block: int = 128):
@@ -86,6 +85,7 @@ def target_weights(weights):
     def gen():
         pull = place = 0.0
         seen: dict[str, list] = {}
+        rename = _scale_rename("target")
         if _PROF:
             prof.snap("target start")
             prof.start_stacks()
@@ -109,7 +109,8 @@ def target_weights(weights):
             if _DROP_ATTN_SCALE.search(n):
                 t = now
                 continue
-            n = rename_scale(n)
+            if rename:
+                n = rename_scale(n)
             last[0] = n
             if _PROF:
                 prof.set_current(n)
@@ -184,8 +185,29 @@ def _group(name: str) -> str:
     return "other"
 
 
+def _scale_rename(what: str) -> bool:
+    """Decide the scale-name rewrite once per weight pass, and say what it keyed on.
+
+    The rewrite exists for packs whose layers are compressed-tensors (tcclaviger's Flash-Next). A pack quantized
+    by vLLM's own fp8 method already carries the parameter names stock Fp8 builds, and renaming it is what took
+    down the Qwen4-35B-A3B-FP8 load -- see r9700_vllm/utils/scales.py and notes/qwen4-35b-a3b.md (gate G2)."""
+    quant = None
+    try:
+        from vllm.config import get_current_vllm_config
+        quant = get_current_vllm_config().model_config.quantization
+    except Exception:
+        pass                                    # no resolved config (a bare import, a test): keep the old behaviour
+    env = os.environ.get("R9K_SCALE_RENAME", "")
+    want = want_scale_rename(quant, env)
+    logger.info_once("r9700: scale-name rewrite weight_scale_inv -> weight_scale is %s for the %s pass "
+                     "(resolved quant=%r, R9K_SCALE_RENAME=%r, native-fp8 names=%s)",
+                     "ON" if want else "OFF", what, quant, env, ", ".join(NATIVE_FP8))
+    return want
+
+
 def mtp_weights(weights, mtp_mxfp4: bool):
     dropped, pend = [], {}
+    rename = _scale_rename("draft")
     requant = 0.0
     rq = [0.0, 0.0, 0.0, 0.0]      # _PROF only: [to-GPU (pageable H2D from the mmap'd pages), search, cat+to-CPU, calls]
     n_t, n_b, t_all = 0, 0, time.perf_counter()
@@ -247,7 +269,7 @@ def mtp_weights(weights, mtp_mxfp4: bool):
                 d = pend.pop(base)
                 yield from fp8_block_to_mxfp4(base, d["w"], d["scale"])
             continue
-        yield rename_scale(name), w
+        yield (rename_scale(name) if rename else name), w
     if pend:
         logger.warning("r9700: unpaired MTP fp8 tensors left: %s", list(pend)[:4])
     if _PROF:

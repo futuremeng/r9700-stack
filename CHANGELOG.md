@@ -1,5 +1,72 @@
 # Changelog
 
+## The 35B's first gate run costs 14.5 minutes of production, a console script that had been missing for two days, and a rename this repo wrote for a different pack
+
+Took the window to run `notes/qwen4-35b-a3b.md`'s checklist on the box. `Qwen/Qwen4-35B-A3B-FP8` (56.05 GiB, 33
+shards) pulled, composed through `tools/qwen4moe-shim.py`, and booted. What came out:
+
+**G1 (arch wiring, `--load-format dummy`) is green.** The composed dir resolves to the stock classes
+(`transformers...Qwen4ExpConfig/Qwen4ExpTextConfig/Qwen4ExpVisionConfig`, `architectures
+['Qwen4ExpForConditionalGeneration']`), the plugin attaches through the stock class names as designed, and the
+boot log settles the question this file left open about the 10M-row n-gram table:
+
+```
+Resolved Engram configuration: EngramConfig(cpu_offload=True, ...)
+Initialized AMD PLE embedding ...ngram_embedding: quantization_method=Qwen4ExpPLEFp8EmbeddingMethod,
+    weight_dtype=torch.float8_e4m3fn, weight_device=cpu, pinned=True        (all four ranks)
+Model loading took 11.4 GiB memory and 34.4 s          a worker
+Available KV cache memory: 16.97 GiB -> GPU KV cache size: 1,982,099 tokens  (60.49x at 32k)
+/v1/models -> ['Qwen4-35B-A3B']                                              one name, no alias
+```
+
+so the PLE table is pinned host by vLLM's own default (no flag passed), and the measured KV is **8.97 KiB/token a
+rank** against the 10.2 KB this file estimated. Two of this file's own numbers were wrong: the fp8 n-gram table is
+**19.08 GiB** (128 shards of `[1,250,028 x 128]` F8_E4M3 = 20,480,458,752 elements at 1 B; 4.77 GiB a rank), not
+20.5; and "head_dim 256 (Flash-Next: 128)" is backwards -- the pack this box serves every day declares
+`head_dim: 256`, the 128 is GDN's. Also new: `config.json` carries no `auto_map`, but `tokenizer_config.json` and
+`processor_config.json` do (`Qwen4Tokenizer`, `Qwen4VLProcessor`), and the launcher only adds `--trust-remote-code`
+for `FAM=nemotronh` -- gate G8.
+
+**G2 (real load) failed, and it was ours.** The pack names its expert scales
+`...experts.N.gate_proj.weight_scale_inv`; `r9700_vllm/models/qwen4_exp.py` rewrote every `.weight_scale_inv` to
+`.weight_scale` **unconditionally**, a compat rename written for the tcclaviger Flash-Next packs whose layers are
+compressed-tensors. Stock `Fp8Config` with `weight_block_size` builds `w13_weight_scale_inv` and
+`w2_weight_scale_inv`, so the stream arrived with a name no parameter had:
+
+```
+AttributeError: Layer language_model.model.layers.0.mlp.experts has no parameter 'w13_weight_scale'
+  for checkpoint weight 'language_model.model.layers.0.mlp.experts.0.gate_proj.weight_scale'
+```
+
+four workers, after the 56 GiB had already been read off disk. The policy is now `r9700_vllm/utils/scales.py`
+(vllm-free, so `tests/test_scale_rename.py` runs on stdlib alone -- 19 checks), keyed on the engine's resolved
+quant: `fp8`/`deepseek_v4_fp8` (read off this wheel's registry, and the test re-derives that list from the wheel
+when one is importable, skipping rather than passing when none is) keep the checkpoint's own names; everything
+else keeps the historical rename. Production provably unchanged: the live serve resolves
+`quantization=compressed-tensors` -> rename ON; the 35B resolves `quantization=fp8` -> OFF. `R9K_SCALE_RENAME=0/1`
+forces either arm for a paired run; the draft pass (`mtp_weights`) asks the same question.
+
+**And the landmine under it.** The first relaunch in two days died at `exec` with `No such file or directory`:
+`~/venv-r9700/bin/vllm` had been gone since 2026-12-02 01:43 -- the `cp -al` + `pip uninstall` incident recorded in
+`notes/upstream-0.34-audit.md` removed **both** paths the dist RECORD lists, the restore put back the package and
+nobody regenerated the script, and a running engine never calls the launcher again. Recovered byte-identically
+against the RECORD (190 bytes, sha256 `74061828...4792`), the audit snippet is now in that note, and
+`serve/native-flashnext.sh` refuses in pre-flight (before `STOP`, before the recipe file, before `exec`), telling
+package-gone from script-gone. Rehearsed both ways on the box.
+
+**Window:** STOP 08:20:24 -> production answering 08:35:08 = **14.5 min** (dummy boot + failed real load + the venv
+recovery inside it + restore). One thing logged for next time and not yet explained: the restored production
+reports `811,623 tokens / 5.99 GiB a card` at util 0.96 where `notes/native-4xr9700.md` records 892-915k.
+
+**And the suite was already red on this box, from the merge, not from any of the above.** `tests/test_webui.py`
+(the perception-URL check that arrived with the audio-endpoint commit) reads the port map as
+`. serve/lib/localenv.sh; . serve/lib/ports.sh; r9k_port PERCEPT` and wants a digit; `localenv.sh` prints its
+"local env: ..." notice on **stdout**, so on any box that has `~/.config/r9700-stack/native.env` the answer is
+`local env: ...\n8095` -- not a digit, and the About page's front URL renders empty. The notice goes to stderr
+now: a source-then-echo caller captures stdout as a value, and no launcher captures it (its own log carries both
+streams, so the line is still printed exactly once per process tree). Rehearsed: that command answers `8095`,
+`DRY=1` still says `local env:` once.
+
 ## a request that sends no max_tokens was granted the rest of the window; a launch knob now caps what a request may commit
 
 Stock vLLM's default commitment for a request is **the rest of the window**: four arrived on 2026-11-16 with

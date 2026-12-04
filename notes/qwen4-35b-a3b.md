@@ -24,9 +24,11 @@ Source: the HF model cards and `config.json` of the main package, the RadixArk N
 | Field | Value |
 |---|---|
 | `architectures` | `["Qwen4MoeForConditionalGeneration"]` |
-| `model_type` | `qwen4_moe` |
+| `model_type` | `qwen4_moe` (and `qwen4_moe_text` / `qwen4_moe_vision` one level down -- the rewrite has to reach every nesting level, and `tools/qwen4moe-shim.py` does) |
+| config field names | `indexer_compress_ratio` (not `compress_ratio`), `ngram_vocab_size_base` + `make_ngram_vocab_size_divisible_by` (there is no `ngram_vocab_size`), `indexer_n_heads: 4` (the 16 in the QSA row is `num_attention_heads`, not the indexer's) |
+| tokenizer / processor | **carry `auto_map`** even though `config.json` does not: `tokenizer_config.json` → `tokenization_qwen4.Qwen4Tokenizer`, `processor_config.json`/`preprocessor_config.json` → `processing_qwen4.Qwen4VLProcessor`. The pack also ships `tokenizer-compat/` (`tokenizer.json`/`vocab.json`/`merges.txt` + a `tokenizer_config.json` with `tokenizer_class: TokenizersBackend` and no `auto_map`) -- the no-remote-code fallback. "Neither pack carries an auto_map, so no remote code is needed" is true of the MODEL config only |
 | hidden / layers | 2048 / 40 (3x GDN + 1x QSA period) |
-| QSA | head_dim **256**, 16 Q / 2 KV heads |
+| QSA | head_dim **256**, 16 Q / 2 KV heads -- NOT an unknown: the sibling pack this box serves every day declares `head_dim: 256` (24 Q / 2 KV) and `r9700_vllm/attn/qsa.py` asserts `hd == 256`. The 128 that appears elsewhere in this file is GDN's head size |
 | GDN | 32 V / 16 QK heads, head 128 -> TP must divide 16: 1, 2, 4, 8 |
 | MoE | 256 routed experts, top-8 + 1 shared, inter 512 |
 | PLE | **active**: `ple_layer_ids: [2]`, n-gram table 10M x 2048, `ngram_size: 3` |
@@ -56,7 +58,7 @@ is shared work either way; NVFP4 stays the later variant if the KV pool needs th
 ## 4-card arithmetic (marked by source)
 
 * Weights 57 GiB / 4 = **14.3 GiB resident a card** -- fits with ~16 GiB a card left for KV+activations at util 0.96. (Arithmetic.)
-* PLE fp8: 10M x 2048 x 1 B = **20.5 GiB total, host-pinned** (TP-sharded: 5.1 a rank). (Arithmetic from the table shape.)
+* PLE fp8: **19.08 GiB total, host-pinned** (TP-sharded: **4.77 GiB a rank**). Measured, not estimated: the shards carry 128 x `shard_N.weight` of `[1,250,028 x 128]` in `F8_E4M3` (+ one BF16 `weight_scale` scalar) = 20,480,458,752 elements at 1 B. The shipped row count is **10,000,224**; vLLM pads by `make_ngram_vocab_size_divisible_by=512` to **10,000,384**, i.e. 160 rows the checkpoint does not have -- which is what the `padding_size` argument is for, and worth watching at load. (The 20.5 GiB this line carried was arithmetic on a rounded 10M; both readings were under it.)
 * Host memory, the formula this box measured on Flash-Next (`38.7 PLE-int6 + TP x OFFLOAD_GB + TP x 4.3 + page cache`,
   notes/native-4xr9700.md): swapping the PLE term for the fp8 one gives **20.5 + 4 x OFFLOAD_GB + 17.2 + cache ~= 38 GiB
   at OFFLOAD_GB=0** against 93.8. The swap is arithmetic; the 4 x 4.3 term riding unchanged onto this checkpoint is UNMEASURED.
@@ -76,9 +78,9 @@ trick the EXL3 route already uses (`serve/ds41-exl3.sh` composes its dir the sam
 
 | Gate | What decides it | If it fails |
 |---|---|---|
-| G1 arch wiring | `--load-format dummy` boot of the composed dir: construction reaches the KV-profile line. Dummy proves wiring, not weights | the config rewrite missed a field the stock config class demands |
-| G2 PLE fp8 loader | real load: does the stock fp8 method take an *embedding* target, or does the plugin's int6 hook (`ple/int6.py`, int6-only by design) stand aside silently? | plugin branch: dequant-gather the n-gram rows, or host-resident dequant |
-| G3 QSA head_dim | `attn/qsa.py` `_fits` with head_dim **256** (Flash-Next: 128) | `R9K_QSA=stock` and keep the plugin for the rest |
+| G1 arch wiring | **PASSED 2026-12-04.** `--load-format dummy` boot of the composed dir reached the KV-profile line and served `/v1/models` -> `['Qwen4-35B-A3B']`, one name, no alias. `Model loading took 11.4 GiB / 34.4 s` a worker; `Available KV cache memory: 16.97 GiB` -> `GPU KV cache size: 1,982,099 tokens`, 60.49x at 32k. The plugin attached through the stock class names exactly as planned (`models:Qwen4ExpForConditionalGeneration,Qwen4ExpForCausalLM,Qwen4ExpMTP,...`) | -- |
+| G2 PLE fp8 loader | **half-answered, then the load died one layer earlier.** (a) The embedding question: the boot log answers it -- `Initialized AMD PLE embedding ...ngram_embedding: quantization_method=Qwen4ExpPLEFp8EmbeddingMethod, weight_dtype=torch.float8_e4m3fn, weight_device=cpu, pinned=True` on all four ranks, under `Resolved Engram configuration: EngramConfig(cpu_offload=True, ...)` (that default is vLLM's, not a flag we passed). The int6 hook stood aside as designed (`checkpoint_ple_format()` is not `int6` for this pack). (b) The real load then FAILED in the MoE, before PLE bytes were ever read: `AttributeError: Layer language_model.model.layers.0.mlp.experts has no parameter 'w13_weight_scale' for checkpoint weight '...gate_proj.weight_scale'` -- the pack names those tensors `weight_scale_inv`, and the plugin's **unconditional** `rename_scale` rewrote them to a name stock Fp8's FusedMoE does not have. Fixed (see "Box run" below); G2 must be re-run | the rename is now conditional on the resolved quant; `R9K_SCALE_RENAME=0/1` forces either arm |
+| G3 QSA head_dim | effectively already passed by production: the sibling checkpoint this box serves is `head_dim 256` and the kernel asserts 256, so the number is not new. Still to check on THIS checkpoint: the 16 Q / 2 KV split (sibling: 24 / 2) and `indexer_n_heads 4` | `R9K_QSA=stock` and keep the plugin for the rest |
 | G4 PLE piecewise-replay padding | graphs ON at any depth | backport vllm#62675 (parked since Flash-Next reported `ple_layer_ids=None`); until then EAGER at 1m, graphs a measured opt-in at 32k/256k |
 | G5 reasoning parser | boot with the `qwen3` parser default | probe parser names at boot; the fail is loud |
 | G6 hf_quant_config.json | the MTP draft path reads this file (Super-VL lesson) even when config.json carries quantization_config | the shim synthesizes it from quantization_config (it does, for fp8) |
@@ -88,6 +90,55 @@ Silent-failure watch: the class-name hooks in `attn/qsa.py`, `comm/pipe.py:insta
 `Qwen4Exp*` class names. The compose route maps the arch onto those same stock classes, so they engage by
 construction -- do NOT register a new `Qwen4Moe*` class name unless a gate forces it, because a missed hook is
 silent, not loud.
+
+| G8 tokenizer / processor remote code | NEW (found in the published configs, 2026-12-04): `tokenizer_config.json` and `processor_config.json` carry `auto_map` (`Qwen4Tokenizer`, `Qwen4VLProcessor`), so tokenizer/processor init wants remote code. `serve/native-flashnext.sh` passes `--trust-remote-code` only for `FAM=nemotronh`. G1 got past this -- a dummy boot still builds the tokenizer, so either the remote classes loaded from the pack's own `*.py` (they are linked into the composed dir) or `tokenizer-compat/` answered; which one, the boot log says | pass `--trust-remote-code` for this family, or have the compose step promote `tokenizer-compat/` to the top level |
+
+## Box run, 2026-12-04 -- the first one, and what it cost
+
+**The pack, on disk and verified.** `Qwen/Qwen4-35B-A3B-FP8` = 56.05 GiB over 33 shards, 55 files total, all present
+and every LFS object sha256-matched against the Hub's `lfs.oid`. Plain `hf download` does not work from this box:
+`huggingface.co:443` is not reachable directly (the TCP connect hangs), and the LAN proxy that git carries
+(`192.168.1.200:16236`) is fine for API calls but stalls on big streams -- `hf download` with `https_proxy` set sat
+on two 0-byte `.incomplete` files for a minute. The route that worked, and is what `~/qwen4moe-fetch.sh` now does:
+metadata **and** the `/resolve` 302 through the proxy, the bytes direct from `us.aws.cdn.hf.co` (no proxy, 19-36
+MB/s a stream; 54 MB/s at three), sha256 per shard before the `.part` is moved into place. Measured alternative:
+`hf-mirror.com -L` = 36.7 MB/s aggregate (it 302s to `cas-bridge.xethub.hf.co`) -- usable, and it needs no
+`huggingface.co` contact at all; `MIRROR=1` in the script flips to it.
+
+**Then the landmine.** The first relaunch in two days found `~/venv-r9700/bin/vllm` missing -- gone since 2026-12-02
+01:43, the leftover of the `cp -al` + `pip uninstall` documented in `notes/upstream-0.34-audit.md` (that note's
+"production is back to exactly the 0.32.0 set" covered `site-packages` and missed `bin/`). The launch died at
+`exec`, after the cards had already been cleared. Restored byte-identically against the dist RECORD (190 bytes,
+sha256 `74061828...4792`), and the launcher now refuses in pre-flight instead. Detail + the audit snippet: same note.
+
+**G1 (dummy): green.** Numbers above. Two things worth keeping: `Available KV cache memory 16.97 GiB` ->
+`1,982,099 tokens` at the 32k profile = **8.97 KiB/token a rank**, ~12% better than this file's 10.2 KB estimate;
+and the PLE table is `cpu, pinned=True` by vLLM's own `EngramConfig(cpu_offload=True)` default -- so the host
+memory line above is the right one to budget, and `--engram-config '{"cpu_offload": false}'` (4.77 GiB a card on
+the device) is the knob if host ever becomes the tight side instead.
+
+**G2 (real load): died in the MoE, and it was ours.** The pack names its expert scales
+`...experts.N.gate_proj.weight_scale_inv` (blockwise fp8, `[128,128]`); `r9700_vllm/models/qwen4_exp.py`
+rewrote every `.weight_scale_inv` to `.weight_scale` **unconditionally** -- a compat rename written for the
+tcclaviger Flash-Next packs, whose layers are compressed-tensors. Stock `Fp8Config` with `weight_block_size`
+builds `w13_weight_scale_inv`/`w2_weight_scale_inv`, so the stream arrived with a name no parameter had:
+`has no parameter 'w13_weight_scale'`, four workers, after the 56 GiB had already been read. So the line in the
+Packages table ("the plugin's compat already renames these") was pointing the wrong way: that rename is the bug.
+
+Now: the predicate moved to `r9700_vllm/utils/scales.py` (vllm-free, so `tests/test_scale_rename.py` runs with
+stdlib only), keyed on the engine's resolved quant -- `['fp8', 'deepseek_v4_fp8']`, read off this wheel's
+registry and re-checked against it by the test so a new engine cannot silently un-list a native name.
+Production is unaffected and provably so: the live serve resolves `quantization=compressed-tensors` (rename ON,
+unchanged); the 35B resolves `quantization=fp8` (rename OFF). `R9K_SCALE_RENAME=0/1` forces either arm for a
+paired run. Draft pass (`mtp_weights`) asks the same question -- it re-quants MTP experts from a name it now
+reads correctly.
+
+**Window actually taken:** `STOP=1` 08:20:24 -> production answering 08:35:08 = **14.5 min** for a dummy boot, a
+failed real load, the venv recovery inside it, and the restore. A clean G2 retry should be: real load (~2-4 min
+of reading, watch host: pinned 19.08 + page cache over 56 GiB on a 93.8 GiB box) + KV profiling + gates.
+**Also logged for next time:** the restored production reports `GPU KV cache size: 811,623 tokens / 5.99 GiB a
+card` at 0.96, where `notes/native-4xr9700.md` records 892-915k for that util -- read idle VRAM before the next
+window and settle that drift rather than explaining it afterwards.
 
 ## Decisions (do not re-litigate)
 
@@ -101,23 +152,37 @@ silent, not loud.
 
 ## Open items
 
-* G1-G7 above; the 4 x 4.3 host term; the KV pool line; MTP acceptance at MTP=1 (vllm#55357 names this
+* **G2 re-run** is the next thing on a window: the rename fix is in the tree, unverified on a card. If it clears,
+  the same launch should print the PLE placement line again plus real weight-load seconds, and the KV line moves
+  from a dummy's to the real one.
+* **G8** (tokenizer/processor `auto_map`): decide remote-code vs `tokenizer-compat/` before a 1m launch, because
+  the processor path is where the image-side budget argument lives.
+* G4 (graphs at 32k/256k) is still undecided **and the launcher defaults the wrong way for it**: `EAGER` is set
+  only under `CTX=1m`, so the default 32k launch carries `cudagraph_capture_sizes` with no `--enforce-eager`. If
+  G4 fails, the first default launch is the one that trips. Either set `: ${EAGER:=1}` for this family outside
+  1m, or write down here that 32k boots graphs-on on purpose.
+* The 4 x 4.3 host term; MTP acceptance at MTP=1 (vllm#55357 names this
   architecture tree for the repetition-loop shape -- start correctness at MTP=0, measure acceptance at 1).
 * `R9K_TARGET_LMHEAD/R9K_DRAFT_LMHEAD` default to `mxfp4` (Flash-Next's pack shipped quantized heads; the FP8
-  pack ships BF16 heads). Requant-at-load may just work; A/B it once G1 is green.
+  pack ships BF16 heads). Requant-at-load may just work; A/B it once G2 is green. The live recipe has both at
+  `mxfp4` today.
 * `MM_TP_MODE=data` and the `MM_MIN_PIX=1048576` floor are family-general lessons and carry over; the
   3-deepstack assumptions in `bench/mm_encoder.py` / `bench/mm_preprocessor_ab.py` do NOT apply to this
   checkpoint (no deepstack).
-* `tuning/decode_moe_sweep.py --E 256` has never seen 256 experts on this box.
+* `tuning/decode_moe_sweep.py --E 256` has never seen 256 experts on this box (its own default is `--E 512`).
 * Stopping the engine: kill -9 only (SIGTERM leaves zombie workers holding the cards) -- unchanged.
 
 ## Box checklist (runs on the inference box; this Mac has neither `~/models` nor the venv)
 
 ```bash
+# 0. the pack, on this box: API through the LAN proxy, bytes direct from the CDN, sha256 per shard
+bash ~/qwen4moe-fetch.sh                 # resume-safe; MIRROR=1 switches to hf-mirror (no huggingface.co at all)
 # 1. what the installed engines already know
 ~/venv-r9700/bin/python -c "import transformers as t; from transformers.models.auto.configuration_auto import CONFIG_MAPPING as C; print(t.__version__,'qwen4_moe' in C)"
 ~/venv-r9700/bin/python -c "from vllm.model_executor.models.registry import ModelRegistry; print([a for a in ModelRegistry.get_supported_archs() if 'Qwen4' in a])"
 # 2. the bridge: compose, then verify it says the same thing twice
+#    (re-compose whenever anything new lands in the pack: --check walks the PACK's entries, so a shard that
+#     arrived after composing shows up as "missing or dangling link" rather than being ignored)
 python tools/qwen4moe-shim.py --src ~/models/Qwen4-35B-A3B-FP8 --dst ~/models/Qwen4-35B-A3B-FP8-shim
 python tools/qwen4moe-shim.py --src ~/models/Qwen4-35B-A3B-FP8 --dst ~/models/Qwen4-35B-A3B-FP8-shim --check
 # 3. G1 before any weight download: the five-minute wiring gate

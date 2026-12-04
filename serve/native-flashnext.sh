@@ -264,6 +264,20 @@ if [ "${ENVRECIPE:-0}" != 1 ] && [ "${FORCE:-0}" != 1 ] && [ "${LEFT:-0}" -gt 0 
   echo "  clear them: STOP=1 bash serve/native-flashnext.sh    (FORCE=1 to launch anyway)" >&2
   exit 1
 fi
+# The other half of the pre-flight: the executable itself. A venv's console script is generated per-venv, so the
+# `cp -al` + `pip uninstall` in a clone can remove it from the ORIGINAL venv while the package next to it stays
+# perfectly fine (notes/upstream-0.34-audit.md records exactly that command). Production then ran for two days on
+# a venv whose bin/vllm was gone, because a running process never needs the launcher again -- and the next launch
+# died at `exec` AFTER the GPUs had already been cleared, with the unhelpful `No such file or directory`. Ask now,
+# while a refusal still costs nothing, and say which of the two is missing (package vs script).
+if [ ! -x "$VENV/bin/vllm" ]; then
+  echo "refusing to launch: $VENV/bin/vllm is missing or not executable." >&2
+  echo "  the package can be fine while only the console script is gone -- ask it:" >&2
+  echo "    LD_LIBRARY_PATH=<the OPENMPI= path above> $VENV/bin/python3 -c 'import vllm; print(vllm.__version__)'" >&2
+  echo "  if that answers, regenerate the script from the dist RECORD (notes/upstream-0.34-audit.md has the recipe)." >&2
+  [ "${DRY:-0}" = 1 ] || exit 1
+  echo "r9700: WARN DRY=1 anyway, so the launch line below would fail at exec on this box" >&2
+fi
 
 # Defaults by tensor-parallel size. NBT=8192 / NSEQ=32 are measured at TP4 with everything resident in VRAM:
 # the chunk is +5.4% prefill at 7.8k (9,331 -> 9,831) and +3.5% at 31k, +4.4% aggregate at conc 16, for 64k KV

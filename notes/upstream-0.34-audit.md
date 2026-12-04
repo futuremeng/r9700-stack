@@ -195,3 +195,50 @@ and `orjson 3.13.0` in it, and nothing else; production `~/venv-r9700` is back t
 The wheel is at `~/dl/wheels/vllm-0.34.0+rocm100-cp312-cp312-manylinux_2_34_x86_64.whl`. Delete `~/venv-034` when the
 question is settled (it is hard links: `rm -r` frees nothing but the few files that differ, and cannot hurt
 production either way).
+
+## The other half of that cleanup never happened, and it surfaced at the first relaunch (2026-12-04)
+
+The line above -- "production `~/venv-r9700` is back to exactly the 0.32.0+rocm723 set" -- was true of
+`site-packages` and false of `bin/`. The `pip uninstall` in the clone removed **both** of the paths the dist's
+RECORD lists: the package **and** the console script. The restore put back the package; nobody regenerated
+`~/venv-r9700/bin/vllm`. `bin/`'s mtime (`Dec 2 01:43`) is the trace, and it sat there because a running engine
+never calls the launcher again: production had been up since 12-01 15:38, so the first relaunch in two days was
+the first check. It died at `exec` -- *after* `STOP=1` had already cleared the cards -- with the least useful
+message in this file's radius:
+
+    serve/native-flashnext.sh: line 664: /home/jiulu/venv-r9700/bin/vllm: No such file or directory
+
+**Ask the dist, not your memory** (any venv, prints every console script the RECORDs promise and the disk lacks):
+
+    ~/venv-r9700/bin/python3 - <<'PY'
+    import os, csv
+    V=os.path.expanduser("~/venv-r9700"); SP=V+"/lib/python3.12/site-packages"
+    miss=[]
+    for d in sorted(os.listdir(SP)):
+        rec=os.path.join(SP,d,"RECORD")
+        if not (d.endswith(".dist-info") and os.path.exists(rec)): continue
+        for row in csv.reader(open(rec)):
+            if row and row[0].startswith("../../../bin/"):
+                p=os.path.join(V,"bin",os.path.basename(row[0]))
+                if not os.path.exists(p): miss.append((d.replace(".dist-info",""),os.path.basename(p)))
+    print("\n".join(f"  {s}  <- {d}" for d,s in miss) or "  nothing missing")
+    PY
+
+On this box that returned exactly one real casualty (`vllm <- vllm-0.32.0+rocm723`; the `jp` row is jmespath's
+compiled entry script and serves nothing).
+
+**Regenerating it is a RECORD check, not a guess.** RECORD promises `../../../bin/vllm,sha256=74061828...,190`;
+take the clone's copy of the same script (its body is identical, its shebang names the clone), rewrite the
+shebang to the venv that owns the dist, and compare the hash:
+
+    body=$(tail -n +2 ~/venv-034/bin/vllm)
+    printf '#!/home/jiulu/venv-r9700/bin/python3\n%s\n' "$body" > /tmp/vllm-shim
+    # 190 bytes == RECORD's size; sha256 740618287b7382c8...4792 == RECORD's hash  -> byte-identical
+    install -m 755 /tmp/vllm-shim ~/venv-r9700/bin/vllm
+    ~/venv-r9700/bin/vllm --version          # -> 0.32.0+rocm723
+
+**Now guarded at the only moment a refusal is cheap.** `serve/native-flashnext.sh` checks `-x $VENV/bin/vllm`
+in its pre-flight -- before `STOP`, before the recipe file, before `exec` -- and separates the two failure modes
+(package fine / script gone, which is what this was) instead of saying "No such file or directory" at `exec`.
+Rehearsed on the box: hide the script, `FORCE=1 ... bash serve/native-flashnext.sh` -> exit 1 with the
+diagnostic; restore it, `DRY=1` -> the launch line prints again.

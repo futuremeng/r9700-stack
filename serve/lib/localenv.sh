@@ -49,12 +49,15 @@ if [ -f "$LOCAL_ENV" ]; then
   # Said once per process TREE, not once per launcher: serve/sidecars.sh sources the file and then starts six
   # children that source the same file, and each of them would otherwise report the same twenty-odd names it
   # left alone. The marker rides down in the environment, which is exactly the fact being reported.
+  # To STDERR, because a source-then-echo caller captures stdout as a value: tests/test_webui.py reads the port
+  # map with `. serve/lib/localenv.sh; . serve/lib/ports.sh; r9k_port PERCEPT`, and this notice glued in front of
+  # the number made that answer "local env: ...\n8095" -- not a digit, and the About page's front URL went empty.
   if [ -z "${R9K_LOCAL_ENV_NOTED:-}" ]; then
     export R9K_LOCAL_ENV_NOTED=1
     if [ ${#_r9k_keep[@]} -gt 0 ]; then
-      echo "local env: $LOCAL_ENV (${#_r9k_keep[@]} name(s) already in the environment left alone: ${_r9k_keep[*]%%=*})"
+      echo "local env: $LOCAL_ENV (${#_r9k_keep[@]} name(s) already in the environment left alone: ${_r9k_keep[*]%%=*})" >&2
     else
-      echo "local env: $LOCAL_ENV"
+      echo "local env: $LOCAL_ENV" >&2
     fi
   fi
 fi
