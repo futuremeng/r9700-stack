@@ -1,5 +1,46 @@
 # Changelog
 
+## We had it wrong: **AITER and FlyDSL are installed on this box**, and the pinned wheel gates RDNA4 by name -- new arm `AITER=1`. Plus the answer on moving the vLLM pin: no, and the reason is upstream state, not our plugin
+
+**The correction.** `notes/qwen4-35b-a3b.md` has been carrying "AITER is not installed on this box
+(`find_spec('aiter')` -> False, no `flydsl` either)". It is installed: **`amd-aiter 0.1.24.post1` and `flydsl 0.3.4.1`
+in `~/venv-r9700`**. The probe ran against the wrong interpreter -- these imports need
+`LD_LIBRARY_PATH=$HOME/opt/openmpi/usr/lib/x86_64-linux-gnu`, the same missing path that fakes out ~60 tests (documented in
+the box checklist). Same class of mistake, different symptom.
+
+**What is better than merely present: the wheel knows this architecture.** `rocm_aiter_ops.is_rdna_aiter_enabled()`
+(`vllm/_aiter_ops.py:2139`) is "library present + `on_rdna4()` + the user enabled aiter", and its docstring states that on
+gfx12 **only aiter's Triton kernels exist (no CK build)**. Every probe behind
+`is_rdna_gdn_triton_kernels_available()` resolves in the installed wheel --
+`aiter/ops/triton/conv/causal_conv1d_update_single_token.py`, `aiter/ops/triton/gated_delta_net/`, and
+`fused_rms_gated_fp8_group_quant` (`ops/triton/quant/fused_fp8_quant.py:396`) -- i.e. the GDN half of this model (30 of its
+40 layers) plus its fp8 quant fusion. Sub-flags default ON under the umbrella (`_LINEAR`, `_MOE`, `_RMSNORM`);
+`sparse_indexer_topk_backend` and `LinearBackend` both accept `"aiter"`. And **upstream's AMD recipe column for this exact
+model sets `VLLM_ROCM_USE_AITER=1`** (we noted that column weeks ago and read it as an unusable knob because of the same
+false premise). Added: **`AITER=1`** launcher arm (exports the env, announces it on stdout, pinned by a DRY assertion in
+`tests/test_qwen4moe_shim.py` both ways: present when set, absent by default). Measured on this box: **nothing yet** -- the
+boot is the gate, so it needs a window.
+
+**What speed we can promise, now written down instead of implied** (new section in the notes, TP4/256k/graphs unless said
+otherwise): *measured* -- graphs already in production (3.8x per stream), `MTP=1` **+49-51% aggregate** (830-837 ->
+1,243-1,251 at c16) at the cost of 13/48 vs 4/48 answers moving, and nvfp4 KV **+49.1% pool** (capacity, not decode);
+*arm exists, unmeasured* -- `NSEQ` 16 -> 64 (our own ceiling; the only same-model curve is Radiance's x1.55 aggregate to
+c64 while per-user falls 61 -> 23.7) and `AITER=1`; *kernel gap, no local number* -- the 1.7x decode gap to Radiance,
+which cannot be priced until gate G15 profiles one decode step. `MAMBA_SSM=float32` (G19) is listed as **not** a speed
+lever, explicitly, so it stops being asked about.
+
+**And the pin question.** Checked rather than remembered: v0.34.0 is still newest (2026-11-16), and **all three PRs we
+would upgrade for are still open** -- #71659 `[Model] Add Qwen4 MoE` (12 commits, +5,437/-836: the native `qwen4_moe` tree
+that would retire our shim), #66130 FlyDSL MXFP4 linear for gfx1200/1201 (+2,596/-15, wants FlyDSL >= 0.4.0 while we carry
+0.3.4.1), #71090 RDNA serving fixes (+162/-13). So an upgrade delivers none of what we want. What it costs is already
+quantified in `notes/upstream-0.34-audit.md`: the plugin is the cheap part (**18/18 pieces attach, import clean**, one patch
+`spec:mtp` lost its target); the expensive part is that the 0.34 wheel is `+rocm100` pinning `torch==2.13.0+rocm10.0.0`
+plus gfx1201 SDK packages, against this box's **ROCm-7.2 python userspace on a ROCm-10.1 system and a 7.1.9 KMD** -- a
+multi-GB platform migration, priced there at 5-30 min downtime for a smoke pass and 3.5-5 h across two windows for a
+publishable paired run (`--block-size` 16 -> 64, KV-after-capture sizing, MTP acceptance, paired GSM8K all re-measured).
+**Decision: hold `0.32.0+rocm723`; spend the next windows on `AITER=1` and `NSEQ=64`, which are arms on the pin we ship.**
+Production untouched (TP4/256k/graphs/MTP=0, pool 2,902,889).
+
 ## Third set of same-model receipts: `machddev/radiance-r9700-qwen4` (Radiance 2.4.1, 2×R9700 TP=2) decodes this model **1.73x faster on half the cards** -- and one flag in its losslessness recipe is something we were never setting (gate G19)
 
 Read the repo rather than the README. Created **2026-12-04T12:02:55Z**, pushed 53 s later; a full import of Radiance 2.4.1

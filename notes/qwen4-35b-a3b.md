@@ -230,11 +230,27 @@ Everything below is quoted from the PR/repo text, not measured here, and each li
   **AITER QSA indexer scoring and fused GDN prefill on AMD**, NVFP4 K/V for the QSA layers (FlashInfer on
   SM100/103/89/90 -- NVIDIA only, not our path) and new kernels under `csrc/qwen4_exp/`. Action: watch it, do not
   build on it; if it merges, the shim retires and the plugin's class-name hooks have to be re-checked against it.
-* **AITER is not installed on this box** (`find_spec('aiter')` -> False, no `flydsl` either) while upstream's own
-  AMD CI for **gfx1201** runs GPQA both with and without AITER (vllm#71689, open), #71659 lists AITER QSA indexer
-  scoring for AMD, and AITER itself has gfx1201-specific work landing now (ROCm/aiter#9015 config-driven decode
-  crossover for gfx1201; #7558 fused_moe Swiglu MXFP4 shape fix; the FlyDSL MoE v2 series #9209/#9204). Action:
-  A/B AITER on the 35B -- the QSA indexer and fused_moe are exactly the two paths our plugin carries in Triton.
+* **AITER IS installed on this box -- the previous bullet said the opposite, and that was wrong.** `amd-aiter
+  0.1.24.post1` and `flydsl 0.3.4.1` both live in `~/venv-r9700`; the probe that printed `find_spec('aiter') -> False`
+  ran against the wrong interpreter. These imports need `LD_LIBRARY_PATH=$HOME/opt/openmpi/usr/lib/x86_64-linux-gnu`
+  -- the same trap that fakes out ~60 tests. More than present: the pinned wheel gates RDNA4 **by name**.
+  `rocm_aiter_ops.is_rdna_aiter_enabled()` (`vllm/_aiter_ops.py:2139`) is "library present + `on_rdna4()` + the user
+  enabled aiter", and its docstring is explicit that on gfx12 **only aiter's Triton kernels exist (no CK build)**. The
+  three probes behind `is_rdna_gdn_triton_kernels_available()` all resolve in the installed wheel:
+  `aiter/ops/triton/conv/causal_conv1d_update_single_token.py`, `aiter/ops/triton/gated_delta_net/`, and
+  `fused_rms_gated_fp8_group_quant` (`aiter/ops/triton/quant/fused_fp8_quant.py:396`) -- i.e. the GDN half of this
+  model (30 of 40 layers) plus its fp8 quant fusion. Sub-flags default ON under the umbrella: `VLLM_ROCM_USE_AITER_LINEAR`,
+  `_MOE`, `_RMSNORM`; `sparse_indexer_topk_backend` accepts `"aiter"`; `LinearBackend` accepts `"aiter"`. Upstream's AMD
+  recipe column for **this exact model** sets `VLLM_ROCM_USE_AITER=1`. **Measured here: nothing.** Launcher arm added:
+  `AITER=1` (exports the env, says so on stdout, pinned by a DRY assertion) -- the boot is the gate. Note also that
+  flydsl 0.3.4.1 sits *below* the >= 0.4.0 #66130 asks for, and that flydsl is what `vllm/models/deepseek_v41/amd/mono`
+  (the `--monokernel` family, not available for this family in 0.32) imports.
+* **Upstream's AITER-for-gfx1201 pace is worth following**: AMD's own CI runs GPQA on **gfx1201** both with and without
+  AITER (vllm#71689, open), #71659 lists AITER QSA indexer scoring for AMD, and AITER itself has gfx1201-specific work
+  landing now (ROCm/aiter#9015 config-driven decode crossover for gfx1201; #7558 fused_moe Swiglu MXFP4 shape fix; the
+  FlyDSL MoE v2 series #9209/#9204). Action: A/B `AITER=1` on the 35B -- the QSA indexer and fused_moe are exactly the
+  two paths our plugin carries in Triton, so this is the arm most likely to interact with our own kernels in both
+directions.
 * **vllm#66130 "[ROCm] Add a FlyDSL MXFP4 linear backend for RDNA4"** -- open, 23 commits, `Rdna4Mxfp4LinearKernel`
   for **gfx1200/gfx1201** using native FP8 WMMA, requiring released FlyDSL >= 0.4.0; its numerical suite is
   reported passing on a Radeon AI PRO R9700. Dense linears, not MoE -- so it targets the Flash-Next
@@ -340,8 +356,9 @@ headline 288-320 is their best case (4-bit weights, 4 draft tokens, one stream).
 in the order I would chase it:
 
 1. **4-bit experts.** Decode on a 3B-active MoE is expert-weight bandwidth, and IQ4_XS moves ~4.25 bits where we
-   move 8. On gfx1201 the named paths are vllm#66130 (FlyDSL MXFP4 linear for gfx1200/1201, needs FlyDSL >= 0.4.0)
-   and AITER's fused_moe MXFP4 work (aiter#7558) -- neither is installed on this box.
+   move 8. On gfx1201 the named paths are vllm#66130 (FlyDSL MXFP4 linear for gfx1200/1201, needs FlyDSL >= 0.4.0 --
+   our flydsl is 0.3.4.1) and AITER's fused_moe MXFP4 work (aiter#7558) -- both live in a wheel that **is** installed
+   (amd-aiter 0.1.24.post1) but has never been switched on for a boot on this box.
 2. **A 4-bit PLE/Engram table.** Theirs is `per_layer_token_embd.weight` at IQ4_NL = **11.5 GB**, kept in shard 2
    and read from RAM (`--ple-gguf`, `--ple-io ram`) -- the same table we carry at **19.08 GiB in fp8**, pinned.
    Our host RAM is the tightest resource this box has shown (75.5 GiB used with graphs ON), so 7-8 GiB of host
@@ -589,6 +606,44 @@ Capacity, in our own measured units (5,986 B/token/rank today, of which 5,120 is
   that settles it, and if nvfp4 lands measurably worse than fp8 that is the first suspicion.
 * **Block size 1792 has a second-order cost** we have not quantified: coarser paging for prefix caching and scheduling. Worth
   measuring in P2 rather than arguing about.
+
+## What speed can we actually promise on this family, ranked by how well we know it (2026-12-04)
+
+Three different things got mixed together in "how fast can it go", so they are separated here: **measured** (a number this
+box produced), **arm exists but unmeasured** (one flag, and the boot is the gate), and **kernel gap** (no number exists
+because nobody has profiled the step). Every number is TP4 unless stated, 256k, graphs, unless stated.
+
+| lever | state | what we can say |
+|---|---|---|
+| CUDA graphs | **in production, measured** | 3.8x per-stream at 256k (21.4 -> 80.3 tok/s at c16); costs ~10% of the pool and ~20 GiB host RAM at capture |
+| `MTP=1` drafter | **measured, deliberately off** | **+49-51% aggregate** (830-837 -> 1,243-1,251 at c16; 52 -> 80 tok/s per stream), pool -16%, and **13/48 vs 4/48** greedy answers moved. The flag exists; the decision is now makeable on `moved-and-wrong` (G16) instead of on movement |
+| KV in nvfp4 (G18) | **measured at allocation level** | **+49.1% pool** (2,509,549 -> 3,742,105 tokens at CTX=32k dummy). Capacity, not speed: it becomes real only after the P3 writer + P4 reader, and its payoff is more concurrency/depth, not faster decode |
+| `NSEQ` 16 -> 64 | **arm does not exist yet; ceiling is ours** | Unknown. The only same-model curve we have is Radiance's: c16 977 -> c32 1,259 -> c64 1,516 -> c128 1,709 aggregate, i.e. **x1.55 to c64** while per-user falls 61 -> 23.7 tok/s. Treat "aggregate up, per-stream down, sublinear" as the expectation to test, not a claim |
+| **AITER RDNA4 Triton paths** | **arm added today (`AITER=1`), never booted** | The cheapest big-ticket unknown we have. The library and the wheel gates are both present (bullet in Decisions above), it covers GDN kernels, fp8 quant fusion, `linear`/`moe`/`rmsnorm` sub-flags and an `aiter` indexer top-k backend, and **upstream's AMD recipe for this model turns it on**. Expect anything from "no effect / fails to attach" to "a real chunk of the 1.7x kernel gap" -- which is exactly why it gets a window before anything harder |
+| the 1.7x gap to Radiance | **no local number exists** | Two external witnesses say our per-step cost on gfx1201 is the wall (their *unoptimized* baseline: 157.8 tok/s on 2 cards vs our ~100 on 4; sincoice's block-FP8 MoE rewrite 63.51 -> 12.50 ms). Until G15 profiles one decode step (MoE vs attention vs GDN vs AR), any prediction of what closes it is a guess dressed as a plan |
+
+`MAMBA_SSM=float32` (G19) is **not** on this table as a speed lever: it is a stability lever that should cost a little
+speed and some pool. Putting it here only to say so, because it will otherwise be asked about.
+
+## Should we move the vLLM pin for this model? No -- and the reason is upstream state, not our plugin (2026-12-04)
+
+Checked against GitHub today rather than remembered: v0.34.0 is still the newest release (2026-11-16), and **the three
+PRs we would be upgrading *for* are all still open** -- #71659 `[Model] Add Qwen4 MoE` (open, 12 commits, +5,437/-836: the
+native `qwen4_moe` tree that would retire our shim), #66130 FlyDSL MXFP4 linear for gfx1200/1201 (open, +2,596/-15),
+#71090 RDNA serving fixes (open, +162/-13). So an upgrade buys none of the three things we actually want.
+
+What it would cost is already measured by `notes/upstream-0.34-audit.md`, and the answer was not our code: **18/18 plugin
+pieces attach and the import is clean**, one patch (`spec:mtp`) lost its target -- but the 0.34 wheel is `+rocm100` and
+pins `torch==2.13.0+rocm10.0.0` plus the gfx1201 SDK packages off AMD's index, while this box runs a **ROCm 7.2 python
+userspace on a ROCm 10.1 system and a 7.1.9 KMD**. That is a platform migration, multi-GB, not a pin bump; and the audit
+already cost us once (the `bin/vllm` console script vanished with the clone's `pip uninstall` and bit the first relaunch --
+now guarded in pre-flight). Priced there too: 5-30 min of downtime for a smoke pass, 3.5-5 h across two windows for a
+paired publishable run, with `--block-size` 16 -> 64, KV-after-graph-capture sizing, MTP acceptance and a paired GSM8K all
+needing re-measurement.
+
+**So: stay on `0.32.0+rocm723`, and spend the next windows on `AITER=1` and `NSEQ=64`** -- both are arms on the pin we
+ship. Move the pin when the thing that justifies it lands (native `qwen4_moe` merged, or an AMD recipe that requires the
+newer `amd-aiter` 0.1.28 line and a ROCm-10 python side), and then run the audit's launch protocol, not a fresh evaluation.
 
 ## A third same-model witness: `machddev/radiance-r9700-qwen4` (Radiance 2.4.1 tuned for 2×R9700, TP=2) -- and the one flag in its losslessness recipe we do not have (2026-12-04)
 

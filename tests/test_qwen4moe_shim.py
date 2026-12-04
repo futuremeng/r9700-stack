@@ -282,6 +282,9 @@ with tmpdir() as t:
     ck("gate G19: the GDN recurrent-state dtype is one flag away, and the default line stays untouched",
        "--mamba-ssm-cache-dtype float32" in dry_launch(dst, MAMBA_SSM="float32")
        and "--mamba-ssm-cache-dtype" not in dry_launch(dst))
+    ck("AITER=1 says out loud that it turned the wheel's gfx12 AITER paths on (we had wrongly logged aiter as absent)",
+       "VLLM_ROCM_USE_AITER=1" in dry_launch_all(dst, AITER="1")
+       and "VLLM_ROCM_USE_AITER=1" not in dry_launch_all(dst))
 
 # ------------------------------------------------------------------------------------- gate G14's TP/DP arm
 # TP=2 x DP=2 is the capacity arm the KV arithmetic points at (5,986 B/token/rank against 5,120 for one KV head: TP4 holds

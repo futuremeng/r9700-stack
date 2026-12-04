@@ -281,6 +281,19 @@ export GPU_MAX_HW_QUEUES=${HWQ:-1} HSA_ENABLE_MWAITX=${MWAITX:-1} OMP_NUM_THREAD
 export R9K_MTP_QUANT_ROWS PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 export R9K_LIB=$SO VLLM_CACHE_ROOT=${VLLM_CACHE_ROOT:-$HOME/vllm-native-cache} TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$HOME/vllm-native-triton}
 
+# AITER=1 (arm opened 2026-12-04; notes/qwen4-35b-a3b.md). We had recorded "AITER is not installed here" -- that was
+# wrong: amd-aiter 0.1.24.post1 and flydsl 0.3.4.1 are both in this venv (the earlier probe missed it). The pinned
+# wheel gates RDNA4 explicitly -- rocm_aiter_ops.is_rdna_aiter_enabled() (vllm/_aiter_ops.py:2139) is "library present
+# + on_rdna4() + the user enabled aiter", and its docstring says on gfx12 only aiter's Triton kernels exist (no CK
+# build). The three probes behind is_rdna_gdn_triton_kernels_available() all resolve in the installed aiter:
+# ops/triton/conv/causal_conv1d_update_single_token.py, ops/triton/gated_delta_net/, and fused_rms_gated_fp8_group_quant
+# (ops/triton/quant/fused_fp8_quant.py:396). Upstream's AMD recipe column for this exact model sets VLLM_ROCM_USE_AITER=1.
+# UNMEASURED on this box: the boot is the gate. Sub-flags default ON once the umbrella is on (LINEAR, MOE, RMSNORM).
+if [ "${AITER:-0}" = 1 ]; then
+  export VLLM_ROCM_USE_AITER=1
+  echo "r9700: AITER=1 -> VLLM_ROCM_USE_AITER=1 (gfx1201: Triton paths only, no CK build -- sub-flags LINEAR/MOE/RMSNORM default on)"
+fi
+
 # Pre-flight. Measured 2026-10-31: SIGTERM does not stop the ranks -- pkill'ing the API server leaves four
 # VLLM::Worker_TP* holding 27-31 GiB a card, and the next launch dies with "Free memory on device cuda:0
 # (0.0/31.86 GiB)". Refuse rather than eat a 2-minute failure; STOP=1 clears them, FORCE=1 launches anyway.
