@@ -71,6 +71,25 @@ ck("an empty override means no opinion, not 'off'", S.want_scale_rename("fp8", "
 ck("a garbage override is ignored rather than treated as a 0",
    S.want_scale_rename("fp8", "maybe") is False and S.want_scale_rename("gptq", "maybe") is True)
 
+# ---- the second rewrite that has to be asked: the MTP experts' fp8 -> MXFP4 pack-up ----
+# Same trap, other pass: the plugin re-quants the draft's experts to MXFP4 (parameters `*_weight_packed`) because
+# the tcclaviger pack's 640-wide experts cannot shard by 128 at TP2. A stock-fp8 pack's FusedMoE has
+# `w2_weight_scale_inv`, so packed MXFP4 is a load failure, not a variant.
+for q in ("fp8", "deepseek_v4_fp8"):
+    ck(f"native fp8 method {q!r}: MTP MXFP4 pack-up OFF (the draft MoE would be handed *_weight_packed it lacks)",
+       S.want_mtp_mxfp4(q) is False)
+for q in ("compressed-tensors", "gptq", "modelopt_mixed"):
+    ck(f"quant {q!r}: MTP MXFP4 pack-up ON (the reason it exists, unchanged)", S.want_mtp_mxfp4(q) is True)
+ck("R9K_MTP_MLP=mxfp4 still forces it ON even for a native-fp8 pack (an arm a gate may want to run)",
+   S.want_mtp_mxfp4("fp8", "mxfp4") is True)
+ck("R9K_MTP_MLP=off|stock|none forces it OFF for a CT pack too", all(
+    S.want_mtp_mxfp4("compressed-tensors", v) is False for v in ("off", "stock", "none")))
+ck("unset R9K_MTP_MLP is what makes the predicate speak",
+   S.want_mtp_mxfp4("fp8", "") is False and S.want_mtp_mxfp4("compressed-tensors", "") is True)
+_mx_src = open(os.path.join(ROOT, "r9700_vllm", "models", "qwen4_exp.py")).read()
+ck("the model file passes the RAW R9K_MTP_MLP env -- the old `get(..., \"mxfp4\")` default would silence the predicate",
+   'os.environ.get("R9K_MTP_MLP", "")' in _mx_src and 'get("R9K_MTP_MLP", "mxfp4")' not in _mx_src)
+
 # ---- the drift guard: the native list must still be what the installed wheel says ----
 try:
     from vllm.model_executor.layers.quantization import QUANTIZATION_METHODS, get_quantization_config

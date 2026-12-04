@@ -21,6 +21,8 @@ Run: ./.venv/bin/python3 tests/test_qwen4moe_shim.py     (stdlib only)
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -62,6 +64,12 @@ def pack(root: Path, *, hf_quant=False, quant=True, extra_dirs=True):
     for name in ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors",
                  "model.safetensors.index.json", "tokenizer.json", "preprocessor_config.json"):
         (root / name).write_bytes(b"\x00" * 16)
+    # The real pack ships its chat template ONLY under tokenizer-compat/ -- there is no top-level
+    # chat_template.jinja. That is what makes /v1/chat/completions 400 on a serve that otherwise answers
+    # /v1/completions perfectly (gate G8), so the fake pack mirrors it exactly rather than being tidier than
+    # the thing it stands in for.
+    (root / "tokenizer-compat").mkdir(exist_ok=True)
+    (root / "tokenizer-compat" / "chat_template.jinja").write_text("{% for m in messages %}{{ m.content }}{% endfor %}")
     if hf_quant:
         (root / "hf_quant_config.json").write_text(json.dumps(
             {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128]}))
@@ -191,6 +199,37 @@ with tmpdir() as t:
     except SystemExit as e:
         ck("a real file shadowing a pack file in --dst is refused without --force",
            "real file" in str(e), str(e))
+
+# --------------------------------------------------------------------------------------------- the launcher side
+# The bridge is only half a route: serve/native-flashnext.sh has to detect the family (from the sidecar, not from
+# config.json -- rewriting those strings is what the compose step does) and then pass what THIS family needs.
+# G8's whole point is that a missing chat template is silent until a client asks for /v1/chat/completions, so the
+# flag being on the launch line is the guard, and a DRY run is the way to read it without a card.
+def dry_launch(model_dir: Path) -> str:
+    env = dict(os.environ, DRY="1", FORCE="1", EAGER="1", MODEL=str(model_dir))
+    r = subprocess.run(["bash", os.path.join(ROOT, "serve", "native-flashnext.sh")],
+                       cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+    return next((ln for ln in r.stdout.splitlines() if ln.startswith("launch:")), "")
+
+
+with tmpdir() as t:
+    src, dst = pack(t / "FP8"), t / "shim"
+    S.compose(src, dst)
+    ck("the composed dir reaches the template where the pack actually keeps it (tokenizer-compat/)",
+       (dst / "tokenizer-compat" / "chat_template.jinja").is_file())
+    line = dry_launch(dst)
+    want = f"--chat-template {dst / 'tokenizer-compat' / 'chat_template.jinja'}"
+    ck("a qwen4moe launch carries --chat-template at the pack's own copy (G8: without it /v1/chat/completions 400s)",
+       want in line, line[-160:] if line else "no launch line")
+    ck("...and the family is still detected from the sidecar, not by grepping the config it rewrote",
+       "--served-model-name Qwen4-35B-A3B" in line)
+
+with tmpdir() as t:
+    src, dst = pack(t / "FP8"), t / "shim"
+    shutil.rmtree(src / "tokenizer-compat")            # a pack that really has no template anywhere
+    S.compose(src, dst)
+    ck("no tokenizer-compat in the pack -> no --chat-template invented out of thin air",
+       "--chat-template" not in dry_launch(dst))
 
 print("PASS (0 failing)" if not fail else f"FAIL ({fail} failing)")
 sys.exit(1 if fail else 0)

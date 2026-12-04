@@ -38,7 +38,7 @@ from vllm.models.qwen4_exp.amd.mtp import Qwen4ExpMTP
 
 from . import lm_heads
 from ..quant.nvfp4 import quantize_mxfp4_search
-from ..utils.scales import NATIVE_FP8, rename_scale, want_scale_rename
+from ..utils.scales import NATIVE_FP8, rename_scale, want_mtp_mxfp4, want_scale_rename
 from ..utils import prof, prestage
 from ..attn import qsa as _qsa
 from ..ple import short_conv as _ple_conv
@@ -185,18 +185,21 @@ def _group(name: str) -> str:
     return "other"
 
 
+def _resolved_quant() -> str | None:
+    try:
+        from vllm.config import get_current_vllm_config
+        return get_current_vllm_config().model_config.quantization
+    except Exception:
+        return None                               # no resolved config (a bare import, a test)
+
+
 def _scale_rename(what: str) -> bool:
     """Decide the scale-name rewrite once per weight pass, and say what it keyed on.
 
     The rewrite exists for packs whose layers are compressed-tensors (tcclaviger's Flash-Next). A pack quantized
     by vLLM's own fp8 method already carries the parameter names stock Fp8 builds, and renaming it is what took
     down the Qwen4-35B-A3B-FP8 load -- see r9700_vllm/utils/scales.py and notes/qwen4-35b-a3b.md (gate G2)."""
-    quant = None
-    try:
-        from vllm.config import get_current_vllm_config
-        quant = get_current_vllm_config().model_config.quantization
-    except Exception:
-        pass                                    # no resolved config (a bare import, a test): keep the old behaviour
+    quant = _resolved_quant()
     env = os.environ.get("R9K_SCALE_RENAME", "")
     want = want_scale_rename(quant, env)
     logger.info_once("r9700: scale-name rewrite weight_scale_inv -> weight_scale is %s for the %s pass "
@@ -449,7 +452,14 @@ class R9kQwen4ExpMTP(Qwen4ExpMTP):
         _memsnap.install(self)
 
     def load_weights(self, weights):
-        loaded = super().load_weights(mtp_weights(weights, os.environ.get("R9K_MTP_MLP", "mxfp4") == "mxfp4"))
+        # R9K_MTP_MLP passes through RAW: an unset value means "ask the checkpoint" (utils/scales.py), and a
+        # native-fp8 pack must NOT get MXFP4-packed MTP experts -- its FusedMoE parameters are ..._scale_inv.
+        mxfp4 = want_mtp_mxfp4(_resolved_quant(), os.environ.get("R9K_MTP_MLP", ""))
+        logger.info_once("r9700: MTP expert re-quant fp8-block128 -> MXFP4 is %s (resolved quant=%r, "
+                         "R9K_MTP_MLP=%r) -- packing them would hand a stock-Fp8 MoE parameters it does not "
+                         "have (*_weight_packed)", "ON" if mxfp4 else "OFF", _resolved_quant(),
+                         os.environ.get("R9K_MTP_MLP", ""))
+        loaded = super().load_weights(mtp_weights(weights, mxfp4))
         _hc.quantize_fp8(self)                         # fp8 hc weights need the loaded checkpoint
         _make_shadow(self, self.lm_head, "R9K_DRAFT_LMHEAD", "MTP draft")
         return loaded

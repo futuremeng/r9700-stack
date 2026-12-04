@@ -79,10 +79,11 @@ trick the EXL3 route already uses (`serve/ds41-exl3.sh` composes its dir the sam
 | Gate | What decides it | If it fails |
 |---|---|---|
 | G1 arch wiring | **PASSED 2026-12-04.** `--load-format dummy` boot of the composed dir reached the KV-profile line and served `/v1/models` -> `['Qwen4-35B-A3B']`, one name, no alias. `Model loading took 11.4 GiB / 34.4 s` a worker; `Available KV cache memory: 16.97 GiB` -> `GPU KV cache size: 1,982,099 tokens`, 60.49x at 32k. The plugin attached through the stock class names exactly as planned (`models:Qwen4ExpForConditionalGeneration,Qwen4ExpForCausalLM,Qwen4ExpMTP,...`) | -- |
-| G2 PLE fp8 loader | **half-answered, then the load died one layer earlier.** (a) The embedding question: the boot log answers it -- `Initialized AMD PLE embedding ...ngram_embedding: quantization_method=Qwen4ExpPLEFp8EmbeddingMethod, weight_dtype=torch.float8_e4m3fn, weight_device=cpu, pinned=True` on all four ranks, under `Resolved Engram configuration: EngramConfig(cpu_offload=True, ...)` (that default is vLLM's, not a flag we passed). The int6 hook stood aside as designed (`checkpoint_ple_format()` is not `int6` for this pack). (b) The real load then FAILED in the MoE, before PLE bytes were ever read: `AttributeError: Layer language_model.model.layers.0.mlp.experts has no parameter 'w13_weight_scale' for checkpoint weight '...gate_proj.weight_scale'` -- the pack names those tensors `weight_scale_inv`, and the plugin's **unconditional** `rename_scale` rewrote them to a name stock Fp8's FusedMoE does not have. Fixed (see "Box run" below); G2 must be re-run | the rename is now conditional on the resolved quant; `R9K_SCALE_RENAME=0/1` forces either arm |
+| G2 PLE fp8 loader | **PASSED 2026-12-04 (third boot).** (a) The embedding: `Initialized AMD PLE embedding ...ngram_embedding: quantization_method=Qwen4ExpPLEFp8EmbeddingMethod, weight_dtype=torch.float8_e4m3fn, weight_device=cpu, pinned=True` on all four ranks, under `EngramConfig(cpu_offload=True)` (vLLM's own default, no flag passed); the int6 hook stood aside as designed. (b) The MoE took two tries to stop being our fault: first the plugin's unconditional scale rename, then the *other* half of the same mistake -- re-quating the MTP experts to MXFP4 handed a stock-Fp8 draft MoE parameters it does not have (`mtp.layers.40.mlp.experts has no parameter 'w2_weight_packed'`). Both are per-checkpoint predicates now (`r9700_vllm/utils/scales.py`), and the clean boot says: `Model loading took 11.43 GiB / 43.2 s` a worker, `Available KV cache memory: 16.82 GiB` -> `GPU KV cache size: 1,965,351 tokens` | -- |
 | G3 QSA head_dim | effectively already passed by production: the sibling checkpoint this box serves is `head_dim 256` and the kernel asserts 256, so the number is not new. Still to check on THIS checkpoint: the 16 Q / 2 KV split (sibling: 24 / 2) and `indexer_n_heads 4` | `R9K_QSA=stock` and keep the plugin for the rest |
 | G4 PLE piecewise-replay padding | graphs ON at any depth | backport vllm#62675 (parked since Flash-Next reported `ple_layer_ids=None`); until then EAGER at 1m, graphs a measured opt-in at 32k/256k |
-| G5 reasoning parser | boot with the `qwen3` parser default | probe parser names at boot; the fail is loud |
+| G5 reasoning parser | **PASSED** with the shipped `qwen3` default: a chat request came back with `completion_tokens_details.reasoning_tokens` populated (50 of 66) and `content` clean | -- |
+| G8 chat template | **FOUND AND FIXED 2026-12-04.** The engine starts, `/v1/completions` answers perfectly (`17*23 =` -> ` 391`), and `/v1/chat/completions` 400s: *"default chat template is no longer allowed, so you must provide a chat template"*. Cause: this pack ships its template ONLY under `tokenizer-compat/` (there is no top-level `chat_template.jinja`), and the tokenizer vLLM actually builds with no remote code -- `TokenizersBackend`, vocab 248,077 -- carries none. `trust_remote_code=True` on the top level gives `Qwen4Tokenizer` (vocab 248,320) which **also** has no template, so remote code was never the answer. The launcher now defaults `--chat-template $MODEL/tokenizer-compat/chat_template.jinja` for `FAM=qwen4moe` (the shim links that subdir, so it resolves from the composed dir); `CHAT_TEMPLATE=` overrides, `none` opts out | `tests/test_qwen4moe_shim.py` DRY-runs the launcher against a fake pack: the flag must be there when the pack has a template and must NOT be invented when it does not |
 | G6 hf_quant_config.json | the MTP draft path reads this file (Super-VL lesson) even when config.json carries quantization_config | the shim synthesizes it from quantization_config (it does, for fp8) |
 | G7 vision kwargs | the Qwen `size` kwarg in `--mm-processor-kwargs` against this processor | compose ships the same preprocessor files; if rejected, `"{}"` like the nemotronh branch |
 
@@ -139,6 +140,42 @@ of reading, watch host: pinned 19.08 + page cache over 56 GiB on a 93.8 GiB box)
 **Also logged for next time:** the restored production reports `GPU KV cache size: 811,623 tokens / 5.99 GiB a
 card` at 0.96, where `notes/native-4xr9700.md` records 892-915k for that util -- read idle VRAM before the next
 window and settle that drift rather than explaining it afterwards.
+
+## 2026-12-04, second window: G2 green, G8 found, and this family is now the production serve
+
+Three boots:
+
+1. `R9K_MTP_MLP` at its default -> died at `mtp.layers.40.mlp.experts has no parameter 'w2_weight_packed'`. The
+   draft pass re-quants MTP experts fp8-block-128 -> MXFP4 because tcclaviger's 640-wide experts cannot shard by
+   128 at TP2; a stock-Fp8 draft MoE has `w2_weight_scale_inv`, so packed MXFP4 is a load failure, not a variant.
+   Host had reached 51.6 GiB used by then -- weights and pinned table were fine.
+2. `R9K_MTP_MLP=off` -> **loaded clean**: `Model loading took 11.43 GiB / 43.2 s` a worker, `Available KV cache
+   memory: 16.82 GiB`, `GPU KV cache size: 1,965,351 tokens`. `/v1/completions` then answered correctly
+   (`The capital of France is Paris…`, `17*23 = 391`) -- the weights are real, not merely resident.
+3. Chat 400'd (gate G8) -> fixed with the family's `--chat-template`; chat answered and the `qwen3` parser split
+   the reasoning span out.
+
+Then the predicates shipped and the serve was relaunched with **no `R9K_*` overrides at all**, logging its own
+decisions: `scale-name rewrite ... OFF for the target pass (resolved quant='fp8')`, the same for the draft pass,
+and `MTP expert re-quant fp8-block128 -> MXFP4 is OFF (resolved quant='fp8', R9K_MTP_MLP='')`. **That is the serve
+now holding the four cards.**
+
+**Production config** (`ps` + the launch line): `MODEL=~/models/Qwen4-35B-A3B-FP8-shim EAGER=1`, launcher
+defaults -- `CTX=32k` (`--max-model-len 32768`), `NSEQ=16`, `MTP=1`, `--enforce-eager`,
+`--chat-template $MODEL/tokenizer-compat/chat_template.jinja`, served name `Qwen4-35B-A3B`. **This is a much
+narrower window than the Flash-Next serve it replaced (262,144 -> 32,768)**, and neither 256k nor 1m has ever
+been booted on this family; if the box is supposed to serve long context, that is the next thing to take a window
+for (and G4's graphs question decides whether it is eager or not).
+
+**First measured numbers for this family** (single stream, eager, MTP=1): 400 tokens in 14.2 s = **~28 tok/s**;
+MTP acceptance **215/241 = 89.2 %** at the one draft position (`spec_decode_num_accepted_tokens_total` over
+`num_drafts_total`) -- that answers this file's "start correctness at MTP=0, measure acceptance at 1" for 1, and
+acceptance is high enough to keep the draft on. Steady state: **30.5 GiB a card** (of 31.86) and host **52.3 GiB
+used / 41.6 avail** -- the pinned PLE table is 19.08 of it, the rest is page cache over 56 GiB of shards. The
+~38 GiB host estimate here was low by ~14 GiB, and the page cache is why, not the table.
+
+**Downtime, whole day:** 08:20:24-08:35:08 and 08:59:59-09:22:11 = **~29 min**, most of it spent learning things
+the morning did not know.
 
 ## Decisions (do not re-litigate)
 

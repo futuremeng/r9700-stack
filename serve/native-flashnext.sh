@@ -515,6 +515,23 @@ ARGS=(--served-model-name "${SERVED_NAME:-Qwen3.8}" --host "$HOST" --port "${POR
 # RADIO vision tower behind them), so its config.json carries auto_map entries and vLLM cannot even build the model
 # config without this. It belongs to the family, not to the multimodal branch: MM=0 still needs it.
 [ "$FAM" = nemotronh ] && ARGS+=(--trust-remote-code)
+# G8, measured 2026-12-04 (notes/qwen4-35b-a3b.md). Qwen4-35B-A3B-FP8 ships its chat template ONLY under
+# tokenizer-compat/: the top-level tokenizer_config.json names Qwen4Tokenizer behind an auto_map, and the tokenizer
+# vLLM actually builds with no remote code (TokenizersBackend) carries no template of its own. The engine starts,
+# /v1/completions answers correctly (17*23 -> 391), and /v1/chat/completions 400s with "you must provide a chat
+# template" -- a silent-until-used hole. Pointing at the pack's own copy closes it: chat answered, and the qwen3
+# reasoning parser split its reasoning tokens out. tools/qwen4moe-shim.py links tokenizer-compat/, so this path
+# resolves for a composed dir too. CHAT_TEMPLATE=<path> overrides; CHAT_TEMPLATE=none passes no flag.
+if [ "$FAM" = qwen4moe ] && [ -z "${CHAT_TEMPLATE:-}" ] && [ -f "$MODEL/tokenizer-compat/chat_template.jinja" ]; then
+  CHAT_TEMPLATE=$MODEL/tokenizer-compat/chat_template.jinja
+fi
+if [ -n "${CHAT_TEMPLATE:-}" ] && [ "$CHAT_TEMPLATE" != none ]; then
+  if [ ! -f "$CHAT_TEMPLATE" ]; then
+    echo "r9700: CHAT_TEMPLATE=$CHAT_TEMPLATE is not a file -- refusing to start a serve whose chat path will 400." >&2
+    [ "${DRY:-0}" = 1 ] || exit 2
+  fi
+  ARGS+=(--chat-template "$CHAT_TEMPLATE")
+fi
 if [ "$MM" = 1 ]; then
   ARGS+=(--limit-mm-per-prompt "{\"image\": ${MM_IMAGE}, \"video\": ${MM_VIDEO}}")
   if [ "$FAM" = nemotronh ]; then

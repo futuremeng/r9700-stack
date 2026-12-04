@@ -1,5 +1,47 @@
 # Changelog
 
+## Qwen4-35B-A3B is what the four cards are serving now; the two rewrites that blocked its load are questions asked per checkpoint, and a chat template turned out to be the difference between a working serve and a 400
+
+Second window on the same gate list (STOP 08:59:59). Three boots:
+
+1. `R9K_MTP_MLP` at its default -> `Layer mtp.layers.40.mlp.experts has no parameter 'w2_weight_packed'`. The
+   draft pass re-quants the MTP experts fp8-block-128 -> MXFP4 because tcclaviger's 640-wide experts cannot shard
+   by 128 at TP2; a stock-Fp8 draft MoE's parameter is `w2_weight_scale_inv`, so handing it packed MXFP4 is a load
+   failure, not a variant. Host had reached 51.6 GiB used by then -- weights and the pinned table were fine.
+2. `R9K_MTP_MLP=off` -> loaded clean: `Model loading took 11.43 GiB / 43.2 s` a worker, `Available KV cache
+   memory: 16.82 GiB` -> `GPU KV cache size: 1,965,351 tokens`, and `/v1/completions` answered like a model with
+   real bytes: `The capital of France is Paris…`, `17*23 =` -> ` 391`.
+3. `/v1/chat/completions` 400'd: *"you must provide a chat template"*. That is gate **G8**, and it is not the
+   remote-code story this file expected: the pack ships its template ONLY under `tokenizer-compat/` (no top-level
+   `chat_template.jinja`), and the tokenizer vLLM builds with no remote code (`TokenizersBackend`, vocab 248,077)
+   carries none -- while `trust_remote_code=True`'s `Qwen4Tokenizer` (248,320) *also* carries none. The launcher
+   now defaults `--chat-template $MODEL/tokenizer-compat/chat_template.jinja` for `FAM=qwen4moe`; the compose step
+   links that subdir, so it resolves from the composed dir.
+
+Both rewrites -- the scale rename and the MTP pack-up -- are now predicates in `r9700_vllm/utils/scales.py`
+keyed on the resolved quant, with raw-env overrides (`R9K_SCALE_RENAME=0/1`, `R9K_MTP_MLP=mxfp4|off`) so a gate
+can run either arm. Production stayed safe while that changed: the Flash-Next pack resolves
+`compressed-tensors`, so it gets both rewrites exactly as before; the 35B resolves `fp8`, so it gets neither.
+`tests/test_scale_rename.py` grew the MXFP4 half (30 checks) and `tests/test_qwen4moe_shim.py` now DRY-runs the
+launcher against a fake pack: the `--chat-template` flag must be present when the pack has a template and must not
+be invented when it does not.
+
+**Serving with no `R9K_*` overrides at all**, the plugin states its own decisions in the boot log:
+`scale-name rewrite ... OFF for the target pass (resolved quant='fp8')`, same for the draft, and
+`MTP expert re-quant fp8-block128 -> MXFP4 is OFF (resolved quant='fp8', R9K_MTP_MLP='')`. Config:
+`CTX=32k` / `--max-model-len 32768`, `NSEQ=16`, `MTP=1`, `--enforce-eager`, served name `Qwen4-35B-A3B`.
+
+**First measured numbers for the family:** single stream **~28 tok/s** (400 tokens / 14.2 s), MTP acceptance
+**215/241 = 89.2 %** at the one draft position (which settles the ledger's "start at MTP=0, measure acceptance at
+1" for 1), **30.5 GiB a card**, host **52.3 GiB used / 41.6 avail** -- pinned PLE 19.08 of it, the rest page cache
+over 56 GiB of shards, which is why this file's ~38 GiB host estimate read low by ~14 GiB.
+
+**Said plainly, because it is a real regression:** the serve this replaced ran `--max-model-len 262,144`; this one
+is 32,768, and neither 256k nor 1m has ever been booted on this family. The window and G4's graphs question are
+the next window's agenda.
+
+**Downtime for the day:** 08:20:24-08:35:08 and 08:59:59-09:22:11 = ~29 min.
+
 ## The 35B's first gate run costs 14.5 minutes of production, a console script that had been missing for two days, and a rename this repo wrote for a different pack
 
 Took the window to run `notes/qwen4-35b-a3b.md`'s checklist on the box. `Qwen/Qwen4-35B-A3B-FP8` (56.05 GiB, 33
