@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""tests/test_qwen4moe_shim.py - the compose bridge for Qwen4-35B-A3B, exercised against a fake pack.
+
+The bridge is the whole Phase-1 route (notes/qwen4-35b-a3b.md): the pinned wheel does not know the string
+`qwen4_moe`, so tools/qwen4moe-shim.py composes a dir whose config.json names the STOCK Qwen4Exp arch and
+whose every other file is a link into the original pack. What that implies and is guarded here:
+
+  * the rewrite is a rename, not a repair: arch/model_type strings change, every other field survives byte-
+    for-byte-equivalent, including nested model_type values;
+  * the ORIGINAL pack is never written -- not even through a symlink that shares its config.json's name;
+  * hf_quant_config.json exists at the end for fp8 packs no matter which side the pack kept it on (the MTP
+    draft path reads that file -- the Super-VL lesson; gate G6);
+  * composing twice changes nothing, and --check says so, then catches every way the pair can drift apart;
+  * a pack that is not the family is refused rather than relabeled.
+
+No GPU, no vllm, no ~/models: a temporary directory stands in for the pack, which is the point of doing this
+in the tree instead of on the box.
+
+Run: ./.venv/bin/python3 tests/test_qwen4moe_shim.py     (stdlib only)
+"""
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+_spec = importlib.util.spec_from_file_location("qwen4moe_shim", os.path.join(ROOT, "tools", "qwen4moe-shim.py"))
+S = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(S)
+
+fail = 0
+
+
+def ck(name, cond, detail=""):
+    global fail
+    if not cond:
+        fail += 1
+    print(("  ok   " + name) if cond else ("  FAIL " + name + ("" if not detail else f"  {detail}")))
+
+
+def pack(root: Path, *, hf_quant=False, quant=True, extra_dirs=True):
+    """A fake Qwen4-35B-A3B-FP8 pack: the shapes the shim reads, nothing else."""
+    root.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "hidden_size": 2048,
+        "num_hidden_layers": 40,
+        "ple_layer_ids": [2],
+        "text_config": {"model_type": "qwen4_moe", "max_position_embeddings": 1048576},
+        "vision_config": {"deepstack_visual_indexes": []},
+    }
+    if quant:
+        cfg["quantization_config"] = {"quant_method": "fp8", "activation_scheme": "dynamic",
+                                      "weight_block_size": [128, 128],
+                                      "modules_to_convert": ["model.layers.2.ple.ple_embedding.ngram_embedding"]}
+    (root / "config.json").write_text(json.dumps(cfg, indent=2))
+    for name in ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors",
+                 "model.safetensors.index.json", "tokenizer.json", "preprocessor_config.json"):
+        (root / name).write_bytes(b"\x00" * 16)
+    if hf_quant:
+        (root / "hf_quant_config.json").write_text(json.dumps(
+            {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128]}))
+    if extra_dirs:
+        (root / "extras").mkdir()
+        (root / "extras" / "glyph.bin").write_bytes(b"\x01")
+    return root
+
+
+class tmpdir:
+    def __enter__(self):
+        self._d = tempfile.TemporaryDirectory()
+        self.p = Path(self._d.name)
+        return self.p
+
+    def __exit__(self, *a):
+        self._d.cleanup()
+
+
+# ---- pure function: the rename itself ---------------------------------------------------------------
+r = S.rewrite_config({"architectures": ["Qwen4MoeForConditionalGeneration", "SomeOtherHead"],
+                      "model_type": "qwen4_moe", "hidden_size": 2048, "ple_layer_ids": [2],
+                      "vision_config": {"deepstack_visual_indexes": []},
+                      "text_config": {"model_type": "qwen4_moe"}})
+ck("arch list: Qwen4Moe -> Qwen4Exp, names that are not the family pass through untouched",
+   r["architectures"] == ["Qwen4ExpForConditionalGeneration", "SomeOtherHead"], str(r["architectures"]))
+ck("model_type is rewritten at the top level AND inside text_config (one rule, not a guess about the parser)",
+   r["model_type"] == "qwen4_exp" and r["text_config"]["model_type"] == "qwen4_exp")
+ck("fields the wheel reads are carried byte-for-byte-equivalent, not edited",
+   r["ple_layer_ids"] == [2] and r["hidden_size"] == 2048
+   and r["vision_config"] == {"deepstack_visual_indexes": []})
+ck("a drafter arch renames too (Qwen4MoeMTP -> Qwen4ExpMTP, the third ARCHS key)",
+   S.rewrite_config({"architectures": ["Qwen4MoeMTP"]})["architectures"] == ["Qwen4ExpMTP"])
+
+# ---- compose: the fp8 pack that lost hf_quant_config.json (the G6 shape) ----------------------------
+with tmpdir() as t:
+    src, dst = pack(t / "FP8"), t / "shim"
+    side = S.compose(src, dst)
+    ck("compose returns a sidecar naming the rename and the source bytes",
+       side["original"]["model_type"] == "qwen4_moe" and side["rewritten"]["model_type"] == "qwen4_exp"
+       and len(side["src_config_sha256"]) == 64)
+    ck("the sidecar lands under the name the launcher detects the family from",
+       (dst / S.SIDECAR).is_file() and S.SIDECAR == ".r9700-qwen4moe.json")
+    cfgd = json.loads((dst / "config.json").read_text())
+    ck("composed config names the stock arch the pinned wheel already registers",
+       cfgd["architectures"] == ["Qwen4ExpForConditionalGeneration"])
+    ck("weights are relative links into the pack (the EXL3 compose precedent), not copies",
+       (dst / "model-00001-of-00002.safetensors").is_symlink()
+       and (dst / "model-00001-of-00002.safetensors").read_bytes() == b"\x00" * 16
+       and not Path(os.readlink(dst / "model-00001-of-00002.safetensors")).is_absolute())
+    ck("subdirectories compose too", (dst / "extras" / "glyph.bin").is_symlink())
+    ck("hf_quant_config.json was synthesized for the fp8 pack that ships without it (G6)",
+       (dst / "hf_quant_config.json").is_file()
+       and json.loads((dst / "hf_quant_config.json").read_text())["weight_block_size"] == [128, 128])
+    ck("check on a freshly composed dir reports no drift", S.check(src, dst) == [], str(S.check(src, dst)))
+
+    side2 = S.compose(src, dst)
+    ck("composing twice is a no-op (idempotence is the property the launcher relies on)",
+       side2["_created"] == [])
+    ck("and check still says nothing moved", S.check(src, dst) == [])
+
+    # each drift class is isolated: tamper, catch, recompose back to green
+    cfg = json.loads((src / "config.json").read_text())
+    cfg["num_hidden_layers"] = 41
+    (src / "config.json").write_text(json.dumps(cfg, indent=2))
+    ck("--check catches a source config edited after composing (hash drift)",
+       any("changed since composing" in d for d in S.check(src, dst)), str(S.check(src, dst)))
+    S.compose(src, dst, force=True)                      # resync: exactly the repair --check points at
+    ck("recomposing with --force clears the hash drift", S.check(src, dst) == [], str(S.check(src, dst)))
+    dst_cfg = (dst / "config.json").read_text()
+    (dst / "config.json").write_text(dst_cfg.replace(
+        "Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"))
+    ck("--check catches a composed config edited by hand",
+       any("rewrites to" in d for d in S.check(src, dst)), str(S.check(src, dst)))
+    S.compose(src, dst, force=True)
+    (dst / "tokenizer.json").unlink()
+    ck("--check catches a weight link deleted from the bridge dir",
+       any("tokenizer.json" in d for d in S.check(src, dst)), str(S.check(src, dst)))
+
+# ---- the original pack is never written through a link ----------------------------------------------
+with tmpdir() as t:
+    src, dst = pack(t / "FP8"), t / "shim"
+    S.compose(src, dst)
+    before = (src / "config.json").read_text()
+    (dst / "config.json").unlink()
+    os.symlink(os.path.relpath(src / "config.json", dst), dst / "config.json")   # someone replaced it with a link
+    S.compose(src, dst, force=True)
+    ck("a dst config.json that is a symlink into the pack is unlinked, never written through",
+       (src / "config.json").read_text() == before and not (dst / "config.json").is_symlink()
+       and json.loads((dst / "config.json").read_text())["model_type"] == "qwen4_exp")
+
+# ---- the pack that already ships hf_quant_config.json -----------------------------------------------
+with tmpdir() as t:
+    src, dst = pack(t / "FP8q", hf_quant=True), t / "shim"
+    side = S.compose(src, dst)
+    ck("a pack that ships hf_quant_config.json gets it linked, not synthesized",
+       (dst / "hf_quant_config.json").is_symlink() and side["hf_quant_config"] == "linked from pack")
+    ck("and the dir checks clean", S.check(src, dst) == [], str(S.check(src, dst)))
+
+# ---- refusals ---------------------------------------------------------------------------------------
+with tmpdir() as t:
+    other = t / "notthisfamily"
+    other.mkdir()
+    (other / "config.json").write_text(json.dumps({"model_type": "qwen3",
+                                                   "architectures": ["Qwen3ForCausalLM"]}))
+    try:
+        S.compose(other, t / "shim")
+        ck("a foreign checkpoint is refused rather than relabeled", False, "compose accepted it!")
+    except SystemExit as e:
+        ck("a foreign checkpoint is refused rather than relabeled", "would mislabel" in str(e), str(e))
+
+with tmpdir() as t:
+    src = pack(t / "FP8")
+    try:
+        S.compose(src, src)
+        ck("--dst == --src is refused", False, "compose wrote into the pack!")
+    except SystemExit as e:
+        ck("--dst == --src is refused", "must not" in str(e), str(e))
+
+with tmpdir() as t:
+    src, dst = pack(t / "FP8"), t / "shim"
+    dst.mkdir()
+    (dst / "tokenizer.json").write_bytes(b"duplicate checkpoint in the way")   # a real file where a link goes
+    try:
+        S.compose(src, dst)
+        ck("a real file shadowing a pack file in --dst is refused without --force", False)
+    except SystemExit as e:
+        ck("a real file shadowing a pack file in --dst is refused without --force",
+           "real file" in str(e), str(e))
+
+print("PASS (0 failing)" if not fail else f"FAIL ({fail} failing)")
+sys.exit(1 if fail else 0)

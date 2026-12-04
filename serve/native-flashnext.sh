@@ -28,6 +28,10 @@ MODEL=${MODEL:-$HOME/models/Qwen3.8-Flash-Next-MXFP4-FP8-GPTQ}
 # Qwen values. A third family should be measured before its numbers become this file's.
 FAM=flashnext
 grep -qm1 NemotronH_Omni_Reasoning_V3 "$MODEL/config.json" 2>/dev/null && FAM=nemotronh
+# A composed Qwen4-35B-A3B dir (tools/qwen4moe-shim.py) carries this sidecar, and the sidecar is the ONLY honest
+# detection: rewriting the arch/model_type strings in config.json is precisely what the compose step does, so
+# grepping the config for "qwen4_moe" would detect the pack and miss every dir this box actually serves.
+[ -f "$MODEL/.r9700-qwen4moe.json" ] && FAM=qwen4moe
 if [ "$FAM" = nemotronh ]; then
   : ${SERVED_NAME:=SuperVL}
   : ${REASONING:=nemotron_v3}
@@ -71,6 +75,44 @@ if [ "$FAM" = nemotronh ]; then
   # not carry 80/160, because each extra size costs graph pool (KV tokens) for launches that never reach it; the
   # family that needs them asks for them.
   : ${CGSIZES:=1,2,4,8,16,24,32,40,48,64,80,96,128,160,192,256}
+fi
+# Qwen4-35B-A3B (qwen4_moe): the Qwen4Exp architecture tree renamed at publication -- the published packages'
+# module names and config fields match what the plugin's Qwen4Exp classes bind word for word
+# (notes/qwen4-35b-a3b.md). It serves through a COMPOSED checkpoint dir (tools/qwen4moe-shim.py) whose config
+# names the stock arch, so the pinned wheel needs nothing and the plugin's class-name hooks engage by
+# construction. EVERY number in this block is UNMEASURED on this checkpoint: the repo rule is that a third
+# family's numbers get measured before they become this file's, and what follows are the Flash-Next family's
+# measured TP4 values, which the 35B shares the architecture tree with and almost nothing else with (half the
+# parameters, 256-expert MoE, a live 10M-row n-gram PLE table, head_dim 256 QSA, 1M context).
+if [ "$FAM" = qwen4moe ]; then
+  : ${SERVED_NAME:=Qwen4-35B-A3B}
+  # REASONING/TOOLCALL keep the qwen3 defaults: the published packages carry the same tokenizer/template line as
+  # Flash-Next. UNMEASURED; a wrong parser name fails loudly at boot, and the probe is REASONING=<name>.
+  # Context profiles reuse the sibling family's windows -- the 35B declares the same 1,048,576 ceiling and the
+  # same 262,144 text_config window as its published recipe's middle profile -- but NO depth is measured here.
+  case "${CTX:-32k}" in
+    32k)  : ${MAXLEN:=32768} ;;
+    256k) : ${MAXLEN:=262144} ;;
+    1m)   : ${MAXLEN:=1048576}
+          : ${NSEQ:=1}
+          # Graphs OFF at this depth until gate G4 says otherwise: the PLE piecewise-replay padding fix
+          # (vllm#62675) is NOT in the pinned wheel, and this checkpoint's PLE n-gram table is ACTIVE
+          # (ple_layer_ids: [2]) where the sibling's was not -- this is precisely the shape that patch covers.
+          : ${EAGER:=1}
+          if [ "${MM:-${MM_DEFAULT:-1}}" = 1 ]; then
+            echo "r9700: CTX=1m is turning images OFF -- the encoder-cache budget follows the window and on the sibling checkpoint a 1,046,529-token one killed a worker at init. Inherited guard, UNMEASURED on this one."
+            MM=0
+          fi ;;
+    *) echo "r9700: CTX=$CTX is not a context profile for this family (32k, 256k, 1m)" >&2; exit 2 ;;
+  esac
+  # NSEQ: UNMEASURED placeholder. At MTP=1 the decode batch is NSEQ x 2 rows, and 32 is already in the global
+  # CGSIZES list; the sibling's 32 would want 64-row graphs and 64 resident rows for a model whose per-stream
+  # rate nobody on this box has timed.
+  : ${NSEQ:=16}
+  # MTP=1 is the whole drafter this checkpoint ships (one mtp layer in the shards), and the correctness control
+  # is MTP=0: the upstream hybrid/PLE repetition reports (vllm#55357) name this architecture tree, and gate G4
+  # is open. Do not raise this above the shipped draft depth at any point; there is no second layer to draft.
+  : ${MTP:=1}
 fi
 VENV=${VENV:-$HOME/venv-r9700}
 REPO=${REPO:-$(dirname "$(realpath "$0")")/..}

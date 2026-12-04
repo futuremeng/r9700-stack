@@ -72,11 +72,16 @@ _ltxt = Path(ROOT, "serve", "native-flashnext.sh").read_text()
 # pinning whichever family happened to be standing the day it was written (it was written the day Super VL took the
 # cards, and failed the evening Qwen came back -- a true failure, but not the one the guard is for).
 _svl = re.search('FAM"\\s*=\\s*nemotronh[^A-Za-z0-9_].*?:\\s*\\$\\{SERVED_NAME:=([^}]*)\\}', _ltxt, re.S)
+# The Qwen4-35B-A3B block is located by its header, not by the detection line: the detection line precedes the
+# nemotronh block, and an anchor there would let SuperVL's name answer for a family that sets its own later.
+_q4m = re.search(r'if \[ "\$FAM" = qwen4moe \]; then.*?:\s*\$\{SERVED_NAME:=([^}]*)\}', _ltxt, re.S)
 _oth = re.search(r'\$\{SERVED_NAME:-([A-Za-z0-9._-]+)\}', _ltxt)
 _name_svl = _svl.group(1).split()[0] if _svl else ""
+_name_q4m = _q4m.group(1).split()[0] if _q4m else ""
 _name_oth = _oth.group(1) if _oth else ""
 ck("the launcher names a served model for each family it knows",
-   bool(_name_svl) and bool(_name_oth), f"nemotronh={_name_svl!r} other={_name_oth!r}")
+   bool(_name_svl) and bool(_name_q4m) and bool(_name_oth),
+   f"nemotronh={_name_svl!r} qwen4moe={_name_q4m!r} other={_name_oth!r}")
 
 _base = os.environ.get("BASE", "http://127.0.0.1:8080")
 try:
@@ -88,9 +93,20 @@ except (urllib.error.URLError, OSError, ValueError) as e:
 if _ids:
     import served_model as SM
     _card = SM.served_card(_base)
-    _fam = "nemotronh" if bool(_card[1]) and Path(_card[1], "config.json").exists() and \
-        "NemotronH_Omni_Reasoning_V3" in Path(_card[1], "config.json").read_text() else "other"
-    _want, _stale = (_name_svl, _name_oth) if _fam == "nemotronh" else (_name_oth, _name_svl)
+    # Family detection for the LIVE serve: the composed qwen4moe dir carries the shim's sidecar (its config
+    # cannot say the family -- the compose step rewrote those strings), and the Nemotron-H checkpoint says it
+    # in its own config. Everything else is the Flash-Next fallback, which is what the launcher's argv does
+    # with no family block having fired.
+    _root = _card[1] if bool(_card[1]) else ""
+    if _root and Path(_root, ".r9700-qwen4moe.json").exists():
+        _fam = "qwen4moe"
+    elif _root and Path(_root, "config.json").exists() and \
+            "NemotronH_Omni_Reasoning_V3" in Path(_root, "config.json").read_text():
+        _fam = "nemotronh"
+    else:
+        _fam = "other"
+    _by_fam = {"nemotronh": _name_svl, "qwen4moe": _name_q4m, "other": _name_oth}
+    _want, _stale = _by_fam[_fam], next((v for k, v in _by_fam.items() if k != _fam and v), "")
     ck("/v1/models answers exactly ONE name for this box -- no alias was quietly added",
        len(_ids) == 1, f"names: {_ids}")
     ck(f"the name the bench resolves is the launcher's default for the family it runs ({_fam})",

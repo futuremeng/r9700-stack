@@ -632,15 +632,31 @@ ck("unknown on either side returns None rather than a made-up number",
 _nativetxt = (ROOTP / "serve" / "native-flashnext.sh").read_text()
 _readme = (ROOTP / "README.md").read_text()
 _famblock = re.search(r'if \[ "\$FAM" = nemotronh \]; then(.*?)\nfi', _nativetxt, re.S)
+_q4mblock = re.search(r'if \[ "\$FAM" = qwen4moe \]; then(.*?)\nfi', _nativetxt, re.S)
 _fam_maxlen = re.search(r": \$\{MAXLEN:=([^}]*)\}", _famblock.group(1)).group(1) if _famblock else None
-_global = re.search(r": \$\{MAXLEN:=([^}]*)\}",
-                    _nativetxt.replace(_famblock.group(0), "", 1) if _famblock else _nativetxt)
+# Both family blocks must be out of the way before the GLOBAL default is located: the qwen4moe block carries
+# its own ${MAXLEN:=...} profile lines like nemotronh's, and it sits between the family blocks and the global
+# line -- whichever match the regex meets first would answer for a default it is not.
+_strip = _nativetxt
+for _b in (_famblock, _q4mblock):
+    if _b:
+        _strip = _strip.replace(_b.group(0), "", 1)
+_global = re.search(r": \$\{MAXLEN:=([^}]*)\}", _strip)
 ck("the launcher's Flash-Next MAXLEN default is the value README.md says this box runs (262144)",
    _global and _global.group(1) == "262144", _global.group(1) if _global else "no ${MAXLEN:=...} default")
 ck("...and the README launch line still spells it, so the two agree rather than one going stale",
    "MAXLEN=262144 NSEQ=32 NBT=8192" in _readme)
 ck("...while the Nemotron-H family's 32768 lives inside the family block and README says NSEQ=16 for it",
    _fam_maxlen == "32768" and "MAXLEN=32768 NSEQ=16 NBT=8192" in _readme, f"family MAXLEN={_fam_maxlen}")
+# The Qwen4-35B-A3B family block (notes/qwen4-35b-a3b.md) is Phase-1 bring-up: it is allowed to exist before
+# anything on it is measured, but every number it carries must SAY so -- the repo rule is that a third
+# family's numbers get measured before they become this launcher's, and the UNMEASURED marker is what keeps
+# a placeholder from reading as a measurement the next person trusts.
+ck("the Qwen4-35B-A3B block exists, names its served model, and says UNMEASURED where it carries a placeholder",
+   _q4mblock is not None and ": ${SERVED_NAME:=Qwen4-35B-A3B}" in _q4mblock.group(1)
+   and "UNMEASURED" in _q4mblock.group(1), "qwen4moe block missing, unnamed, or silently numeric")
+ck("...and the block reads the family from the shim's sidecar, not from config.json (compose rewrites those strings)",
+   ".r9700-qwen4moe.json" in _nativetxt)
 ck("no ${MAXLEN:-32768} is left anywhere in the launcher (the old default could not survive by shadowing)",
    "${MAXLEN:-" not in _nativetxt)
 
@@ -657,6 +673,13 @@ ck("the family block carries all three context profiles with the measured window
    "family block missing or a profile gone")
 ck("CTX=1m turns images off and narrows to NSEQ=1 in the launcher itself, not only in the prose",
    _famblock is not None and "MM=0" in _famblock.group(1) and ": ${NSEQ:=1}" in _famblock.group(1))
+ck("the Qwen4-35B-A3B block carries the three context profiles with the sibling family's windows",
+   _q4mblock is not None and all(s in _q4mblock.group(1) for s in
+                                 ("32k)", "256k)", "1m)", "32768", "262144", "1048576")),
+   "qwen4moe block missing or a profile gone")
+ck("CTX=1m in the Qwen4-35B-A3B block narrows to NSEQ=1, drops graphs (gate G4: no vllm#62675 in the wheel), and turns images off",
+   _q4mblock is not None and ": ${NSEQ:=1}" in _q4mblock.group(1)
+   and ": ${EAGER:=1}" in _q4mblock.group(1) and "MM=0" in _q4mblock.group(1))
 ck("an unknown CTX is refused rather than falling through to the standing 32k",
    "is not a context profile" in _nativetxt)
 # 2026-11-18: the profile was renamed 262k -> 256k, because 262,144 is 256 x 1024 and the old label rounded the count
