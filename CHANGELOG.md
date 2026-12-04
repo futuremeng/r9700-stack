@@ -1,5 +1,40 @@
 # Changelog
 
+## Verified: this checkpoint is **QAT'd for a native NVFP4 KV cache** -- and on RDNA4 that makes 4-bit KV a kernels problem, not a quality problem (gate G17)
+
+Asked whether our KV is fp4, I checked instead of arguing, and the answer came back in two halves.
+
+**The claim behind the question is true.** vLLM's own recipe page for this repo (`recipes.vllm.ai/Qwen/Qwen4-35B-A3B`,
+`date_updated` 2026-12-04), section *Native NVFP4 KV cache*: *“The model is trained with quantization-aware training for a
+native NVFP4 KV cache (`--kv-cache-dtype nvfp4`), about 3.6x smaller than BF16 K/V; the QSA indexer cache uses FP8
+(`--attention-config.indexer_kv_dtype fp8`).”* The pack corroborates by absence: no `fp4`/`e2m1`/`nvfp4` string in any of its
+json/py/md, and **no KV scale tensors in the weight map at all** -- whereas the Flash-Next pack ships
+`kv_calibration_report_mtp.json` + `model-kvscales.safetensors`. Dynamic per-block scales are exactly the case where nothing
+is shipped for the cache.
+
+**Our box cannot use it, and this is the part that was worth measuring rather than reading.** Called at runtime against the
+pinned wheel, the AMD QSA backend (`models/qwen4_exp/amd/qsa.py:70`) answers: `auto` True, `bfloat16` True,
+**`fp8_e4m3` False, `nvfp4` False, `nvfp4_4over6` False, `mxfp4` False**. So `--kv-cache-dtype nvfp4` is not a flag we forgot
+-- it is refused -- and **the fp8 KV serving production today exists only because `R9K_QSA_KVF8=1` walks e4m3 past those guards
+and then swaps the dtype** (`r9700_vllm/compat/qsa_kvfp8.py`: upstream gives us the Triton *writer*, we wrote the *reader*
+`kernels/r9k_qsa.hip`). Upstream's own hardware table agrees: `hopper`/`blackwell` pass `--kv-cache-dtype nvfp4`, while the
+**`amd` column passes no KV dtype at all** -- only `--max-model-len auto --monokernel` (`--monokernel` does not exist in
+0.32.0) and `VLLM_ROCM_USE_AITER=1`, which is upstream turning AITER on for *this model* on AMD while `find_spec('aiter')`
+is false here.
+
+**It also corrected a prior I wrote the same day.** Earlier I dismissed 4-bit KV as “where per-block scales and quality start
+to bite”, citing the weight-side KL ladder (Q8_0 0.0359 vs Q4_K_M 0.1252). For a model **QAT'd at 4-bit KV**, that ladder is
+not evidence: a 4-bit cache is *nearer* its training distribution than the fp8 we run. The obstacle is kernels.
+
+**What it is worth, in our own measured units:** 3.6x under bf16 against our 2x is ~1.8x under what we run -- at 5,986
+B/token/rank the TP4 pool would go 2.90M tokens to roughly 1.7–1.8x, the same capacity class `TP=2 DP=2` bought today
+(1.97x) and paid 5x in decode for. Precursors before writing a kernel, both cheap: boot bf16 KV
+(`R9K_QSA_KVF8=0 KVDTYPE=`) and read the quality *slope* bf16 → fp8 with `MODE=answers` + GSM8K; and if a 4-bit page is ever
+written, match **NVFP4**'s layout (e2m1 + a scale per 16 values) because that is what was trained, not an MXFP4 guess. Also
+noted as unused: `--attention-config.indexer_kv_dtype` exists in our config (`config/attention.py:88`) but only `minimax_m3`
+reads it in 0.32.0, while qwen4_exp's cache class lists `fp8_e4m3` as an optional compressed indexer cache that our patch
+deliberately leaves bf16 -- an unmeasured lever.
+
 ## Reproducibility is a scalpel, not a standard: a verdict-level gate (new `MODE=answers`), a production baseline of 14/14, and the DP2 verdict moved to throughput (window: STOP 13:22:45 -> answering 13:39:50 = 17.1 min)
 
 The correction came from outside and it was right: I had disqualified the `DP=2` arm partly because a repeated probe

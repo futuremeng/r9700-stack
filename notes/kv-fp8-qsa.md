@@ -1,5 +1,13 @@
 # fp8 (e4m3) main KV cache for QSA: what was already there, what we wrote, and the 2.06x -> ~3.8x pool it buys (2026-11-03)
 
+**Update 2026-12-04 -- about Qwen4-35B-A3B, not the pack this note was written for.** That checkpoint is **QAT'd for a native
+NVFP4 KV cache**: vLLM's recipe page for the repo says so outright ("trained with quantization-aware training for a native
+NVFP4 KV cache (`--kv-cache-dtype nvfp4`), about 3.6x smaller than BF16 K/V; the QSA indexer cache uses FP8"). Two things
+follow for the fp8 pool written up below, which this stack now also runs for 35B: it is **the lowest rung this wheel can
+reach**, not the lowest rung the model tolerates -- the AMD QSA backend whitelists only auto/bf16, so nvfp4, mxfp4 and even
+fp8_e4m3 are refused without the `R9K_QSA_KVF8` patch -- and **quality stops being the argument against 4-bit KV on RDNA4**;
+kernels are. Evidence, arithmetic and the runtime whitelist check: `notes/qwen4-35b-a3b.md` gate G17.
+
 Brian, after the CPU/KV audit: "第一条这个发现值得试一下" — the first row of the KV list was **fp8 / 4-bit KV**, which
 `PROGRESS.md:896` had parked as "fp8 KV is refused by stock QSA ('requires a BF16 main KV cache')". Reading the code
 says that gate is three `raise`s and one missing read path, not a design limit: **the write side already does fp8.**

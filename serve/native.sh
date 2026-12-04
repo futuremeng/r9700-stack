@@ -429,6 +429,12 @@ fi
 # at 82% under three streams) that trade is worth taking, so it is the default. It is also two settings that travel
 # together: stock vLLM's AMD QSA raises on a non-bf16 main cache unless the plugin's reader is installed, so the
 # launcher refuses the combination that cannot start. bf16 rollback:
+# What precision this cache "wants", checked 2026-12-04: vLLM's recipe page for this checkpoint says the model is
+# TRAINED (QAT) for a native NVFP4 KV cache -- "about 3.6x smaller than BF16 K/V" -- with the QSA indexer cache in fp8.
+# This wheel cannot use it: the AMD QSA backend whitelists only auto/bfloat16, so nvfp4, nvfp4_4over6 and mxfp4 are all
+# rejected, and even fp8_e4m3 below works only because R9K_QSA_KVF8=1 walks it past those guards. Upstream's own `amd`
+# recipe column passes no --kv-cache-dtype at all. So fp8 is the lowest rung we have today, and 4-bit KV on RDNA4 is a
+# kernel project (e2m1 QSA writer + reader), not a flag -- see notes/qwen4-35b-a3b.md gate G17.
 # R9K_QSA_KVF8=0 KVDTYPE= bash serve/native.sh
 : ${R9K_QSA_KVF8:=1}
 if [ "${R9K_QSA_KVF8}" = 1 ]; then

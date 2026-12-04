@@ -93,6 +93,7 @@ trick the EXL3 route already uses (`serve/ds41-exl3.sh` composes its dir the sam
 "The TP2 x DP2 arm, tried and killed"). The arm is not dead, but graphs+DP is: retry `EAGER=1 ENGRAM_EADP=1 TP=2 DP=2`, and the
 pre-flight now judges the per-rank pinned total rather than the shared promise |
 | G15 MoE step cost on gfx1201 | **OPEN -- we have no local number.** sincoice rewrote a gfx1201 block-FP8 [128,128] MoE core for this exact quant scheme: **63.51 ms -> 12.50 ms a step (5.08x)**; davetha's engine reports 21.1 -> 4.2 ms on a different model. Ours: `probe32.sh @16` = 830 tok/s aggregate with 3B active parameters is about **5 TFLOP/s of useful work across four cards** -- a lot of headroom, but unquantified | measure our own grouped-GEMM / fused-MoE step cost before chasing anyone else's kernels |
+| G17 KV precision vs the training recipe | **CLAIM VERIFIED 2026-12-04**: this checkpoint is **QAT'd for a native NVFP4 KV cache** (vLLM recipe page for this repo, updated 2026-12-04: "trained with quantization-aware training for a native NVFP4 KV cache (`--kv-cache-dtype nvfp4`), about 3.6x smaller than BF16 K/V; the QSA indexer cache uses FP8"). The pack agrees by absence: no `fp4`/`e2m1`/`nvfp4` string anywhere and **zero KV scale tensors** (Flash-Next ships `kv_calibration_report_mtp.json` + `model-kvscales.safetensors`). Our fp8 sits between bf16 and the trained-for precision | runtime check on the pinned wheel: AMD QSA accepts only `auto`/`bfloat16` -- `nvfp4`, `nvfp4_4over6`, `mxfp4` **and `fp8_e4m3` all False**; fp8 runs only via `R9K_QSA_KVF8=1`. So 4-bit KV here is kernel work (e2m1 QSA writer + reader), and quality is *pre-justified* by QAT, which reverses the prior written earlier today. Upstream's `amd` column passes no KV dtype at all, only `--monokernel` (absent in 0.32.0) and `VLLM_ROCM_USE_AITER=1` |
 | G16 answer-level stability (the verdict gate; G11 is the scalpel) | **MEASURED 2026-12-04 on the production shape** (TP4, 256k, graphs, MTP=0, `reasoning_effort=low`): 14 checkable questions x 6 greedy repeats -- **agreement 1.00, replies bit-identical 14/14, all 14 correct, `moved-and-wrong` 0**. Contrast the depth-160 history gate (4/48 answers move), so the residual is shallow at short answers and unmeasured for correctness at long ones. Added after a gate reading was over-claimed (logprob spread treated as a verdict). Trap recorded: the first version graded raw `/v1/completions` continuations and reported **6/14 wrong** on a serve that answers `14 / 27 / 28` correctly through chat -- it was extracting numbers out of the thinking span | `bench/greedy_stability.py MODE=answers` prints per-probe `agree`/`correct`/class and a `moved-and-wrong` summary; any arm (MTP, DP, graphs, KV dtype) is compared on that, not on logprob bits |
 | G5 reasoning parser | **PASSED** with the shipped `qwen3` default: chat came back with `completion_tokens_details.reasoning_tokens` populated (50 of 66) and `content` clean; 200 more requests across the G4 arms all parsed | -- |
 | G10 long prefill | **PASS to 106,094 prompt tokens** under both arms (`bench/needle_long.py` cannot run on this checkpoint at all -- see the tiktoken finding below, so the probe is `bench/depth_probe.py` with the serve's own `usage.prompt_tokens` as the ruler). Cold 106k prefill: 9.81 s eager / 8.95 s graphs = **~11-12k tok/s prefill**; the same haystack re-sent took 0.62 s -> **prefix caching works at 106k depth** on this family | -- |
@@ -469,6 +470,57 @@ Three things learned, all of them now in code:
 Production after the failure is the same shape as before it: TP4, 256k, graphs, MTP=0, pool **2,902,889 tokens**,
 answering 13:17:16.
 
+## The checkpoint is QAT'd for an NVFP4 KV cache: the claim is true, and on this box the blocker is kernels, not quality (2026-12-04)
+
+Someone asserted the model was "trained with KV in fp4". Checked rather than argued, and **it is true**. vLLM's own recipe
+page for this repo (`https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B`, `date_added`/`date_updated` both 2026-12-04) says, in a
+section headed *Native NVFP4 KV cache*:
+
+> "**The model is trained with quantization-aware training for a native NVFP4 KV cache** (`--kv-cache-dtype nvfp4`), about
+> 3.6x smaller than BF16 K/V; the QSA indexer cache uses FP8 (`--attention-config.indexer_kv_dtype fp8`)."
+
+The pack agrees by absence: grepping every json/py/md in `~/models/Qwen4-35B-A3B-FP8` for `fp4|e2m1|nvfp4` returns
+**nothing**, and the weight map contains **no KV scale tensors at all** -- unlike the Flash-Next pack, which ships
+`kv_calibration_report_mtp.json` and `model-kvscales.safetensors`. Dynamic per-block scales (NVFP4 is e2m1 with a scale per
+16 values) are exactly the case where a checkpoint ships nothing for the cache.
+
+**Why this matters, and what it does not buy.** Production runs `--kv-cache-dtype fp8_e4m3`, which sits *between* bf16 and
+what the model was trained for. Two consequences:
+
+* **It retires my earlier prior.** Earlier today I wrote that 4-bit KV "is where per-block scales and quality start to
+  bite", citing the weight-side KL ladder (Q8_0 0.0359 vs Q4_K_M 0.1252). For *this* model that prior is wrong: it was
+  QAT'd at 4-bit KV, so a 4-bit cache is **nearer** its training distribution than the fp8 we run today. A weight-side
+  ladder says nothing about a quantity the model was trained to tolerate. **The obstacle on RDNA4 is kernels, not accuracy.**
+* **The upside is the same capacity class as the DP win, without DP's cost.** 3.6x smaller than bf16 against our 2x (fp8)
+  is ~1.8x smaller than what we run: at the measured 5,986 B/token/rank the TP4 pool goes from 2.90M tokens to roughly
+  1.7-1.8x that -- comparable to `TP=2 DP=2`'s measured 1.97x, which cost 5x in decode.
+
+**What the pinned wheel accepts (checked at runtime, not by reading).** The AMD QSA backend whitelists only `auto` and
+`bfloat16` (`models/qwen4_exp/amd/qsa.py:70`):
+
+```text
+AMD QSA supports_kv_cache_dtype(auto) = True          (bfloat16)     = True
+AMD QSA supports_kv_cache_dtype(fp8_e4m3) = False     (nvfp4)        = False
+AMD QSA supports_kv_cache_dtype(nvfp4_4over6) = False (mxfp4)        = False
+```
+
+So `--kv-cache-dtype nvfp4` here is not a flag we forgot: the backend refuses it, and **our fp8 KV runs only because
+`R9K_QSA_KVF8=1` reports `bfloat16` past the guards and then swaps the dtype** (`r9700_vllm/compat/qsa_kvfp8.py`). The 4-bit
+step is the same shape of work plus kernels: the fp8 case leaned on a Triton *writer* that already existed upstream and our
+own `kernels/r9k_qsa.hip` *reader*; nothing in this wheel writes an e2m1 QSA KV page.
+
+Upstream's own hardware table corroborates the gap: the `hopper` and `blackwell` columns pass `--kv-cache-dtype nvfp4
+--attention-config.indexer_kv_dtype fp8`, while the **`amd` column passes neither** -- it adds only `--max-model-len auto
+--monokernel` and `VLLM_ROCM_USE_AITER=1`. (`--monokernel` does not exist in 0.32.0.) The AITER env is itself news: upstream's
+AMD recipe for *this model* turns AITER on, independent support for the open item "evaluate AITER on gfx1201" (here
+`find_spec('aiter')` is false).
+
+One lever from that recipe is **not** wired for this family in our wheel: `--attention-config.indexer_kv_dtype` exists
+(`config/attention.py:88`, options `auto|bf16|fp8|mxfp4|nvfp4`, "Quantized formats ... require indexer kernel support in the
+backend") but **only `minimax_m3` reads it** -- no qwen4_exp use. qwen4_exp's own cache class does list `fp8`/`fp8_e4m3` as
+"the optional e4m3 compressed indexer cache" (`models/qwen4_exp/common/qsa_cache.py:731-737`) while our patch deliberately
+keeps those side caches bf16. Making the indexer's compressed cache e4m3 is a candidate follow-up, unmeasured.
+
 ## Effect, not bits: the reproducibility gate gets a verdict-level sibling, and the DP2 verdict moves to throughput (2026-12-04)
 
 The user's push-back was correct and it caught me doing the thing this note warns about elsewhere: I disqualified the
@@ -526,20 +578,28 @@ MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k TP=2 DP=2 bash serve/native.s
 
 ## Open items
 
-* **`TP=2 DP=2` (gate G14) is wired and unmeasured** -- highest-value arm on this box. TP=4 stores this model's KV twice
-  (measured 5,986 B/token/rank against 5,120 for a single KV head), and sincoice's 24.18 GiB a card at TP=2 with a full 1M
-  window reproduces to 23.5 by that arithmetic, which is the existence proof that the weights fit. Expect the pool 2.90M ->
-  ~5.0M tokens and two schedulers; the risks are 18.5 rather than 9.25 GiB of expert bytes streamed per card per token, and
-  the pinned 19.07 GiB n-gram table (shared per node by default at DP>1; `ENGRAM_THP=1` would make it 38.15 GiB and the
-  pre-flight refuses it). Recipe: `MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k TP=2 DP=2 bash
-  serve/native-flashnext.sh`.
+* **`TP=2 DP=2` (gate G14): the KV arithmetic was right, the arm lost anyway.** TP=4 stores this model's KV twice (measured
+  5,986 B/token/rank against the 5,120 single-KV-head bound), and sincoice's 24.18 GiB a card at TP=2 with a full 1M window
+  reproduces to 23.5 by that arithmetic -- the existence proof that the weights fit. Predicted pool 2.90M -> ~5.0M,
+  **measured 5.73M** at 6,242 B/token a rank. What killed it: eager decode 13-14 vs 97-102 tok/s, `@16` 170 vs 833 aggregate,
+  and graphs+DP OOM-killed on this 93 GB box. Left open: `TP=2 DP=2` **with graphs** on a box with more host RAM, or with the
+  pinned 19.07 GiB n-gram table shrunk enough that four ranks plus per-engine graph pools fit.
+* **4-bit KV is now a kernel question, not a quality question** (gate G17). The model is QAT'd for NVFP4 KV, so a 4-bit cache
+  is nearer its training distribution than the fp8 we run, and the ~1.8x pool over fp8 (2.90M -> ~5M tokens) is the same
+  capacity class DP2 bought -- without DP's 5x decode penalty. Missing on RDNA4: an e2m1 QSA KV writer and reader (fp8 needed
+  an upstream Triton writer plus our `kernels/r9k_qsa.hip` reader). Two precursors before any kernel: (a) measure the quality
+  *slope* by booting bf16 KV (`R9K_QSA_KVF8=0 KVDTYPE=`) and comparing `MODE=answers` + GSM8K to the fp8 numbers -- a window,
+  not a code change; (b) match NVFP4's layout (e2m1 + a scale per 16 values) instead of guessing MXFP4, since that is what the
+  checkpoint was trained on.
+* **AITER is not installed here** (`find_spec('aiter')` and `flydsl` both false) while upstream's `amd` column for *this very
+  model* sets `VLLM_ROCM_USE_AITER=1`. Untried on gfx1201; the QSA indexer and fused-MoE paths are where it would matter.
+* **`--attention-config.indexer_kv_dtype` (fp8/mxfp4/nvfp4) exists in the pinned config but only `minimax_m3` reads it**; the
+  qwen4_exp cache class lists `fp8_e4m3` as an optional compressed indexer cache and our patch keeps those side caches bf16.
+  Unmeasured lever.
 * **Re-decide MTP=0 vs MTP=1 on EFFECT, not movement.** The default was set on "13/48 answers move", which says nothing
   about whether the moved answers are worse. Run `MODE=answers REPS=6` plus `bench/ple_history_gate.py` under `MTP=1` and
   compare `moved-and-wrong`, not `moved`. If the moves are benign, that trade gives back ~1.5x per-stream decode and ~49 %
   aggregate, and the default was wrong.
-* **`TP=2 DP=2` is measured and lost on throughput** (eager: 170 vs 833 aggregate at @16; single stream 13-14 vs 97-102),
-  while winning on KV (5.73M vs 2.90M tokens). Graphs+DP OOM-killed (window four). Left open: `TP=2 DP=2` **with graphs**
-  on a box with more host RAM, or with the PLE table shrunk enough that four ranks plus per-engine graph pools fit.
 * **Residual G11 at MTP=0 (4/48 history gate, 2/16 streams differ at depth 192).** With `ROUTED=1` the culprit looks like
   MoE top-k flips at near-ties. Next step is a capture at N>=16 probes asking one question: do the two routings differ in a
   single slot with equal router logits (tie-break), or do the router logits themselves move (non-repeatable reduction)?
