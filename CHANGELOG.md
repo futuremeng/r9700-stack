@@ -1,5 +1,41 @@
 # Changelog
 
+## Getting fp4 KV under way (gate G18): a tested contract before any kernel, and arithmetic that predicts block size 1792
+
+Instruction: *get fp4 working* — not keep explaining why it is hard. Step 1 is built, and it deliberately needs no kernel and
+no GPU window: `r9700_vllm/utils/nvfp4.py` is the NVFP4 KV layout and arithmetic as pure torch, and
+`tests/test_nvfp4_kv.py` is **19 checks green**, four of them drift guards against the installed wheel.
+
+**The wheel turns out to know more than we assumed, which is what de-risks this.** The layout is written down twice
+(`torch_utils.py:556 nvfp4_kv_cache_full_dim = head_size//2 + head_size//16`, scales are **e4m3** not UE8M0; and
+`deepseek_v41/common/ops/cache_utils.py:45`: "512 e2m1 values packed two per byte (**even element in the low nibble**), then 32
+e4m3 scales of 16 dims each"). A **Triton NVFP4 KV reader already exists in a platform-common file**
+(`cache_utils.py:592 _dequantize_and_gather_k_nvfp4_kernel`) — not AMD code, but Triton runs on ROCm, and the pool layer
+(`v1/kv_cache_interface.py:104 KVQuantMode.NVFP4`) is platform-agnostic too: **only our backend's kernels are missing**. The
+encoder trick is there as well (`mxfp4_utils.py:275-318`, float32→packed e2m1, RTNE per OCP MX, `evens | (odds << 4)`). Two
+things to stop leaning on: Triton 3.8 has no fp4 element type, and `torch.float4_e2m1fn_x2` here is **storage-only** (cast and
+dequantize both raise `NotImplementedError`), so torch cannot be the reference.
+
+**Predictions pinned before writing code, from page math that already reproduces our logs** (the attention page must be ≥ the
+449,828 B GDN page): bf16 → 448 observed, fp8 → 896 observed, **nvfp4 → 1792 predicted**. Capacity in our own units — of 5,986
+B/token/rank, 5,120 is QSA KV and 866 is GDN state that does not shrink — gives **~3,746 B/token/rank and a pool of ~4.64M
+tokens, 1.60x**, not the 1.75x a naive "everything halves" guess suggests. That is the number to promise.
+
+**The steps, each with its cost:** P1 done (contract + tests). P2 mirror `compat/qsa_kvfp8.py` for nvfp4 past
+`amd/qsa.py:113,190,273`, then a **dummy-load boot** (`EAGER=1 --load-format dummy CTX=8k`) to confirm 1792 and the pool math —
+fails fast, before any kernel exists. P3 writer in `amd/ops/qsa_prepare.py:_to_dst_dtype` (uint8 destination, per-16 amax →
+e4m3 scale, e2m1 RTNE codes). P4 reader `r9k_qsa_attn_f4` in `kernels/r9k_qsa.hip` (same geometry as `_f8`, e2m1 unpack in the
+stage load). P5 the ladder that decides it: bf16 → fp8 → nvfp4 through `MODE=answers`/GSM8K/needle plus pool and tok/s, and
+nvfp4 becomes the default only if `moved-and-wrong` stays inside the fp8 baseline's noise.
+
+Two things refused rather than faked, and two bugs caught by writing the test: `nvfp4_4over6` is named in the wheel but ships
+no encoder anywhere, so `quantize()` raises instead of guessing a scale rule (a guessed encoder would agree only with itself,
+forever); and whether the QAT'd checkpoint wants a per-tensor **global** scale above the per-block e4m3 scales is a *reading*
+(the KV layout ships only per-block scales and the pack ships no KV calibration), recorded as such and settled by P5. The test
+caught a `dequant` that returned the block view instead of the flat vector, and a guard that clamped the division while still
+**storing a zero scale byte** — a zero e4m3 scale silently zeroes 16 values regardless of their codes, which is exactly the
+kind of bug a kernel written first would have shipped.
+
 ## Verified: this checkpoint is **QAT'd for a native NVFP4 KV cache** -- and on RDNA4 that makes 4-bit KV a kernels problem, not a quality problem (gate G17)
 
 Asked whether our KV is fp4, I checked instead of arguing, and the answer came back in two halves.
