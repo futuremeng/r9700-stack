@@ -205,8 +205,8 @@ with tmpdir() as t:
 # config.json -- rewriting those strings is what the compose step does) and then pass what THIS family needs.
 # G8's whole point is that a missing chat template is silent until a client asks for /v1/chat/completions, so the
 # flag being on the launch line is the guard, and a DRY run is the way to read it without a card.
-def dry_launch(model_dir: Path) -> str:
-    env = dict(os.environ, DRY="1", FORCE="1", EAGER="1", MODEL=str(model_dir))
+def dry_launch(model_dir: Path, **extra) -> str:
+    env = dict(os.environ, DRY="1", FORCE="1", MODEL=str(model_dir), **extra)
     r = subprocess.run(["bash", os.path.join(ROOT, "serve", "native-flashnext.sh")],
                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
     return next((ln for ln in r.stdout.splitlines() if ln.startswith("launch:")), "")
@@ -217,12 +217,20 @@ with tmpdir() as t:
     S.compose(src, dst)
     ck("the composed dir reaches the template where the pack actually keeps it (tokenizer-compat/)",
        (dst / "tokenizer-compat" / "chat_template.jinja").is_file())
-    line = dry_launch(dst)
+    line = dry_launch(dst, EAGER="1")
     want = f"--chat-template {dst / 'tokenizer-compat' / 'chat_template.jinja'}"
     ck("a qwen4moe launch carries --chat-template at the pack's own copy (G8: without it /v1/chat/completions 400s)",
        want in line, line[-160:] if line else "no launch line")
     ck("...and the family is still detected from the sidecar, not by grepping the config it rewrote",
        "--served-model-name Qwen4-35B-A3B" in line)
+    # The window is a measured choice, not a leftover: this family replaced a serve running at 262,144, and a bare
+    # launch that came back at 32,768 cuts the window 8x with nothing downstream noticing until a long request is
+    # truncated. Measured both arms 2026-12-04 (gate G4): graphs @256k is 3.8x eager, so neither half of the default
+    # is negotiable without a re-measure.
+    ck("the family default window is the measured 262,144, not the small profile",
+       "--max-model-len 262144" in line, line[-160:] if line else "no launch line")
+    ck("...and the default boots graphs (no --enforce-eager), which is where the 3.8x lives",
+       "--enforce-eager" not in dry_launch(dst))
 
 with tmpdir() as t:
     src, dst = pack(t / "FP8"), t / "shim"

@@ -89,13 +89,22 @@ if [ "$FAM" = qwen4moe ]; then
   # REASONING/TOOLCALL keep the qwen3 defaults: the published packages carry the same tokenizer/template line as
   # Flash-Next. UNMEASURED; a wrong parser name fails loudly at boot, and the probe is REASONING=<name>.
   # Context profiles reuse the sibling family's windows -- the 35B declares the same 1,048,576 ceiling and the
-  # same 262,144 text_config window as its published recipe's middle profile -- but NO depth is measured here.
-  case "${CTX:-32k}" in
+  # same 262,144 text_config window as its published recipe's middle profile. 256k is now MEASURED on this box;
+  # 1m still is not.
+  # CTX defaults to the measured profile, not to the small safe-looking one: the serve this family replaced ran at
+  # --max-model-len 262,144, and a bare launch that silently came back at 32,768 is a 8x window regression that
+  # nothing downstream notices until a client's long request is truncated. Measured 2026-12-04 (gate G4, both
+  # arms booted on the box): graphs ON at 262,144 gives @16 1,243-1,251 tok/s aggregate, 80.3-81.2 a stream, vs
+  # 330 / 21.4 with --enforce-eager -- 3.8x, paid for with 10 % of the KV pool (2,429,334 vs 2,700,483 tokens),
+  # 1.56 GiB a card of graph pool and ~1.2 min more boot. See notes/qwen4-35b-a3b.md.
+  : ${CTX:=256k}
+  case "${CTX}" in
     32k)  : ${MAXLEN:=32768} ;;
     256k) : ${MAXLEN:=262144} ;;
     1m)   : ${MAXLEN:=1048576}
           : ${NSEQ:=1}
-          # Graphs OFF at this depth until gate G4 says otherwise: the PLE piecewise-replay padding fix
+          # Graphs OFF at THIS depth. G4 was measured at 32k/256k on 2026-12-04 and came back FOR graphs (see the
+          # CTX default above); 1m is outside what was booted, and the PLE piecewise-replay padding fix
           # (vllm#62675) is NOT in the pinned wheel, and this checkpoint's PLE n-gram table is ACTIVE
           # (ple_layer_ids: [2]) where the sibling's was not -- this is precisely the shape that patch covers.
           : ${EAGER:=1}

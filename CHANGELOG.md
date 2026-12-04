@@ -1,5 +1,42 @@
 # Changelog
 
+## G4 settled the other way round: graphs are not a risk to tolerate on this family, they are 3.8x, and 256k is now its default window
+
+Third window (STOP 09:35:17, production answering 10:00:33 = **25.3 min**), aimed at the two things the first 35B
+serve left open: the window was 32,768 where the serve it replaced ran 262,144, and gate G4 (graphs vs eager) had
+never been measured on a checkpoint with an ACTIVE PLE table.
+
+Booted both arms at `CTX=256k` and measured with `bench/probe32.sh`:
+
+| @16 x300 | aggregate | a stream | KV pool | boot |
+|---|---|---|---|---|
+| eager | 329-330 tok/s | 21.4 | 2,700,483 tokens | 3.1 min |
+| graphs | **1,243-1,251** | **80.3-81.2** | 2,428,333 | 4.4 min (load 41.6 -> 55.0 s) |
+
+**3.8x** for 10 % of the KV pool, 1.56 GiB a card of graph pool and ~1.2 min of boot. The PLE piecewise-replay
+shape that vllm#62675 covers -- `ple_layer_ids: [2]` active, unlike the sibling's `None` -- did not bite under
+graphs at this depth: a needle at **106,094 prompt tokens** retrieved correctly in both arms (cold 106k prefill
+9.81 s eager / 8.95 s graphs = ~11-12k tok/s; the same haystack re-sent took 0.62 s, so prefix caching works at
+106k depth). Cost stated plainly: host RAM goes 56 -> **75.5 GiB used / 18.3 avail** with graphs, the tightest
+this box has ever read.
+
+So the family default is now `CTX:=256k` with graphs ON, and the test pins both halves (a DRY launch must carry
+`--max-model-len 262144` and must NOT carry `--enforce-eager`) -- because a default that quietly falls back to 32k
+is an 8x window cut nobody notices until a long request is truncated. `CTX=1m` keeps its `EAGER=1` guard: never
+booted at that depth.
+
+Two findings that will bite anyone benching this family:
+
+* **`bench/needle_long.py` cannot size a haystack for this checkpoint.** It wants `tokenizer.json`; this pack is
+  tiktoken (`tiktoken.model` + `encoding_qwen4.py`, no `tokenizer.json`, no `vocab.json`), and the fallback path
+  tries `Tokenizer.from_pretrained(<local dir>)` -- i.e. it would reach for the network to count tokens for a pack
+  that is on disk. Depth here was measured with the serve's own `usage.prompt_tokens` instead.
+* **Exact-output parity is the wrong gate with reasoning + MTP.** At `temperature=0` content agreed on all 8 short
+  probes and retrieval passed at all 3 depths across arms, but the reasoning spans did not hash-match -- not even
+  between two runs of the same arm. Compare content and task pass. Related: with the reasoning parser on, a small
+  `max_tokens` gives `content: ""` and `finish_reason: length` -- three of my eight probes looked broken until the
+  budget went to 512. That is a serving-surface fact for clients that cap output tightly.
+
 ## Qwen4-35B-A3B is what the four cards are serving now; the two rewrites that blocked its load are questions asked per checkpoint, and a chat template turned out to be the difference between a working serve and a 400
 
 Second window on the same gate list (STOP 08:59:59). Three boots:
