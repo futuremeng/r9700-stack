@@ -104,9 +104,10 @@ if [ "$FAM" = qwen4moe ]; then
     1m)   : ${MAXLEN:=1048576}
           : ${NSEQ:=1}
           # Graphs OFF at THIS depth. G4 was measured at 32k/256k on 2026-12-04 and came back FOR graphs (see the
-          # CTX default above); 1m is outside what was booted, and the PLE piecewise-replay padding fix
-          # (vllm#62675) is NOT in the pinned wheel, and this checkpoint's PLE n-gram table is ACTIVE
-          # (ple_layer_ids: [2]) where the sibling's was not -- this is precisely the shape that patch covers.
+          # CTX default above); 1m simply has never been booted. The PLE piecewise-replay padding fix (vllm#62675)
+          # -- which an earlier version of the note said was missing -- IS in the pinned wheel (its
+          # model_state.py refreshes both ngram buffers to num_reqs_after_padding), and the history gate found no
+          # history dependence at runtime, so this guard is "unmeasured", not "blocked by a patch gap".
           : ${EAGER:=1}
           if [ "${MM:-${MM_DEFAULT:-1}}" = 1 ]; then
             echo "r9700: CTX=1m is turning images OFF -- the encoder-cache budget follows the window and on the sibling checkpoint a 1,046,529-token one killed a worker at init. Inherited guard, UNMEASURED on this one."

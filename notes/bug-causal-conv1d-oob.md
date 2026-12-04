@@ -543,6 +543,13 @@ What the same search ruled OUT, recorded so nobody spends an hour on it twice:
   **lacks** it, and the mechanism (a PIECEWISE replay reading a buffer arranged for a different request count) is
   the same family, **but** our checkpoint has `ple_layer_ids = None` / `ngram_size = None`, so the PLE path it
   fixes never runs here. Not applicable.
+  **Re-checked 2026-12-04 and both halves of that are now false.** The pinned wheel DOES carry it --
+  `vllm/models/qwen4_exp/amd/model_state.py` sizes and refreshes `ngram_context` and `ple_query_start_loc` to
+  `input_batch.num_reqs_after_padding`, the post-fix form (the PR merged upstream 2026-11-08) -- and on
+  Qwen4-35B-A3B `ple_layer_ids: [2]` is ACTIVE, so the path runs here every step of every graphs replay. It was
+  settled at runtime, not by reading this file again: `bench/ple_history_gate.py` at 256k with graphs ON finds no
+  history dependence (13/48 answers moved by a plain repeat vs 14/48 after a 16-way burst -- the burst adds
+  nothing). What DID turn up is a different problem, recorded in notes/qwen4-35b-a3b.md gate G11.
 - `2f6f7861` *int32 token-offset overflows in GDN prefill / checkpoint kernels* (#63761) — the hunks land in
   `mamba/checkpoint.py::store_cache_checkpoints_kernel` and the FLA chunk kernels; our 0.32 `checkpoint.py` is a
   different 169-line file without that kernel (it is the KDA path), and the arithmetic at our shapes

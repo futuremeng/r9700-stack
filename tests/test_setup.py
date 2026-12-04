@@ -677,7 +677,8 @@ ck("the Qwen4-35B-A3B block carries the three context profiles with the sibling 
    _q4mblock is not None and all(s in _q4mblock.group(1) for s in
                                  ("32k)", "256k)", "1m)", "32768", "262144", "1048576")),
    "qwen4moe block missing or a profile gone")
-ck("CTX=1m in the Qwen4-35B-A3B block narrows to NSEQ=1, drops graphs (gate G4: no vllm#62675 in the wheel), and turns images off",
+ck("CTX=1m in the Qwen4-35B-A3B block narrows to NSEQ=1, drops graphs (never booted at that depth -- NOT a "
+   "vllm#62675 gap: the padding fix is in the pinned wheel), and turns images off",
    _q4mblock is not None and ": ${NSEQ:=1}" in _q4mblock.group(1)
    and ": ${EAGER:=1}" in _q4mblock.group(1) and "MM=0" in _q4mblock.group(1))
 ck("an unknown CTX is refused rather than falling through to the standing 32k",

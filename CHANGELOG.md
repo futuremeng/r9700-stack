@@ -1,5 +1,43 @@
 # Changelog
 
+## A GitHub sweep on this family and this card: one of our own records about the pinned wheel was wrong, a new gate says the serve is not greedy-reproducible (13/48), and four upstream items are named as the throughput gap
+
+No window taken -- this was reading plus live-serve probing. Three outcomes.
+
+**1. `vllm#62675` (PLE n-gram padding for piecewise graph replays) IS in the pinned wheel.** Two of our notes say
+it is missing (`notes/bug-causal-conv1d-oob.md`, `notes/qwen4-35b-a3b.md`) and the launcher used that as the
+reason to keep `CTX=1m` eager. The installed build disagrees: `vllm/models/qwen4_exp/amd/model_state.py` sizes and
+refreshes `ngram_context` and `ple_query_start_loc` to `input_batch.num_reqs_after_padding`, the post-fix form
+(merged upstream 2026-11-08). The guard now reads "never booted at that depth", not "blocked by a patch gap", and
+the note/test comments that repeated the old claim were corrected rather than left as folklore.
+
+**2. New gate `bench/ple_history_gate.py` -- and it found something worse than what it was looking for.** Its
+first version shared one filler across probes and reported 14/48 "changed" answers in the *control*; that was my
+error (run 2 is a prefix-cache hit where run 1 was a miss), and it is documented in the file so nobody repeats
+it. Fixed -- unique-per-probe, stable-across-runs haystacks plus a warmup pass -- the burst adds nothing
+(**13/48** control vs **14/48** after a 16-way burst): no history dependence, no PLE stale tail. But the control
+alone moves 13 of 48 greedy answers: same prompt, same server state, twice in a row, different sentence. That is
+gate **G11**, open, and the next window owes it two restarts (MTP=0, then eager) to attribute. Suspect MoE
+routing/GEMM borderline top-k flips, not attention.
+
+**3. Four named upstream levers, quoted not measured:**
+* **vllm#71659 "[Model] Add Qwen4 MoE"** (open, +5,437/-836) adds `qwen4_moe` natively on top of Qwen4Exp -- what
+  our shim fakes -- plus `qwen4` reasoning/tool parsers (our G8 becomes a parser name), **AITER QSA indexer
+  scoring and fused GDN prefill on AMD**, NVFP4 QSA KV (NVIDIA-only), new `csrc/qwen4_exp/` kernels.
+* **AITER is not installed here** (`find_spec('aiter')` false) while AMD's own CI for **gfx1201** runs GPQA with
+  and without it (#71689) and AITER is landing gfx1201 attention configs (aiter#9015) and fused_moe fixes (#7558).
+* **#66130 FlyDSL MXFP4 linear for gfx1200/gfx1201** (dense linears, needs FlyDSL >= 0.4.0, reported passing on an
+  R9700) -- a Flash-Next-pack lever.
+* **#71090** gfx11 RDNA serving fixes include a **gfx120x QuickReduce descriptor** correctness fix and
+  **prefix_prefill unroll=1 above head 128 (1.4-1.5x at head 192/256)** -- our QSA head_dim is 256, and our wheel
+  still ships that autotune block commented out.
+
+Calibration from people measuring the same card: `SlyBase/vllm-sly-radiance` (hand-written MXFP4 + DFlash2 spec
+decode) claims ~154 tok/s single-stream Qwen3.8-27B on one 32 GB card; `mattbucci/2x-R9700-...-sglang` reports 792
+tok/s aggregate at 32 concurrent on **two** R9700 at 256K -- ~396 a card against our 35B's ~312. Their named
+levers are custom MXFP4 kernels and a better draft algorithm. `boxwrench/qwen4-35b-a3b-wrench` runs this same
+checkpoint as Q4_K_M on one card under llama.cpp Vulkan, which is both a quality cross-check and a fallback shape.
+
 ## G4 settled the other way round: graphs are not a risk to tolerate on this family, they are 3.8x, and 256k is now its default window
 
 Third window (STOP 09:35:17, production answering 10:00:33 = **25.3 min**), aimed at the two things the first 35B

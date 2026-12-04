@@ -64,9 +64,14 @@ is shared work either way; NVFP4 stays the later variant if the KV pool needs th
   at OFFLOAD_GB=0** against 93.8. The swap is arithmetic; the 4 x 4.3 term riding unchanged onto this checkpoint is UNMEASURED.
 * KV: fp8 KV cache ~= **10.2 KB/token (ESTIMATE -- verify against the boot log's pool line)** -> a 1M-token single
   request ~= 10.5 GiB. The 256k-profile pool lands around 5-6M tokens (ESTIMATE; the boot log decides).
-* 1M is one request at a time: NSEQ=1, graphs off (the PLE piecewise-replay fix vllm#62675 is NOT in the pinned
-  wheel), images off (the encoder-cache budget follows the window -- on the sibling checkpoint a 1,046,529-token
-  budget killed a worker at init). "The pool is bigger at 1M" is a 256k effect (sizing bounded by NBT), not a 1m one.
+* 1M is one request at a time: NSEQ=1, graphs off, images off (the encoder-cache budget follows the window -- on
+  the sibling checkpoint a 1,046,529-token budget killed a worker at init). "The pool is bigger at 1M" is a 256k
+  effect (sizing bounded by NBT), not a 1m one. **Corrected 2026-12-04:** the reason this file carried for the
+  graphs guard -- "the PLE piecewise-replay fix vllm#62675 is NOT in the pinned wheel" -- is **false**. The
+  installed wheel has it: `vllm/models/qwen4_exp/amd/model_state.py` sizes and refreshes `ngram_context` and
+  `ple_query_start_loc` to `input_batch.num_reqs_after_padding`, the post-fix form (merged upstream 2026-11-08,
+  and `bench/ple_history_gate.py` finds no history dependence at runtime). Graphs at 1m is therefore an unmeasured
+  experiment, not a blocked one; the guard stays only because nobody has booted it.
 
 ## Engine gates, in the order to fail them
 
@@ -81,7 +86,8 @@ trick the EXL3 route already uses (`serve/ds41-exl3.sh` composes its dir the sam
 | G1 arch wiring | **PASSED 2026-12-04.** `--load-format dummy` boot of the composed dir reached the KV-profile line and served `/v1/models` -> `['Qwen4-35B-A3B']`, one name, no alias. `Model loading took 11.4 GiB / 34.4 s` a worker; `Available KV cache memory: 16.97 GiB` -> `GPU KV cache size: 1,982,099 tokens`, 60.49x at 32k. The plugin attached through the stock class names exactly as planned (`models:Qwen4ExpForConditionalGeneration,Qwen4ExpForCausalLM,Qwen4ExpMTP,...`) | -- |
 | G2 PLE fp8 loader | **PASSED 2026-12-04 (third boot).** (a) The embedding: `Initialized AMD PLE embedding ...ngram_embedding: quantization_method=Qwen4ExpPLEFp8EmbeddingMethod, weight_dtype=torch.float8_e4m3fn, weight_device=cpu, pinned=True` on all four ranks, under `EngramConfig(cpu_offload=True)` (vLLM's own default, no flag passed); the int6 hook stood aside as designed. (b) The MoE took two tries to stop being our fault: first the plugin's unconditional scale rename, then the *other* half of the same mistake -- re-quating the MTP experts to MXFP4 handed a stock-Fp8 draft MoE parameters it does not have (`mtp.layers.40.mlp.experts has no parameter 'w2_weight_packed'`). Both are per-checkpoint predicates now (`r9700_vllm/utils/scales.py`), and the clean boot says: `Model loading took 11.43 GiB / 43.2 s` a worker, `Available KV cache memory: 16.82 GiB` -> `GPU KV cache size: 1,965,351 tokens` | -- |
 | G3 QSA head_dim | effectively already passed by production: the sibling checkpoint this box serves is `head_dim 256` and the kernel asserts 256, so the number is not new. Still to check on THIS checkpoint: the 16 Q / 2 KV split (sibling: 24 / 2) and `indexer_n_heads 4` | `R9K_QSA=stock` and keep the plugin for the rest |
-| G4 PLE piecewise-replay padding / graphs vs eager | **MEASURED 2026-12-04 at 256k: graphs win, and the PLE shape did not bite there.** Both arms booted: eager `GPU KV cache size: 2,700,483 tokens`, graphs `2,428,333` (graph pool 1.56 GiB a card, actual vs 1.79 estimated). Same `bench/probe32.sh` wave: **@16 graphs 1,243-1,251 tok/s aggregate / 80.3-81.2 a stream; @16 eager 329-330 / 21.4 -- 3.8x.** @32 with NSEQ=16 (so queued) 1,259-1,261. Graphs boot slower: load 41.6 -> 55.0 s; wall 09:35:22->09:38:28 eager vs 09:45:0x->09:49:27 graphs. Host goes 56 -> 75.5 GiB used with graphs (per-rank RSS 16.7 GiB x 4, and the PLE pinned table is mapped in every rank so RSS double-counts; the unique delta is ~19 GiB) -- the tightest this box has read, 18.3 avail. `ple_layer_ids: [2]` is ACTIVE here (unlike the sibling's `None`), i.e. this is exactly the shape vllm#62675 covers, and retrieval at 106,094 tokens came back correct under graphs. That is not proof for 1m | family default is now `CTX=256k` with graphs ON; `CTX=1m` keeps `EAGER=1` (never booted at that depth; backport #62675 is the parked fix if it ever wants graphs) |
+| G4 PLE piecewise-replay padding / graphs vs eager | **MEASURED 2026-12-04 at 256k: graphs win, and the PLE shape did not bite there.** Both arms booted: eager `GPU KV cache size: 2,700,483 tokens`, graphs `2,428,333` (graph pool 1.56 GiB a card, actual vs 1.79 estimated). Same `bench/probe32.sh` wave: **@16 graphs 1,243-1,251 tok/s aggregate / 80.3-81.2 a stream; @16 eager 329-330 / 21.4 -- 3.8x.** @32 with NSEQ=16 (so queued) 1,259-1,261. Graphs boot slower: load 41.6 -> 55.0 s; wall 09:35:22->09:38:28 eager vs 09:45:0x->09:49:27 graphs. Host goes 56 -> 75.5 GiB used with graphs (per-rank RSS 16.7 GiB x 4, and the PLE pinned table is mapped in every rank so RSS double-counts; the unique delta is ~19 GiB) -- the tightest this box has read, 18.3 avail. `ple_layer_ids: [2]` is ACTIVE here (unlike the sibling's `None`), i.e. exactly the shape vllm#62675 covers -- and the wheel HAS that fix, which `bench/ple_history_gate.py` confirms at runtime (no history dependence). Retrieval at 106,094 tokens came back correct under graphs; that is not proof for 1m | family default is now `CTX=256k` with graphs ON; `CTX=1m` keeps `EAGER=1` (never booted at that depth -- NOT because of a missing patch) |
+| G11 greedy reproducibility | **OPEN -- the scariest number on this file: 13/48.** `bench/ple_history_gate.py` sends N=48 greedy (`temperature=0`) prompts at the live 256k graphs serve, repeats them, fires a 16-way burst, repeats again. The burst adds nothing (13/48 control vs 14/48 after), so no history dependence and no PLE stale tail. But **the control alone moves 13 of 48 answers**: same prompt, same server state, twice in a row, different sentence. Every probe's haystack is unique to it and stable across runs, with a warmup pass, so it is not a prefix-cache asymmetry (an earlier version of the gate shared one filler across probes and read 14/48 / 13/48 for that reason -- same numbers, wrong explanation). Reasoning spans diverge essentially always | one restart per arm, next window: MTP=0, then eager. Suspect the MoE routing/GEMM path (a borderline top-k flip changes the expert and cascades), not attention |
 | G5 reasoning parser | **PASSED** with the shipped `qwen3` default: chat came back with `completion_tokens_details.reasoning_tokens` populated (50 of 66) and `content` clean; 200 more requests across the G4 arms all parsed | -- |
 | G10 long prefill | **PASS to 106,094 prompt tokens** under both arms (`bench/needle_long.py` cannot run on this checkpoint at all -- see the tiktoken finding below, so the probe is `bench/depth_probe.py` with the serve's own `usage.prompt_tokens` as the ruler). Cold 106k prefill: 9.81 s eager / 8.95 s graphs = **~11-12k tok/s prefill**; the same haystack re-sent took 0.62 s -> **prefix caching works at 106k depth** on this family | -- |
 
@@ -197,6 +203,54 @@ host 75.5 used / 18.3 avail (the tightest reading this box has given -- see the 
 **Not measured, and it matters:** `CTX=1m` on this family (still eager-guarded by inheritance), graphs at 32k, any
 `NSEQ` other than 16, `MTP` other than 1 (the acceptance curve at 2/3/4 -- the Flash-Next family's knee is at 4 and
 the 35B pack ships exactly one draft layer, so 1 is the ceiling here anyway), and the whole bf16-parity line (G6).
+
+## 2026-12-04 GitHub sweep: what already exists for this family and this card that we are not using
+
+Searched GitHub (unauthenticated API through the LAN proxy) for this model, this architecture and this card.
+Everything below is quoted from the PR/repo text, not measured here, and each line names the action it implies.
+
+* **vllm#71659 "[Model] Add Qwen4 MoE"** -- open, 9 commits, +5,437/-836, still moving the day of writing.
+  Upstream is adding `Qwen4MoeForConditionalGeneration` / `model_type qwen4_moe` on top of the existing Qwen4Exp
+  implementation, which is precisely what `tools/qwen4moe-shim.py` fakes. It also carries native Qwen4 chat
+  rendering and **`qwen4` reasoning/tool parsers** (Python and Rust -- our G8 would become a parser name),
+  **AITER QSA indexer scoring and fused GDN prefill on AMD**, NVFP4 K/V for the QSA layers (FlashInfer on
+  SM100/103/89/90 -- NVIDIA only, not our path) and new kernels under `csrc/qwen4_exp/`. Action: watch it, do not
+  build on it; if it merges, the shim retires and the plugin's class-name hooks have to be re-checked against it.
+* **AITER is not installed on this box** (`find_spec('aiter')` -> False, no `flydsl` either) while upstream's own
+  AMD CI for **gfx1201** runs GPQA both with and without AITER (vllm#71689, open), #71659 lists AITER QSA indexer
+  scoring for AMD, and AITER itself has gfx1201-specific work landing now (ROCm/aiter#9015 config-driven decode
+  crossover for gfx1201; #7558 fused_moe Swiglu MXFP4 shape fix; the FlyDSL MoE v2 series #9209/#9204). Action:
+  A/B AITER on the 35B -- the QSA indexer and fused_moe are exactly the two paths our plugin carries in Triton.
+* **vllm#66130 "[ROCm] Add a FlyDSL MXFP4 linear backend for RDNA4"** -- open, 23 commits, `Rdna4Mxfp4LinearKernel`
+  for **gfx1200/gfx1201** using native FP8 WMMA, requiring released FlyDSL >= 0.4.0; its numerical suite is
+  reported passing on a Radeon AI PRO R9700. Dense linears, not MoE -- so it targets the Flash-Next
+  MXFP4-FP8-GPTQ pack first. Action: scratch venv + FlyDSL, A/B the dense-linear share of a Flash-Next decode step.
+* **vllm#71090 "[ROCm][RDNA][Perf] gfx1100 serving fixes"** -- five independent one-commit fixes, +6.1% e2e on a
+  W7900 pair, GSM8K unchanged. Two of them hit our shapes: **QuickReduce's gfx11/gfx120x buffer-resource
+  descriptor word3 ("QR returns zeros on RDNA -> correct")**, and **prefix_prefill: unroll 1 above head size 128
+  giving 1.4-1.5x at head 192/256** -- our QSA `head_dim` is **256**. The third (skip weight row-stride padding on
+  discrete gfx1100) is checkable for us: the wheel's platform module has `on_gfx12x()` / `_ON_RDNA4` helpers and
+  `layers/utils.py` gates padding on `on_gfx9() or on_gfx1x()`. Our wheel still ships the `prefix_prefill`
+  autotune block commented out (first-call latency), so an unroll A/B is a plugin-level patch at the call site --
+  the kind of thing `r9700_vllm/` already does.
+* **Cross-engine calibration on this card (measured by them, not us).** `SlyBase/vllm-sly-radiance`: a vLLM 0.34.0
+  + ROCm 10.1 gfx1201 image with hand-written MXFP4 kernels and "DFlash2" spec decode, claiming ~154 tok/s
+  single-stream Qwen3.8-27B on ONE 32 GB card, ~3,900 tok/s prefill, 480 tok/s at 8 concurrent.
+  `mattbucci/2x-R9700-RDNA4-GFX1201-sglang-inference`: SGLang v0.5.23 + 122 RDNA4 patches, TP2 over PCIe at 256K,
+  125.2 tok/s at 27 input tokens and 70.5 at 237K with a draft (77.0/49.1 without), **792 tok/s aggregate at 32
+  concurrent on two cards** -- ~396 aggregate a card against our 35B's ~312 (1,243-1,251 / 4). Their two named
+  levers are custom MXFP4 kernels and a better draft algorithm. `boxwrench/qwen4-35b-a3b-wrench` runs this same
+  Qwen4-35B-A3B as Q4_K_M under llama.cpp Vulkan on a single R9700 -- a cross-engine quality reference and a
+  one-card fallback shape.
+* **`davetha/r9700-lru-expert-cache`** (already tracked here): device-side LRU expert cache for Flash-Next on
+  2x R9700, PCIe expert traffic 432 -> 86 MB/step and MoE grouped GEMM 21.1 -> 4.2 ms/step. The 35B is
+  VRAM-resident (14.01 GiB a card), so this stays a "when the MoE is bigger than the box" card.
+* **Engram knobs we are not using.** The boot resolves `EngramConfig(cpu_offload=True, embedding_across_dp=False,
+  dp_shared_memory=False, use_thp=False)` and the wheel exposes `--engram-config`. `use_thp` (transparent huge
+  pages behind the pinned CPU table, best effort, falls back to ordinary pinned pages) is a one-flag experiment
+  aimed at exactly our 19.08 GiB n-gram table; `cpu_offload=False` would move that table to VRAM, which does not
+  fit at 0.96 util. Action: one boot each, `--engram-config '{"use_thp": true}'`, reading the pool line and decode
+  rate.
 
 ## Decisions (do not re-litigate)
 
