@@ -147,6 +147,13 @@ if [ "$FAM" = qwen4moe ]; then
   # QUALITY. The verdict-level gate is bench/greedy_stability.py MODE=answers (per-probe agree/correct and a
   # moved-and-wrong summary; production reads agreement 1.00 with 14/14 identical and correct). If MTP=1's moves turn out
   # to be benign -- right answer, different wording -- this default is the wrong trade and should be re-decided on that.
+  # G21 (2026-12-04) put numbers under this default and moved it onto the right axis. Depth is not the lever: MTP=2 measured
+  # 0% over MTP=1 (1,228-1,247 vs 1,238-1,262 aggregate at c16) because the reused MTP block's position-1 acceptance is
+  # 43.5% against 80.7% at position 0 -- 1.242 accepted tokens a draft instead of 0.812, the whole gain eaten by the extra
+  # draft pass, plus +8% power. And the answer-level gate is CLEAN at both depths (14/14 identical, moved-and-wrong 0), so
+  # the drafter was never costing short-answer correctness. What actually justifies MTP=0: the movement lives at depth ~160
+  # (history gate 13/48 vs 4/48), and in ~/logs/requests-8180.jsonl **54% of real requests run past that depth**
+  # (p50 = 184 output tokens, p90 = 1,485; only 35% finish by 128). That is the reason, stated where the choice is made.
   : ${MTP:=0}
 fi
 VENV=${VENV:-$HOME/venv-r9700}

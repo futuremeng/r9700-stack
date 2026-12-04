@@ -1,5 +1,48 @@
 # Changelog
 
+## G21, measured: speculative **depth 2 is 0% over depth 1**, and the per-position acceptance counters say why. The window also replaced the reason we hold MTP=0 with a harder true one (stop 15:31:22 -> answering 15:52:01 = 20.6 min, three arms in one window)
+
+The question was "why aren't we running MTP=2", and the honest precondition was that **depth 2 had never been booted on this
+family**. So it got booted -- and to make the comparison worth anything, the same window re-ran MTP=1 and restored MTP=0:
+three arms, same day, same shape (`TP4 CTX=256k graphs`), same probe and gates
+(`~/logs/g21-mtp2.log`, `~/logs/g21-mtp1.log`, `~/logs/prod-35b-256k-mtp0-f.log`).
+
+- **@16 aggregate**: MTP=0 835.1 / 839.2 / 840.9; MTP=1 1,261.6 / 1,238.1 / 1,257.6; MTP=2 1,228.4 / 1,246.6 / 1,236.0 --
+  **depth 2 is 0% (arguably −1%) against depth 1**.
+- **Power (busy==100 median)**: 178 -> 201 -> **217 W a card**. Speculation spends real energy.
+- **KV pool**: 2,902,889 -> 2,428,333 (-16%) -> 2,383,309 (-18%); full-context concurrency 11.07x -> 9.26x -> 9.09x; graph pool
+  1.36 -> 1.70 GiB.
+- **The decisive number comes from the engine's own counter** `vllm:spec_decode_num_accepted_tokens_per_pos_total`: depth 1
+  accepts **0.812** tokens per draft (all at position 0); depth 2 accepts **1.242**, split **position 0 = 80.7%**,
+  **position 1 = 43.5%** -- conditional on the first having been accepted, the second draft survives 53.9% of the time. The
+  reused MTP block is **about half as good on its second pass**, which is exactly what the wheel warns at boot
+  (`config/speculative.py:1381`: "running multiple times of forward on same MTP layer, which may result in lower acceptance
+  rate") -- now with numbers.
+- **One of my predictions died**: I argued depth 2 could reach `p + p^2 = 0.89 + 0.79 = 1.68` accepted/draft. Measured **1.24** --
+  the bound was ~35% optimistic, and the +0.43 token it does buy is fully eaten by the extra MTP forward and the wider verify
+  slot: throughput -1%, power +8%, pool -1.9%, graph pool +0.14 GiB.
+- **The production decision number, previously missing: MTP=1's answer-level verdict.** `MODE=answers` REPS=6 at MTP=1 is
+  **indistinguishable from MTP=0** (agreement 1.00, 14/14 bit-identical, moved-and-wrong 0) -- same at MTP=2. The drafter was
+  never costing short-answer correctness. Its measured cost is 16% of the pool, 23 W a card, and movement at **depth**
+  (history gate 13/48 vs 4/48).
+
+**So the reason for MTP=0 changed, to a harder one.** The old reason ("answers move") is a scalpel. The question became: is our
+traffic short? Read out of the request journal we already keep (`~/logs/requests-8180.jsonl`, 6,410 rows over 12-03/12-04), after
+dropping the output lengths our own probes produce (300/1200/160/64/400/128/200...): **2,784 chat rows, p50 = 184 output tokens,
+p90 = 1,485, p99 = 6,306, max 65,536; only 35% finish by 128 tokens, 60% by 256, while 54% run past depth 160 and 15% past
+1,024.** The drafter's instability sits at ~160 -- on the majority of real traffic. **MTP=0 stays the default**, and
+`serve/native.sh` now states "54% of real requests run past the depth where the drafter moves answers" instead of "answers
+move". Stated honestly: the raw journal is dominated by our own benchmark traffic and the length-cluster filter is approximate,
+so these are estimates -- but p50 ~184 > 160 is not near the boundary.
+
+**And a logging gap that just blocked a decision we wanted to make with data**: `requests-8180.jsonl` rows carry `path: null`
+and `model: null` (written by the webui shim the launcher starts, `serve/native.sh:859/871`; the gateway's own rows at
+`serve/gateway.py:862` do carry them). So "which model / which endpoint / which client" is unanswerable from the ledger, and I
+had to subtract benchmark traffic by output-length clusters. Small fix, no window: populate `path`/`model` in the shim's tap row.
+The rest of the row is good (usage, first_token_s, queue_s, boot id). The depth-2-only QSA knob
+`index_share_for_mtp_iteration` stays unmeasured and is now low priority: with position-1 acceptance at 43.5% and depth 2 at 0%,
+it is only worth a boot if it *raises* acceptance. Production restored on MTP=0 (pool 2,902,889, answered `mtp measured`).
+
 ## G20, a window spent on `AITER=1`: **0%** -- paired against a same-day baseline, nothing attached, and the effect gate unchanged. The window paid for itself with a different fact instead: **we are already at the throughput plateau at c16** (stop 15:06:53 -> answering 15:19:22 = 12.5 min)
 
 Booted the production shape with `AITER=1`, then tore it down and re-ran the identical shape the same day so the comparison is

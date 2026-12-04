@@ -93,6 +93,7 @@ trick the EXL3 route already uses (`serve/ds41-exl3.sh` composes its dir the sam
 "The TP2 x DP2 arm, tried and killed"). The arm is not dead, but graphs+DP is: retry `EAGER=1 ENGRAM_EADP=1 TP=2 DP=2`, and the
 pre-flight now judges the per-rank pinned total rather than the shared promise |
 | G15 MoE step cost on gfx1201 | **OPEN -- we have no local number.** sincoice rewrote a gfx1201 block-FP8 [128,128] MoE core for this exact quant scheme: **63.51 ms -> 12.50 ms a step (5.08x)**; davetha's engine reports 21.1 -> 4.2 ms on a different model. Ours: `probe32.sh @16` = 830 tok/s aggregate with 3B active parameters is about **5 TFLOP/s of useful work across four cards** -- a lot of headroom, but unquantified | measure our own grouped-GEMM / fused-MoE step cost before chasing anyone else's kernels |
+| G21 speculative depth (MTP=2 vs MTP=1) | **MEASURED CLOSED 2026-12-04: depth 2 buys 0%.** Three arms one window, same shape/probe: @16 aggregate 1,238-1,262 (MTP=1) vs 1,228-1,247 (MTP=2) vs 835-841 (MTP=0); power 201 vs 217 vs 178 W; pool 2,428,333 vs 2,383,309 vs 2,902,889. Mechanism from the engine's own counters: accepted/draft 0.812 at depth 1, 1.242 at depth 2 with **position-0 80.7% / position-1 43.5%** (conditional 53.9%) -- the reused MTP block is ~half as good on its second pass, exactly as `speculative.py:1381` warns | depth 2 is not worth another boot. If long-context speculative work is wanted, the external evidence says change the drafter (Radiance's u2 head + exact top-8 rerank; DFlash2's 8-token block diffusion), not the depth |
 | G20 AITER on RDNA4 (`AITER=1`) | **MEASURED CLOSED 2026-12-04: 0%.** Paired same-day boots, production shape: @16 835-846 vs 835-841 agg, @32 unchanged, power median 178 W both, KV pool and graph pool unchanged, `MODE=answers` identical (14/14, moved-and-wrong 0), depth curve prefill -1..-4% / decode in noise. Nothing visible attached: registration line byte-identical (md5 `430fb68b`), AR still PYNCCL + our `r9k_ar`/`ar4`, `[aiter] import` lines present in both boots. Consistent with our plugin owning this model's hot paths -- unproven until G15 | default stays off. Re-run when RDNA4 AITER kernels land (aiter#9015, #7558) or a pin brings the newer `amd-aiter` line |
 | G19 GDN recurrent-state dtype | **OPEN, newly motivated.** We run bf16: `mamba_ssm_cache_dtype="auto"` resolves the recurrent state to the model dtype (`mamba_utils.py:104-110`; the fp32 default belongs to `kda_state_dtype`, a different calculator), and `serve/native.sh` passes no `--mamba-ssm-cache-dtype`. Radiance's dual-R9700 Qwen4 config keeps it f32 as part of a claimed 0ULP-lossless setup, naming "full-precision accumulation of recurrent states" as a requirement. 30 GDN layers accumulate state across the whole sequence -- a plausible amplifier of the G11 residual and of the MTP=1 drift | one flag: `--mamba-ssm-cache-dtype float32`. Arm: 256k graphs MTP=0, then `MODE=answers` + `ple_history_gate` + first-token logprob spread, and record the pool cost (the mamba page is ~536.6 KB today, so f32 roughly doubles that share) |
 | G18 NVFP4 KV on RDNA4 (the build) | **P1+P2 DONE 2026-12-04.** Contract `r9700_vllm/utils/nvfp4.py` + `tests/test_nvfp4_kv.py` (19/19); patch `r9700_vllm/compat/qsa_kvf4.py` + `tests/test_qsa_kvf4.py` (11/11, CPU-only) + a launcher guard that refuses `KVDTYPE=nvfp4` before the GPUs are taken. **Measured on the box (dummy weights, TP4/32k/eager/util 0.96): pool 2,509,549 (fp8) -> 3,742,105 (nvfp4) = +49.1%**, i.e. 7,620 -> 5,110 B/token/rank; the format accounts for 2,240 of the 2,510 observed and the remainder is left unexplained. **Both predictions falsified**: the attention block is 1056 for *both* dtypes (the 448/896/1792 page-doubling model was Flash-Next's), and the gain is 1.491x rather than 1.60x/1.78x because the GDN state and the bf16 indexer caches do not shrink. Engine init completed with the real shapes (15.86 s), all four ranks logged the patch | P3 writer in `amd/ops/qsa_prepare.py:_to_dst_dtype` (uint8 dst, per-16 amax -> e4m3, e2m1 RTNE, `evens | (odds << 4)`); P4 reader `r9k_qsa_attn_f4` in `kernels/r9k_qsa.hip`; P5 the bf16/fp8/nvfp4 effect ladder. Real weights are refused until then (`R9K_KVF4_FORCE=1` is the escape). Extrapolated production pool ~4.33M tokens -- an extrapolation, to be re-measured with real weights |
@@ -618,7 +619,8 @@ because nobody has profiled the step). Every number is TP4 unless stated, 256k, 
 | lever | state | what we can say |
 |---|---|---|
 | CUDA graphs | **in production, measured** | 3.8x per-stream at 256k (21.4 -> 80.3 tok/s at c16); costs ~10% of the pool and ~20 GiB host RAM at capture |
-| `MTP=1` drafter | **measured, deliberately off** | **+49-51% aggregate** (830-837 -> 1,243-1,251 at c16; 52 -> 80 tok/s per stream), pool -16%, and **13/48 vs 4/48** greedy answers moved. The flag exists; the decision is now makeable on `moved-and-wrong` (G16) instead of on movement |
+| `MTP=1` drafter | **measured, still off by default -- but the verdict gate now says its quality cost is invisible at short answers** | **+49-51% aggregate** (835-841 -> 1,238-1,262 at c16; 52 -> 80 tok/s per stream), 201 vs 178 W a card, pool -16%. `MODE=answers` at MTP=1 is **identical to MTP=0** (agreement 1.00, 14/14 bit-identical, moved-and-wrong 0); its measured cost is at depth (history gate 13/48 vs 4/48) |
+| `MTP=2` (deeper draft) | **measured: 0% over MTP=1** (gate G21) | accepted/draft 1.242 with position-1 acceptance 43.5%; throughput equal, power +8%, pool -1.9%. Depth is not the lever; a better drafter is |
 | KV in nvfp4 (G18) | **measured at allocation level** | **+49.1% pool** (2,509,549 -> 3,742,105 tokens at CTX=32k dummy). Capacity, not speed: it becomes real only after the P3 writer + P4 reader, and its payoff is more concurrency/depth, not faster decode |
 | `NSEQ` 16 -> 64 | **measured at the ceiling, cause not discriminated** | With `--max-num-seqs 16`, `@32` gives the *same* aggregate as `@16` (835-846 vs 835-841) while per-stream falls 52.5 -> 38.9, and single-stream is ~102 tok/s so c16 = **8.2x of 16x**. Two live readings: the batch cap binds (then `NSEQ` helps) or MoE weight bandwidth binds (then it does not). The `NSEQ=32` boot is the discriminator; Radiance's x1.55-to-c64 curve is evidence their step cost is lower, not that our batch is too small |
 | **AITER RDNA4 Triton paths** | **MEASURED CLOSED: 0%** (gate G20, 2026-12-04) | `AITER=1` booted against a same-day baseline at the production shape: throughput, power, pool, effect gate and depth curve all unchanged (prefill -1..-4%). It cost a 12.5-minute window to rule out a claim from upstream's recipe column, and it produced the c16-plateau finding instead |
@@ -646,6 +648,52 @@ needing re-measurement.
 **So: stay on `0.32.0+rocm723`, and spend the next windows on `AITER=1` and `NSEQ=64`** -- both are arms on the pin we
 ship. Move the pin when the thing that justifies it lands (native `qwen4_moe` merged, or an AMD recipe that requires the
 newer `amd-aiter` 0.1.28 line and a ROCm-10 python side), and then run the audit's launch protocol, not a fresh evaluation.
+
+## G21, measured: **MTP depth 2 buys 0% over depth 1**, and the per-position acceptance counters say why (2026-12-04, stop 15:31:22 -> answering 15:52:01 = 20.6 min, three arms in one window)
+
+The question was "why aren't we running MTP=2", and the honest precondition was that **depth 2 had never been booted on this
+family**. So it got booted, and to make the comparison worth anything the same window also re-ran MTP=1 and restored MTP=0 --
+three arms, same day, same shape (`TP4 CTX=256k graphs`), same probe (`bench/probe32.sh`), same gates
+(`~/logs/g21-mtp2.log`, `~/logs/g21-mtp1.log`, `~/logs/prod-35b-256k-mtp0-f.log`).
+
+| | MTP=0 | MTP=1 | MTP=2 |
+|---|---|---|---|
+| @16 x300 aggregate | 835.1 / 839.2 / 840.9 | **1,261.6 / 1,238.1 / 1,257.6** | 1,228.4 / 1,246.6 / 1,236.0 |
+| per stream @16 | 52.3-52.6 | 79.8-80.6 | 78.9-80.1 |
+| @32 x300 / @32 x1200 | 835-845 / 824-826 | 1,260-1,266 / 1,290-1,300 | 1,238-1,252 / 1,287-1,292 |
+| **power, busy==100 median** | **178 W a card** | **201 W** | **217 W** |
+| KV pool | 2,902,889 | 2,428,333 (−16%) | 2,383,309 (−18%) |
+| full-context concurrency | 11.07x | 9.26x | 9.09x |
+| graph pool | 1.36 GiB | (1.56 in the earlier window) | 1.70 GiB |
+| `MODE=answers` REPS=6 | agreement 1.00, 14/14 identical, moved-and-wrong 0 | **identical** | **identical** |
+| history gate (depth 160, 48 probes) | 4/48 | 13/48 | 8/48 (gate says INCONCLUSIVE by its own rule: a control that already moved cannot be attributed) |
+
+**Depth 2 does not pay, and the counters show the mechanism.** The engine exposes per-position acceptance
+(`vllm:spec_decode_num_accepted_tokens_per_pos_total`), which is the number this whole question turns on:
+
+* MTP=1: accepted 53,696 / drafts 66,133 = **0.812 tokens per draft**, all of it at position 0.
+* MTP=2: accepted 66,483 / drafts 53,537 = **1.242 tokens per draft**, split **position 0 = 80.7%**, **position 1 = 43.5%**
+  marginal -- i.e. **conditional on position 0 having been accepted, the second draft survives only 53.9% of the time**.
+
+So the reused MTP block is roughly **half as good on its second iteration** -- which is what the wheel's own warning
+(`config/speculative.py:1381`, printed at boot: "running multiple times of forward on same MTP layer, which may result in lower
+acceptance rate") says without giving numbers. **A prediction of mine died here:** I had argued depth 2 could reach
+`p + p^2 = 0.89 + 0.79 = 1.68` accepted per draft; measured is **1.24**, so the bound was ~35% optimistic, and the +0.43
+accepted token it does buy is entirely eaten by the extra MTP forward and the wider verify slot: throughput **1% lower**
+(1,228-1,247 vs 1,238-1,262, i.e. equal within noise), **power 8% higher** (217 vs 201 W), pool 1.9% smaller, graph pool 0.14 GiB
+bigger.
+
+**The more useful thing the window produced: MTP=1's answer-level verdict is clean.** The reason we are on MTP=0 is G11's
+**answer movement** (13/48 at depth 160 vs 4/48 with the drafter off) -- a scalpel, not a verdict. Run through the verdict gate
+(14 checkable questions, greedy, 6 repeats each), **MTP=1 is indistinguishable from MTP=0**: agreement 1.00, replies
+bit-identical 14/14, `moved-and-wrong` 0. Same for MTP=2. What that says exactly: **at short checkable answers the drafter
+costs us nothing measurable in correctness**, and its real cost lives in (a) 16% of the KV pool, (b) longer continuations
+(where the history gate still moves 13/48), and (c) 23 W a card. That is a live production trade, not a settled one -- stated
+below as a decision to make, not a decision made.
+
+Still unmeasured and now low priority: `SPEC_EXTRA='"index_share_for_mtp_iteration": false'` at depth 2 (the reachable QSA
+knob; with position-1 acceptance already at 43.5% and depth 2 at 0% throughput, the upside is small unless it *raises*
+acceptance -- which is the only reason to spend a boot on it).
 
 ## G20, measured: `AITER=1` buys **nothing** on this model and pin (0%), and the window produced a different finding instead (2026-12-04, stop 15:06:53 -> answering 15:19:22 = 12.5 min)
 
@@ -890,6 +938,22 @@ MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k TP=2 DP=2 bash serve/native.s
   the open question with two live readings (batch cap vs MoE weight bandwidth; see the G20 section), and the boot itself is the
   discriminator. Also still unchecked and independent of throughput: the **G16 effect gate under load** -- concurrency changes
   numerics too, and nobody has measured answers at c32/c64.
+* **The MTP default: now decided with data instead of taste -- and the data supports keeping MTP=0.** G21 removed the old
+  reason for MTP=0 as a blanket choice (on the verdict gate MTP=1 is indistinguishable from MTP=0 at short answers while
+  costing +49-51% throughput, 16% of the pool and 23 W a card), so the question became: **is our traffic short?** Read out of
+  the request journal we already keep (`~/logs/requests-8180.jsonl`, 6,410 rows, both days 12-03/12-04), after dropping the
+  completion lengths our own probes produce (300/1200/160/64/400/128/200...): **2,784 chat rows, p50 = 184 output tokens,
+  p90 = 1,485, p99 = 6,306, max 65,536; only 35% of requests end by 128 tokens and 60% by 256, while 54% run past depth 160
+  and 15% past 1,024.** The drafter's measured instability lives exactly at depth ~160 (13/48 vs 4/48), so it sits on the
+  majority of real traffic -- **MTP=0 stays the default, and the launcher comment should now say "because 54% of real requests
+  run past the depth where the drafter moves answers", not "because answers move"** (still to write there). Caveat stated
+  honestly: the raw journal is dominated by our own benchmark traffic and the length-cluster filter is approximate, so these
+  are estimates -- but p50 ~184 > 160 is not close to the boundary.
+* **The journal cannot attribute traffic, and that blocked a decision we wanted to make.** `requests-8180.jsonl` rows carry
+  `path: null` and `model: null` (written by the webui shim the launcher starts, `serve/native.sh:859/871`; the gateway's own
+  rows in `serve/gateway.py:862` do carry `path`/`model`). So "which model, which endpoint, which client" is unanswerable from
+  the ledger, and I had to subtract benchmark traffic by output-length clusters. Small fix, no window: populate `path`/`model`
+  in the shim's tap row. Everything else in the row is good (usage, first_token_s, queue_s, boot id).
 * **G15 is now the highest-value measurement on this family**, with three external witnesses pointing the same way (Radiance's
   unoptimized baseline at 157.8 tok/s on 2 cards vs our ~100 on 4; sincoice's block-FP8 MoE core 63.51 -> 12.50 ms; Radiance's
   engine not being at a plateau at c16 while ours is). What we lack is one profiled decode step split into MoE / QSA attention
