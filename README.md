@@ -145,7 +145,7 @@ On the four-card native box this fork runs, the main KV cache is fp8 e4m3 by def
 | 🎯 **Speculative decoding on every family** | MTP-3 (Flash-Next, GLM), DFlash2 (27B), DSpark with adaptive verification (DeepSeek), draft metadata and all-reduces inside the HIP graphs. |
 | 📏 **Measured, not guessed** | A per-kernel ledger of the DeepSeek step ([notes/exl3-ledger.md](notes/exl3-ledger.md)) decides what gets built; every serve script's default has its measurement next to it. |
 | 🧪 **Gated releases** | Strict sanity above `max_num_seqs`, 15-minute mixed-length soaks, long-context needles, paired GSM8K and HumanEval on every tagged tree, a drafter self-test after every DeepSeek launch ([notes/release-v0.4.2.md](notes/release-v0.4.2.md)). |
-| 🧰 **Launchers and benches** | One serve script per configuration (`serve/`), warm-up, sanity, soak, eval and needle tools (`bench/`), kernel unit tests (`tests/`), `R9K_*=stock` to switch any kernel back to vLLM's. |
+| 🧰 **Launchers and benches** | One serve script per configuration (`serve/`), warm-up, sanity, soak, eval and needle tools (`bench/`), a byte-parity gate for knobs that claim not to move the numbers (`bench/parity.sh`), kernel unit tests (`tests/`), `R9K_*=stock` to switch any kernel back to vLLM's. |
 
 ## Speed
 
@@ -1129,6 +1129,7 @@ nightly are in [notes/picking-up.md](notes/picking-up.md).
 |---|---|
 | [`CHANGELOG.md`](CHANGELOG.md), [`notes/release-*.md`](notes/) | What each release changed, and its full validation record. |
 | [`PROGRESS.md`](PROGRESS.md), [`PLAN.md`](PLAN.md) | The running log of what was measured, tried and rejected; where the program is going. |
+| [`notes/tested-and-rejected.md`](notes/tested-and-rejected.md) | The index of knobs and serve settings measured and rejected, with their numbers and pointers. Grep it before proposing a knob; `bench/parity.sh` settles byte-level claims. |
 | [`notes/exl3-plan.md`](notes/exl3-plan.md), [`notes/exl3-ledger.md`](notes/exl3-ledger.md) | DeepSeek-V4.1-Flash from the EXL3 pack: architecture, bring-up, the step ledger, the Phase 4 kernel packages and their results. |
 | [`notes/glm53.md`](notes/glm53.md) | GLM-5.3-Flash: the sparse-MLA path, the eight-rank collective, the 32k and long-context recipes. |
 | [`notes/nemotron-super-vl.md`](notes/nemotron-super-vl.md) | Nemotron-3.5-Super-VL-120B: `modelopt_mixed` NVFP4 experts converted to MXFP4 at load, the ungated-MLP activation kernel, and the flag that was hiding 3x. |
