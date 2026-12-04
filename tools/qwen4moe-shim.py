@@ -9,7 +9,7 @@ one sentence corrected: `config.json` is rewritten to name the stock arch/model_
 relative symlink to the original pack, and a provenance sidecar records what was changed and against which
 bytes. Same trick as the EXL3 route's composed dir (`serve/ds41-exl3.sh` header).
 
-The sidecar is also the DETECTION mechanism: `serve/native-flashnext.sh` cannot grep the composed config.json for
+The sidecar is also the DETECTION mechanism: `serve/native.sh` cannot grep the composed config.json for
 `qwen4_moe`, because rewriting those strings is exactly what this tool did.
 
 Idempotent by construction: composing an already-composed dir is a no-op, and `--check` re-derives everything

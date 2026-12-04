@@ -538,7 +538,7 @@ ck("the page is told about the journal, so a restored list is not mistaken for t
 # The launch and the plugin meet only through this variable's name, so a rename on one side is a silent
 # memory-only Monitor -- the kind of break that shows up weeks later when someone asks what died.
 ck("the launch and the plugin agree on the journal's env var name",
-   "R9700_WEBUI_JOURNAL" in (Path(ROOT) / "serve/native-flashnext.sh").read_text()
+   "R9700_WEBUI_JOURNAL" in (Path(ROOT) / "serve/native.sh").read_text()
    and "R9700_WEBUI_JOURNAL" in (Path(ROOT) / "serve/plugin/r9700_webui/__init__.py").read_text())
 
 
@@ -1258,14 +1258,14 @@ _t, _body = N.build({"card": "c3:00.0", "count": 6, "window_s": 7 * 86400,
                      "what": "6 driver page faults on 0000:c3:00.0 within 7 d",
                      "do": "swap this card with a neighbour and see whether the faults move with it",
                      "cards": {"c3:00.0": 6}, "families": {"read / SQC (data) / ring 24": 6},
-                     "session": "r9700-native-flashnext", "log": "/home/jiulu/logs/setup-132052.log"})
+                     "session": "r9700-native", "log": "/home/jiulu/logs/setup-132052.log"})
 ck("every message carries the robot's keyword in the TITLE and in the BODY: the filter drops anything without it "
    "and answers with a JSON errcode that reads like a network hiccup unless someone made it a rule",
    N.KEYWORD in _t and _body.startswith(f"### {N.KEYWORD}"), _t)
 ck("the phone says what the page says: the two sentences (what was counted, and the physical action), the "
    "per-card counts and the fault shapes -- not just the word 'alert'",
    "0000:c3:00.0" in _body and "swap this card" in _body and "read / SQC (data) / ring 24" in _body
-   and "r9700-native-flashnext" in _body, _body[:200])
+   and "r9700-native" in _body, _body[:200])
 _big = N.build({"card": "c3:00.0", "count": 6, "what": "x" * 4000, "do": "swap"})[1]
 ck("a body the robot would truncate is truncated OUT LOUD, with the pointer to the full claim on the box",
    len(_big) <= N.BODY_LIMIT and "truncated" in _big and "ALERT.json" in _big, f"{len(_big)} chars")
@@ -2505,13 +2505,13 @@ ck("and it records the short-prompt re-measurement that could have reversed it, 
    [k for k in ("1.00", "188 ms", "3,323") if k not in _nd])
 ck("and the README points at it instead of quietly asserting the old default forever",
    "prefix-cache-decision.md" in open(os.path.join(ROOT, "README.md")).read())
-# serve/native-flashnext.sh now carries two kinds of default, and the difference between them is the point: a knob
+# serve/native.sh now carries two kinds of default, and the difference between them is the point: a knob
 # that changes what a measured number means lives in the launcher next to its measurement, while a fact about THIS
 # machine lives in a machine-local file the launcher sources and names in the log
 # (notes/launch-methodology.md section 10). Checked by running the launcher's own preview, not by reading for a
 # string: the recipe of a running serve was overwritten by a DRY run on 2026-11-04, and the About page of a cache-off
 # engine then described a cache-on launch for 20 minutes.
-lfsrc = open(ROOT + "/serve/native-flashnext.sh").read()
+lfsrc = open(ROOT + "/serve/native.sh").read()
 ck("the repo's own bind default is loopback, which is also upstream's (`args.host or \"127.0.0.1\"`)",
    ': ${HOST:=127.0.0.1}' in lfsrc and '--host "$HOST"' in lfsrc and "--host 0.0.0.0" not in lfsrc)
 ck("the prefix cache is ON by default, which is upstream's default, and PREFIX_CACHE=0 still turns it off",
@@ -2525,7 +2525,7 @@ ck("and the new default cites the measurement that argued the other way, so the 
 def _dry(extra):
     env = {**os.environ, "DRY": "1", "FORCE": "1", "MAXLEN": "262144", "NSEQ": "32", "NBT": "8192"}
     env.update(extra)
-    r = subprocess.run(["bash", ROOT + "/serve/native-flashnext.sh"], env=env,
+    r = subprocess.run(["bash", ROOT + "/serve/native.sh"], env=env,
                        capture_output=True, text=True, timeout=180)
     txt = r.stdout + r.stderr
     return txt, next((l for l in txt.splitlines() if l.startswith("launch:")), "")
@@ -2536,7 +2536,7 @@ def _dry_rc(extra):
     a line of output while still exiting 0 is a warning, not a rule."""
     env = {**os.environ, "DRY": "1", "FORCE": "1", "MAXLEN": "262144", "NSEQ": "32", "NBT": "8192"}
     env.update(extra)
-    r = subprocess.run(["bash", ROOT + "/serve/native-flashnext.sh"], env=env,
+    r = subprocess.run(["bash", ROOT + "/serve/native.sh"], env=env,
                        capture_output=True, text=True, timeout=180)
     return r.returncode, r.stdout + r.stderr
 
@@ -2581,7 +2581,7 @@ with tempfile.TemporaryDirectory() as td:
        f"sidecars {_side} -> {_side2}; recipe file written: {_meta.exists()}")
     _env = {**os.environ, "METAONLY": "1", "FORCE": "1", "MAXLEN": "262144", "NSEQ": "32", "NBT": "8192",
             "LOCAL_ENV": str(_le), "WEBUI": "same", "WEBUI_META": str(_meta)}
-    _r = subprocess.run(["bash", ROOT + "/serve/native-flashnext.sh"], env=_env,
+    _r = subprocess.run(["bash", ROOT + "/serve/native.sh"], env=_env,
                         capture_output=True, text=True, timeout=180)
     _m = json.loads(_meta.read_text()) if _meta.exists() else {}
     ck("METAONLY=1 refreshes the recipe file of a launch that is already up, and records the address it bound",
@@ -2626,7 +2626,7 @@ ck("a fact meant for a child process is sourced with set -a, in the one place ev
    # serve/lib/localenv.sh -- which also keeps the file a DEFAULT, so an exported value from the caller wins.
    'set -a; . "$LOCAL_ENV"; set +a' in _libenv
    and all("lib/localenv.sh" in open(os.path.join(ROOT, "serve/" + n)).read()
-           for n in ("webui.sh", "native-flashnext.sh", "gateway.sh", "embed.sh", "embed-watch.sh")),
+           for n in ("webui.sh", "native.sh", "gateway.sh", "embed.sh", "embed-watch.sh")),
    "the helper or a launcher went back to sourcing the file inline")
 ck("this box's file states the bind addresses -- the gateway that faces the LAN, and the engine behind it",
    all(k in _localenv().read_text() for k in ("HOST=127.0.0.1", "PORT=8180", "GATEWAY_BIND=0.0.0.0",
@@ -2690,7 +2690,7 @@ ck("the local-env rule is written down, including the preview rule it came out o
 
 # tools/recipe-check.py exists because measuring things here needs config changes, and a test config left running
 # silently changes the meaning of every number the Monitor shows. So: get "production" from the launcher itself (a
-# copied default goes stale the day native-flashnext.sh changes), and answer "改回来没有" in one command.
+# copied default goes stale the day native.sh changes), and answer "改回来没有" in one command.
 _rcs = open(os.path.join(ROOT, "tools", "recipe-check.py")).read()
 import importlib.util as _ilu                                                   # noqa: E402
 _spec = _ilu.spec_from_file_location("recipe_check", os.path.join(ROOT, "tools", "recipe-check.py"))
@@ -2706,7 +2706,7 @@ _CFG = {"enable_prefix_caching": "False", "cache_dtype": "fp8_e4m3"}
 ck("the recipe check keeps no copy of the recipe: it asks the launcher (DRY=1) and reads the live serve",
    '"DRY": "1"' in _rcs and "FORCE" in _rcs
    and not any(n in _rcs for n in ("262144", "8192", "fp8_e4m3")),          # no copied defaults, anywhere
-   "a default hardcoded outside TRUTH goes stale the day native-flashnext.sh changes")
+   "a default hardcoded outside TRUTH goes stale the day native.sh changes")
 # what the box shows the network. The whole front-door design rests on one claim that lives in a file OUTSIDE
 # this repo ("the engine, the sidecars and the page are loopback-only; the door is the only LAN socket"), so the
 # recipe check reads it rather than trusting it.
@@ -2826,7 +2826,7 @@ ck("an exported knob cannot move the PRODUCTION answer: the launcher is asked wi
    and f"--max-model-len 999" not in _cmd_polluted and "--max-num-batched-tokens 1 " not in _cmd_polluted
    and "--limit-mm-per-prompt" in _cmd_polluted and "--language-model-only" not in _cmd_polluted,
    f"{sorted(_ce)[:4]} / {sorted(_pe_polluted)[:6]} / {len(_cmd_polluted)}")
-_LAU = os.path.join(ROOT, "serve", "native-flashnext.sh")
+_LAU = os.path.join(ROOT, "serve", "native.sh")
 _metabefore = os.stat(os.path.expanduser("~/r9700-web-meta-8080.json")).st_mtime if \
     os.path.exists(os.path.expanduser("~/r9700-web-meta-8080.json")) else 0
 _er = subprocess.run(["bash", _LAU], env=rc.clean_env({"ENVRECIPE": "1"}), capture_output=True, text=True,
@@ -3406,7 +3406,7 @@ ck("About has a render harness of its own, so a ReferenceError in one section is
 # name the same variable, or About describes a serve that is not running.
 ck("the LiteLLM snippet reads reasoning where this serve puts it",
    "reasoning_content" in abjs and "max_tokens=128" in abjs and "reasoning" in abhtml)
-for shl in ("serve/native-flashnext.sh", "serve/serve.sh"):
+for shl in ("serve/native.sh", "serve/serve.sh"):
     src = open(ROOT + "/" + shl).read()
     ck(f"{shl} passes and reports the same reasoning parser",
        '--reasoning-parser "${REASONING:-qwen3}"' in src or "--reasoning-parser ${REASONING:-qwen3}" in src,
@@ -3439,7 +3439,7 @@ else:
 # The recipe file is the About page's only source for "how this box was launched", and it is named after the
 # port the PAGES are on. WEBUI=same has no second port; naming the file after PORT+1 anyway wrote it to
 # -8081.json while the plugin read -8080.json, so the card vanished and nothing anywhere reported an error.
-lf = (ROOT + "/serve/native-flashnext.sh")
+lf = (ROOT + "/serve/native.sh")
 nf = open(lf).read()
 ck("the launcher names the recipe file in exactly one place, and merged mode names it after its own port",
    nf.count("r9700-web-meta-") == 1 and 'if [ "${WEBUI:-}" = same ]; then' in nf and "WPORT=${PORT:-8080}" in nf,
@@ -3491,13 +3491,13 @@ ck("the launch hint is built after the meta file is read (before it, the page sh
 ck("the hint reproduces the standing recipe from the launch's own parameters",
    W.launch_hint({}) is None
    and W.launch_hint({"maxlen": "262144", "nseq": "32", "nbt": "8192", "prefix_cache": "0"})
-   == "MAXLEN=262144 NSEQ=32 NBT=8192 PREFIX_CACHE=0 WEBUI=same bash serve/native-flashnext.sh")
+   == "MAXLEN=262144 NSEQ=32 NBT=8192 PREFIX_CACHE=0 WEBUI=same bash serve/native.sh")
 # The hint must follow the recorded recipe, not a remembered default: the same code on a cache-on launch says
 # PREFIX_CACHE=1, and the box's bind address stays out of it (it comes from the machine-local env the launcher
 # sources, so a page that outlives the box does not hand out an address as if it were the recipe).
 ck("and it follows what the launch recorded rather than what the defaults are today",
    W.launch_hint({"maxlen": "262144", "nseq": "32", "nbt": "8192", "prefix_cache": "1", "host": "0.0.0.0"})
-   == "MAXLEN=262144 NSEQ=32 NBT=8192 PREFIX_CACHE=1 WEBUI=same bash serve/native-flashnext.sh",
+   == "MAXLEN=262144 NSEQ=32 NBT=8192 PREFIX_CACHE=1 WEBUI=same bash serve/native.sh",
    W.launch_hint({"maxlen": "262144", "nseq": "32", "nbt": "8192", "prefix_cache": "1", "host": "0.0.0.0"}))
 # MAX_NEW_TOKENS is in the tuple for the reason the two above are: it is a clamp on what every request without a
 # max_tokens may COMMIT, so a hint that omits it quietly restores the 2026-11-16 shape (four requests at 261,612
@@ -3507,9 +3507,9 @@ ck("and it follows what the launch recorded rather than what the defaults are to
 ck("and it replays the committed-token cap, including the recipe that turned it off (a hint that dropped it would "
    "restart the serve UNCLAMPED)",
    W.launch_hint({"maxlen": "262144", "nseq": "32", "nbt": "8192", "prefix_cache": "1", "max_new_tokens": "8192"})
-   == "MAXLEN=262144 NSEQ=32 NBT=8192 PREFIX_CACHE=1 MAX_NEW_TOKENS=8192 WEBUI=same bash serve/native-flashnext.sh"
+   == "MAXLEN=262144 NSEQ=32 NBT=8192 PREFIX_CACHE=1 MAX_NEW_TOKENS=8192 WEBUI=same bash serve/native.sh"
    and W.launch_hint({"maxlen": "262144", "nseq": "32", "nbt": "8192", "prefix_cache": "1", "max_new_tokens": "0"})
-   == "MAXLEN=262144 NSEQ=32 NBT=8192 PREFIX_CACHE=1 MAX_NEW_TOKENS=0 WEBUI=same bash serve/native-flashnext.sh"
+   == "MAXLEN=262144 NSEQ=32 NBT=8192 PREFIX_CACHE=1 MAX_NEW_TOKENS=0 WEBUI=same bash serve/native.sh"
    and "MAX_NEW_TOKENS" not in (W.launch_hint({"maxlen": "262144"}) or ""),
    W.launch_hint({"maxlen": "262144", "nseq": "32", "nbt": "8192", "prefix_cache": "1", "max_new_tokens": "8192"}))
 cjs = open(os.path.join(ROOT, "serve/web/common.js")).read()

@@ -68,7 +68,7 @@ OFFL=(); [ "${OFFLOAD_GB:-34}" != 0 ] && OFFL=(--cpu-offload-gb ${OFFLOAD_GB:-34
 # (PROGRESS.md): 42 minutes, 313 requests, none failed, 2.2 GiB free on a first launch; on a restarted launch
 # 1.2 GiB free at the peak of a 5.7-minute burst (a full soak of that case is still owed). UTIL=0.94 restores.
 UTIL=${UTIL:-$([ "${OFFLOAD_GB:-34}" != 0 ] && [ "${TP:-2}" = 2 ] && echo 0.96 || echo 0.94)}
-# Images are ON by default here too, with the same numbers serve/native-flashnext.sh measures (that launcher's
+# Images are ON by default here too, with the same numbers serve/native.sh measures (that launcher's
 # comment block and notes/multimodal-input.md carry the cost: the vision tower's KV, the ~60 s of extra boot, and
 # MM_MAX_PIX bounding what the pictures of ONE TURN cost together, and MM_MIN_PIX a floor under each one. Both
 # edges are the model's, measured 2026-11-21: 4,194,304 px = 4,096 image tokens up (past that this checkpoint

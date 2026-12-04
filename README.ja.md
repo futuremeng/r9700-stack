@@ -58,7 +58,7 @@ gfx1201（RDNA4）向けの vLLM プラグインと HIP / Triton カーネルの
 </p>
 
 <p align="center"><b>マシンを立ち上げるか、すでにこのリポジトリが動いているマシンを点検する：</b><br>
-<code>./setup.sh --yes --launch native-flashnext.sh --webui same</code><br>
+<code>./setup.sh --yes --launch native.sh --webui same</code><br>
 <sub>実際に配置された 32 GB BAR0 を持つカード、<code>/dev/kfd</code>、カーネルコマンドライン、memlock、docker か
 ネイティブ経路か、各チェックポイントを報告し、ビルドして起動する。wheel もチェックポイントも一切取りに行かず
 すでに動いている起動には触れない。イメージも含む両経路は
@@ -357,7 +357,7 @@ MODEL=/models/GLM-5.3-Flash-NVFP4-RedHat GPUS=0,1,2,3,4,5,6,7 TP=8 OFFLOAD_GB=0 
   'SPEC_EXTRA="use_local_argmax_reduction": true' 'R9K_FP8_LINEARS=self_attn\.(in_proj_qkvbfg_a|o_proj|f_b_proj|g_b_proj)$' \
   bash serve/serve.sh                                               # GLM-5.3-Flash、8 枚のカード（notes/glm53.md）
 bash serve/ds41-exl3.sh                                            # DeepSeek-V4.1-Flash EXL3、8 枚のカード（notes/exl3-plan.md）
-bash serve/native-flashnext.sh                                     # このマシン、docker なし：native.env の名指すチェックポイント
+bash serve/native.sh                                     # このマシン、docker なし：native.env の名指すチェックポイント
 ```
 
 OpenAI 互換の API はポート 8080 で応答し（`PORT=`）、モデル名は `Qwen3.8`（DeepSeek のランチャーは `DeepSeek-V4.1`）。このマシンのネイティブ起動は**一度に一つの名前にしか応答しない**——今日は `Qwen3.8`、別のチェックポイントがカードを持つ日は `SuperVL`——そして別名は意図的に置いていない：`bench/` と `tools/` の道具は一つを記憶する代わりに `/v1/models` を訪ねる（`bench/served_model.py`、`tests/test_served_names.py`）。`MAXLEN=131072 KVMEM=0.8` は DeepSeek の 128k レシピ。
@@ -394,7 +394,7 @@ DRY=1  bash serve/sidecars.sh     # 計画；何も起動せず、何も取得�
 
 この通路はトポロジ全体でリクエスト**と**その応答を同時に握っている唯一のものでもあり、だからこそ Monitor のリクエスト単位のボディ捕獲はそこに掛かる：`GATEWAY_CAPTURE=<bytes>` にリクエストヘッダ `X-R9K-Capture: 1` を足すと、そのリクエストの両側それぞれ先頭 N バイトが直近 50 行のリングバッファに入り、メモリ上に置かれ、`/api/capture` から読む——鍵つきで、公開されない。あの行たちはプロンプトの文本だからだ。頼んでいないリクエストが払うのはヘッダの正規表現だけで、どこにも保存されない。これがないと、詳細パネルは自分に何がないかを言うしかない：エンジンの `FinishedRequestStats` の記録はタイミングとトークン数を運ぶけどボディは運ばない——パスもモデル名すら無い。
 
-最後のその節がまさに「ゲートを決め事をする場所とみなす」理由で、2026-11-19 から二つの決定がそこに住んでいる。ゲートは**エンジンの制御面を転送しない**——23 のパス（`/sleep`、`/reset_prefix_cache`、`/collective_rpc`、重み更新の一族）で、vLLM 自分の `--api-key` は一度もそれらを守っていなかった：`GUARDED_PREFIX` は `/v1`、`/v2`、`/inference`、`/cohere` で、これは `/tokenize` と `/classify` も野ざらしにしている。それらはゲートで 404 に応答し、エンジンには連絡がいかない；`GATEWAY_ADMIN=1` がそれらを loopback の先に転送する。そして `GATEWAY_KEY` は**モデルのトラフィック**にパスごとに鍵をかける——開いているもの：`/health`、`/metrics`、Monitor とそのデータエンドポイント；鍵をかけるもの：モデルに届きうるすべて、それに `/api/notify`——遠隔の対向からのリクエストにだけ検証する。ローカルのプロセスはどうせ `127.0.0.1:8180` に届くからだ。アドミッションゲートと同じく**観測だけ**で出荷される：`/api/gate` で数え、鍵があったら断っていたものを名指しし、`GATEWAY_KEY_ENFORCE=1` がその独立したスイッチ。`serve/native-flashnext.sh` はエンジンをルーティング可能なアドレスにバインドすることを単純に拒否する（反対なら声に出して言ってほしい：`ALLOW_LAN_ENGINE=1`）、そして `tools/recipe-check.py` はLAN 面向きのソケットがどれかを報告する——以前 `HOST=0.0.0.0` と書いてあった機械ローカルなファイルを信用する代わりに。
+最後のその節がまさに「ゲートを決め事をする場所とみなす」理由で、2026-11-19 から二つの決定がそこに住んでいる。ゲートは**エンジンの制御面を転送しない**——23 のパス（`/sleep`、`/reset_prefix_cache`、`/collective_rpc`、重み更新の一族）で、vLLM 自分の `--api-key` は一度もそれらを守っていなかった：`GUARDED_PREFIX` は `/v1`、`/v2`、`/inference`、`/cohere` で、これは `/tokenize` と `/classify` も野ざらしにしている。それらはゲートで 404 に応答し、エンジンには連絡がいかない；`GATEWAY_ADMIN=1` がそれらを loopback の先に転送する。そして `GATEWAY_KEY` は**モデルのトラフィック**にパスごとに鍵をかける——開いているもの：`/health`、`/metrics`、Monitor とそのデータエンドポイント；鍵をかけるもの：モデルに届きうるすべて、それに `/api/notify`——遠隔の対向からのリクエストにだけ検証する。ローカルのプロセスはどうせ `127.0.0.1:8180` に届くからだ。アドミッションゲートと同じく**観測だけ**で出荷される：`/api/gate` で数え、鍵があったら断っていたものを名指しし、`GATEWAY_KEY_ENFORCE=1` がその独立したスイッチ。`serve/native.sh` はエンジンをルーティング可能なアドレスにバインドすることを単純に拒否する（反対なら声に出して言ってほしい：`ALLOW_LAN_ENGINE=1`）、そして `tools/recipe-check.py` はLAN 面向きのソケットがどれかを報告する——以前 `HOST=0.0.0.0` と書いてあった機械ローカルなファイルを信用する代わりに。
 
 エンジンの前で、ゲートは**アドミッションゲート**も走らせていて、2026-11-16 から**観測のみで手を打たない**：`GATE_POLICY=observe` はエンジンの傷害シグナルを読む——`num_preemptions_total` が**動いている**（走っているリクエストからブロックを回収する）か、プールが `GATE_KV_HIGH=0.92` に達したか——リングバッファもカウンタも Monitor のあれ一行も残すが、何も**保留せず**、拒まず、遅らせない。その前の二回の介入はどちらも純粋な遅延として測られた、別々の午後の数字で：v1 は 14 を保留して 9 を待ち受け、上限の 25 s を使い切った [notes/admission-gate.md](notes/admission-gate.md) §6、v2 は 28 を保留して 25 を待ち受け、自分の 5 s を使い切った——**ゲート越しに 5.019 s、エンジンに直接 0.002 s**——そして新しいのが待っていた KV を、すでに走っているリクエストが握っていた（§7）。カテゴリも逆に取り違えていた：あの日 902,153 トークンのプールを満たした 4 行は宣言されたボディが各約 1.2 KB で（`max_tokens` 未設定、だからそれらの約束は 262,144 トークンの窓の残り分）、小さいボディの出口を通過した；一方 973 の長いプロンプトリクエスト——94.8% がプレフィックスキャッシュヒット、各 7-37 s——は一度もプリエンプションされなかった。observe が数えて手を打たないもの：`gated_seen`、宣言サイズ別の内訳、`arrived_shut`（方針があったら動作していた新しいリクエスト）、それに `shut`——履歴リングで傷害シグナルが付いていた割合と最長の連続区間で、プログレスバーの 900 点が言えない数字（リングの 0.71、339 s、まだ続いている）。`GATE_POLICY=hold` が介入を再武装し、`GATE_DISABLE=1` が読み取りまで消す。その状態——理由、ゲージ、カウンタ、デューティサイクルと 900 回ポーリングの履歴帯——は Monitor の Recent 画面に、そして `GET /api/gate` にある。
 
@@ -458,14 +458,14 @@ About ページはどこに貼っても正しいクライアント設定を差�
 
 ## デプロイ
 
-要件：Radeon AI PRO R9700 が 2、4 または 8 枚、ホスト上の ROCm 10、`~/models` 下のモデル重み（`Qwen3.8-Flash-Next-MXFP4-FP8-GPTQ`、`Qwen3.8-27B-NVFP4` に `Qwen3.8-27B-DFlash2-FP8`、8 カードの `GLM-5.3-Flash-NVFP4-RedHat`；DeepSeek-V4.1-Flash は EXL3 重みパックのシャードと設定に、ベースのチェックポイント 2 つの Engram シャードとトークナイザを足して組んだディレクトリ——レシピは `serve/ds41-exl3.sh` のファイル頭に——プラス Engram テーブル分の主記憶約 200 GB）。走らせ方は二つ：イメージの中で（docker）、または**docker を一切使わず**（venv と、ホストでビルドした `libr9k.so` 1 台、`serve/native-flashnext.sh`）——後者はこの数字を出したマシンの走らせ方そのものだ。
+要件：Radeon AI PRO R9700 が 2、4 または 8 枚、ホスト上の ROCm 10、`~/models` 下のモデル重み（`Qwen3.8-Flash-Next-MXFP4-FP8-GPTQ`、`Qwen3.8-27B-NVFP4` に `Qwen3.8-27B-DFlash2-FP8`、8 カードの `GLM-5.3-Flash-NVFP4-RedHat`；DeepSeek-V4.1-Flash は EXL3 重みパックのシャードと設定に、ベースのチェックポイント 2 つの Engram シャードとトークナイザを足して組んだディレクトリ——レシピは `serve/ds41-exl3.sh` のファイル頭に——プラス Engram テーブル分の主記憶約 200 GB）。走らせ方は二つ：イメージの中で（docker）、または**docker を一切使わず**（venv と、ホストでビルドした `libr9k.so` 1 台、`serve/native.sh`）——後者はこの数字を出したマシンの走らせ方そのものだ。
 
 0. **マシンをセットアップする、すでにこのリポジトリを走らせているマシンを点検する**：`./setup.sh`（ブートストラップ：まず pip つきの venv を作れる Python 3.10+ を見つけ、そのあとは `setup.py` に走らせる——点検は全部あれの手の中）。マシンを一通り回って、各要求がどのファイルの記述かを印字する：見たカードとその本来の 32 GB BAR0（`/sys/bus/pci/devices/*/resource`、ReBAR の宣言ではない）、`/dev/kfd`、カーネルコマンドライン、memlock、**docker かネイティブ経路か**、ピン留めのイメージとその nightly ピンが動いていないか、`serve.sh` がマウントする第二のチェックアウト、serve スクリプトが名指す各チェックポイント、それに GPU の要らないテスト。
    ```bash
    ./setup.sh --check                          # 報告だけ、何も変えない
    ```
    ```bash
-   ./setup.sh --yes --launch native-flashnext.sh --webui same   # 点検してネイティブ起動を立てる
+   ./setup.sh --yes --launch native.sh --webui same   # 点検してネイティブ起動を立てる
    ```
    ```bash
    ./setup.sh --docker --launch 27b            # コンテナ経路：頼まれれば通り、デフォルトは通さない
@@ -483,7 +483,7 @@ About ページはどこに貼っても正しいクライアント設定を差�
    ```bash
    ./stop.sh                                   # ただ一つの降り方：監視、ゲート、sidecar、エンジン——何を閉じたか数えるのも忘れず
    ```
-   **ネイティブ経路がデフォルト；コンテナ経路は口に出して頼む唯一のもので、デフォルトの答えは no**（`--docker` が受け入れ、`--no-docker` はプロンプト無しで拒否し、`--yes` が代行して答えはしない）。うしろの各ステップはその答えに従う：コンテナ経路が切れていれば、イメージは点検されずビルドされず、`serve.sh` のマウントする第二のチェックアウトは clone されず、コンテナ専用レシピは起動リストで注記付きで並びだけ、欲しいチェックポイントも警告ではなく注記 1 行。その代わりにネイティブ側を点検する：venv が `serve/native-flashnext.sh` のセットする `LD_LIBRARY_PATH` の下で vLLM/torch/hip を import できるか（ROCm の wheel はアンパック済みの OpenMPI ランタイムをローカルに要求する、root は要らない）、それとホストビルドの `libr9k.so`——**存在ではなく鮮度で**——そのハッシュ、`kernels/build.sh` の書き出すコピーとランチャーが `R9K_LIB` で読み込むコピーが一致するか、どれかが一番新しい `.hip` より古くないか（1a のビルド行が `cp` で終わるのはそのため）。起動に対してやること：`tmux` で起動する（ssh セッションよりロードの 4 分長く生きていなければならない、ロード中はペインに attach できる、セッションはそのまま生存プローブ；`--no-tmux` は三つ全部を諦める）、GPU がまだ止まった起動に握られているとき、または `OFFLOAD_GB` の要求するロック量が `RLIMIT_MEMLOCK` を超えるときに事前に拒否し、死んだ起動に気づいて `/health` の 7 分間を乾待ちせず、ログの最後の数行と片付けの `STOP=1` を印字する。毎回の走行で venv、`libr9k.so` のハッシュと起動（レシピ、ログ、セッション）を `.r9700-state/` に記録する、次の走行がどこへドリフトしたかを報告できるように、そして「起動は死んだか、どのログを読むべきか」に答えられるように——方法全体、`STOP=1` の裏の `SIGTERM` の事実まで、[notes/launch-methodology.md](notes/launch-methodology.md) に。venv/pip/`hipcc` のコマンドを名指す、代行して走らせはしない：ROCm の wheel は約 20 GB、スクリプトが取得することは絶対にない、そしてここで `~/models`、起動キャッシュ、すでに立っている起動には何も触れない。ホスト側の BAR0/ACS/PCIe スイッチのスイッチは両方のスクリプトにも無い：あれは [host/README.md](host/README.md)。死骸が残すのは記憶ではなくファイル：`.r9700-state/faults.jsonl` は死ぬたびに fsync 済みの行 1 行を 얻る——裁定、署名、生存時間、前扉の in-flight とゲートのカウンタ、ドライバのページフォールトイベントとその PCI 機能と故障形状、再起動の決断——あらゆる再起動の**前**に書く、だから独りでに戻ってきた serve が後から「何も起きなかった」と言えない；`tools/fault-report.py` は後でそれを読み、日ごとの死の数、あいだの中央値生存時間、どのカードとどの故障形状が主導かを。カードごとの比は独立した宣言：ある PCI 機能が `HW_ALERT_WINDOW_S` 以内に `HW_ALERT_N` 回のページフォールトイベント（デフォルト 3 / 7 日）で、常駐の `ALERT.json` を起こし、`alerts.jsonl` に追記し、About ページの設定した webhook で**携帯に 1 回コール**し、Monitor の故障カードをカウントから指示に変える——*このカード、この回数、となりと入れ替えて故障が付いてくるか見ろ*。配達も宣言の一部：アラートファイルはロボットが何に答えたかを記録し、カードは `pinged` か `NOT pinged`と書き、`tools/fault-report.py --alert-test` はアラートを一切発火させずにもう一度尋ねる、DingDing は間違ったキーワードに HTTP 200 + JSON の `errcode`で返すからだ——「POST は 200 を返した」は誰かに通知された証拠ではない。`WATCH_RESTART=1` は低確率のクラッシュを人の待ちなしで自分でリセットさせる、`RESTART_WINDOW_S` 内の `RESTART_MAX` に封じられ、PCIe リンクが定格下で走っている間は再起動して突っ込むことを拒否する——退化しかけている GPU に再起動で突っ込むのは、直せるマシンを誰にも説明できない停止に変える。チェーン全体と、ダッシュボードのスキャンでなく携帯コールかの理由：[notes/supervision.md](notes/supervision.md)。
+   **ネイティブ経路がデフォルト；コンテナ経路は口に出して頼む唯一のもので、デフォルトの答えは no**（`--docker` が受け入れ、`--no-docker` はプロンプト無しで拒否し、`--yes` が代行して答えはしない）。うしろの各ステップはその答えに従う：コンテナ経路が切れていれば、イメージは点検されずビルドされず、`serve.sh` のマウントする第二のチェックアウトは clone されず、コンテナ専用レシピは起動リストで注記付きで並びだけ、欲しいチェックポイントも警告ではなく注記 1 行。その代わりにネイティブ側を点検する：venv が `serve/native.sh` のセットする `LD_LIBRARY_PATH` の下で vLLM/torch/hip を import できるか（ROCm の wheel はアンパック済みの OpenMPI ランタイムをローカルに要求する、root は要らない）、それとホストビルドの `libr9k.so`——**存在ではなく鮮度で**——そのハッシュ、`kernels/build.sh` の書き出すコピーとランチャーが `R9K_LIB` で読み込むコピーが一致するか、どれかが一番新しい `.hip` より古くないか（1a のビルド行が `cp` で終わるのはそのため）。起動に対してやること：`tmux` で起動する（ssh セッションよりロードの 4 分長く生きていなければならない、ロード中はペインに attach できる、セッションはそのまま生存プローブ；`--no-tmux` は三つ全部を諦める）、GPU がまだ止まった起動に握られているとき、または `OFFLOAD_GB` の要求するロック量が `RLIMIT_MEMLOCK` を超えるときに事前に拒否し、死んだ起動に気づいて `/health` の 7 分間を乾待ちせず、ログの最後の数行と片付けの `STOP=1` を印字する。毎回の走行で venv、`libr9k.so` のハッシュと起動（レシピ、ログ、セッション）を `.r9700-state/` に記録する、次の走行がどこへドリフトしたかを報告できるように、そして「起動は死んだか、どのログを読むべきか」に答えられるように——方法全体、`STOP=1` の裏の `SIGTERM` の事実まで、[notes/launch-methodology.md](notes/launch-methodology.md) に。venv/pip/`hipcc` のコマンドを名指す、代行して走らせはしない：ROCm の wheel は約 20 GB、スクリプトが取得することは絶対にない、そしてここで `~/models`、起動キャッシュ、すでに立っている起動には何も触れない。ホスト側の BAR0/ACS/PCIe スイッチのスイッチは両方のスクリプトにも無い：あれは [host/README.md](host/README.md)。死骸が残すのは記憶ではなくファイル：`.r9700-state/faults.jsonl` は死ぬたびに fsync 済みの行 1 行を 얻る——裁定、署名、生存時間、前扉の in-flight とゲートのカウンタ、ドライバのページフォールトイベントとその PCI 機能と故障形状、再起動の決断——あらゆる再起動の**前**に書く、だから独りでに戻ってきた serve が後から「何も起きなかった」と言えない；`tools/fault-report.py` は後でそれを読み、日ごとの死の数、あいだの中央値生存時間、どのカードとどの故障形状が主導かを。カードごとの比は独立した宣言：ある PCI 機能が `HW_ALERT_WINDOW_S` 以内に `HW_ALERT_N` 回のページフォールトイベント（デフォルト 3 / 7 日）で、常駐の `ALERT.json` を起こし、`alerts.jsonl` に追記し、About ページの設定した webhook で**携帯に 1 回コール**し、Monitor の故障カードをカウントから指示に変える——*このカード、この回数、となりと入れ替えて故障が付いてくるか見ろ*。配達も宣言の一部：アラートファイルはロボットが何に答えたかを記録し、カードは `pinged` か `NOT pinged`と書き、`tools/fault-report.py --alert-test` はアラートを一切発火させずにもう一度尋ねる、DingDing は間違ったキーワードに HTTP 200 + JSON の `errcode`で返すからだ——「POST は 200 を返した」は誰かに通知された証拠ではない。`WATCH_RESTART=1` は低確率のクラッシュを人の待ちなしで自分でリセットさせる、`RESTART_WINDOW_S` 内の `RESTART_MAX` に封じられ、PCIe リンクが定格下で走っている間は再起動して突っ込むことを拒否する——退化しかけている GPU に再起動で突っ込むのは、直せるマシンを誰にも説明できない停止に変える。チェーン全体と、ダッシュボードのスキャンでなく携帯コールかの理由：[notes/supervision.md](notes/supervision.md)。
 
 1a. **ネイティブ（docker なし）**。ホストで一度だけ；`./setup.sh --check` は欠けているものをコマンド付きで報告する（正確なバージョンと URL は [notes/native-4xr9700.md](notes/native-4xr9700.md)）。**コードブロックの下の説明を先に読んで：0.32 時代の wheel インデックスは一つも接続せず、これらの行はこのマシンが当時にどう立ち上がったかの記録——今日ゼロから venv を作り直す方法ではない。**
    ```bash
@@ -501,7 +501,7 @@ About ページはどこに貼っても正しいクライアント設定を差�
    ```bash
    cd kernels && HIPCFLAGS=-I$HOME/opt/rocm-dev/opt/rocm/core-10.1/include ./build.sh && cp libr9k.so ../r9700_vllm/kernels/
    ```
-   torch 2.13.0+git733fca1 と triton 3.8.0 はあの wheel についてくる；インデックスは commit ごとで、古いピンは切れる（このリリースが掴んだものは 2026-11-02 時点で 404、vLLM 0.33 はフレーバーを `rocm72` に改名し、0.32 時代のピンは一つも online じゃない——六つかべった）、だから **venv こそがアーカイブ本体：置いて、再構築に望みをかけない**。[notes/vllm-0.33.md](notes/vllm-0.33.md) に 0.33.0 ゲートが二回——コンテナ線は v0.4.3 で `v0.33.0-rocm100` リリースイメージへ移り、この venv のペア再測は未消化、ついて行ってはいけない。上のビルド行はホストの `hipcc`、gfx1201、68 個全部のエクスポートチェック、そして最後に `cp`、ランチャーが読み込むのは `r9700_vllm/kernels/` の下のコピーだから。あの wheel は OpenMPI 4 にリンクしていてホストに無い：ランタイムを `dpkg-deb -x` で `~/opt/openmpi` にアンパック（root 不要、deb のマニフェストは説明に）、ランチャーの `OPENMPI=` の行が `LD_LIBRARY_PATH` に入れる。そのあとは serve の全ノブがコンテナとまったく同じに動く——ステップ 2 のあのブロックで `serve/serve.sh` を `serve/native-flashnext.sh` に換える——そしてこの経路が要らないのは dockerd/containerd、イメージ、`serve.sh` が `/opt/r9700` にマウントする第二のチェックアウト。256k 起動の主記憶（worker 4 つが各 12.5 GiB RSS、`Mlocked` は 0、4 カードではエキスパートが VRAM に住むから）、2 カードのオフロード構成の要求するもの（約 120 GB、うち 38.7 GiB は PLE テーブル——docker のクォータなど絶対に無縁）、[notes/native-4xr9700.md](notes/native-4xr9700.md) で全部実測；コンテナ層そのものの代価はここで量っていない、このマシンに docker のバイナリ自体が無いからだ。
+   torch 2.13.0+git733fca1 と triton 3.8.0 はあの wheel についてくる；インデックスは commit ごとで、古いピンは切れる（このリリースが掴んだものは 2026-11-02 時点で 404、vLLM 0.33 はフレーバーを `rocm72` に改名し、0.32 時代のピンは一つも online じゃない——六つかべった）、だから **venv こそがアーカイブ本体：置いて、再構築に望みをかけない**。[notes/vllm-0.33.md](notes/vllm-0.33.md) に 0.33.0 ゲートが二回——コンテナ線は v0.4.3 で `v0.33.0-rocm100` リリースイメージへ移り、この venv のペア再測は未消化、ついて行ってはいけない。上のビルド行はホストの `hipcc`、gfx1201、68 個全部のエクスポートチェック、そして最後に `cp`、ランチャーが読み込むのは `r9700_vllm/kernels/` の下のコピーだから。あの wheel は OpenMPI 4 にリンクしていてホストに無い：ランタイムを `dpkg-deb -x` で `~/opt/openmpi` にアンパック（root 不要、deb のマニフェストは説明に）、ランチャーの `OPENMPI=` の行が `LD_LIBRARY_PATH` に入れる。そのあとは serve の全ノブがコンテナとまったく同じに動く——ステップ 2 のあのブロックで `serve/serve.sh` を `serve/native.sh` に換える——そしてこの経路が要らないのは dockerd/containerd、イメージ、`serve.sh` が `/opt/r9700` にマウントする第二のチェックアウト。256k 起動の主記憶（worker 4 つが各 12.5 GiB RSS、`Mlocked` は 0、4 カードではエキスパートが VRAM に住むから）、2 カードのオフロード構成の要求するもの（約 120 GB、うち 38.7 GiB は PLE テーブル——docker のクォータなど絶対に無縁）、[notes/native-4xr9700.md](notes/native-4xr9700.md) で全部実測；コンテナ層そのものの代価はここで量っていない、このマシンに docker のバイナリ自体が無いからだ。
 
 1b. **イメージの中で**。一度ビルド（公式の vLLM ROCm 10 nightly にプラグイン；カーネルは中でコンパイル）：
    ```bash
@@ -528,15 +528,15 @@ About ページはどこに貼っても正しいクライアント設定を差�
    ```
    ネイティブ、コンテナ無し、そして素の起動コマンド 1 行が全部：チェックポイントは `~/.config/r9700-stack/native.env` の `MODEL=` から、だからスクリプト 1 つがマシンが今使っているどれでもサーブする。今日はまた **Qwen3.8-Flash-Next**；2026-11-18 の 1 日は **Nemotron-3.5-Super-VL-120B NVFP4**で、今は `~/.config/r9700-stack/launches-available/supervl-32k.json` に寝かせてある。ランチャーのファミリーブロックにはチェックポイントごとに実測済みの形が付いている（Super VL は：`MAXLEN=32768 NSEQ=16 NBT=8192 MTP=4`、cudagraph サイズは 160 まで、`nemotron_v3` reasoning、`pythonic` ツールコール、`--mm-processor-kwargs {}` を添える——プロセッサが Qwen の `size` キーワードを拒否するから）、人に記憶させるものが何もない。
    ```bash
-   bash serve/native-flashnext.sh                          # native.env の MODEL、そのファミリーの実測ノブつき
+   bash serve/native.sh                          # native.env の MODEL、そのファミリーの実測ノブつき
    ```
    コンテキストの深さは名前つきレシピ、深さはあの数字以上で違う——**常駐は 32k**。`CTX=256k` は画像 ON、そして反直感的に KV プールを*大きく*する（2,846,376 トークン対 1,099,694：枠を決めるランは `MAXLEN` ではなく `NBT` に頭打ち）。`CTX=1m` はチェックポイント自身の `max_position_embeddings`、**画像を自分のほうから切る**：エンコーダキャッシュの予算が窓に追従するので、あの深さでは 1,046,529 トークンで init が worker を殺す——だからこのレシピはエンコーダを落として `NSEQ=1` で立ち、プール 3,482,333 トークン。二つの深さともメモリで律速じゃない（コールドのニードルは 30k から 600k までハズレ無し、VRAM は穏当）、壁は時間。完全記録：[notes/nemotron-super-vl.md](notes/nemotron-super-vl.md)。未知の `CTX` は 32k に黙って落ちず終了コード 2 で終わる。
    ```bash
-   CTX=256k bash serve/native-flashnext.sh                 # 262,144 ウィンドウ、画像 ON、16 ストリーム
+   CTX=256k bash serve/native.sh                 # 262,144 ウィンドウ、画像 ON、16 ストリーム
    ```
    それからチェックポイント自身の 1,048,576——画像 OFF、一度に 1 リクエスト：
    ```bash
-   CTX=1m bash serve/native-flashnext.sh                   # 1,048,576：画像 OFF、NSEQ=1
+   CTX=1m bash serve/native.sh                   # 1,048,576：画像 OFF、NSEQ=1
    ```
    serve は**一度に一つの名前にしか応答しない**——今日は `Qwen3.8`、120B がカードを持つ日は `SuperVL`——そして一つから他への別名を意図的に置かない：このマシンが走らせていないモデル名を送り続けているクライアントは、実際には繋がっていないものに繋がっていると自分を信じ、vLLM の拒否（`The model \`X\` does not exist.`、何がサーブされているかのリスト付きではない）がその錯覚の正直な終点。bench も道具も全部 `/v1/models` を読んで訪ねる（`bench/served_model.py`）、`MODEL=<name>` は二台目のエンジンで A/B するときのオーバーライド；名前はソースファイルに一度も記憶されない（`tests/test_served_names.py`）。
    ```bash
@@ -544,10 +544,10 @@ About ページはどこに貼っても正しいクライアント設定を差�
    ```
    あの起動——4 カード、チェックポイント完全長の 256k コンテキスト、ランチャーが今デフォルトの fp8 主 KV、Monitor と About を serve 自身のポートに引っ掛けた——が常駐起動（`256k.json`、`262k` からの改名、262,144 はちょうど 256 × 1024 だから）；Super VL の設定はわきに寝ていて、リポジトリには常駐がちょうど 1 個のまま。
    ```bash
-   MODEL=$HOME/models/Nemotron-Super-VL-120B-NVFP4 bash serve/native-flashnext.sh   # 120B の帰り：ファミリーブロックがノブを設定する
+   MODEL=$HOME/models/Nemotron-Super-VL-120B-NVFP4 bash serve/native.sh   # 120B の帰り：ファミリーブロックがノブを設定する
    ```
    あの行のコマンドに無いマシンの事実が一つ、バインドアドレス。ランチャーの `HOST` デフォルトは `127.0.0.1`——上流自身のデフォルト——このマシンの `0.0.0.0` は `native.env` の出身で、ランチャーはデフォルト値として source する（`serve/lib/localenv.sh` が唯一の source 元、5 つのランチャー全部）、ログにも名指す。数字の意味を変えうるものはあのファイルに入らない（notes/launch-methodology.md §10）。
-   `serve/native-flashnext.sh` はコンテナ無しランチャー（プラグインと vLLM は venv、`libr9k` はホスト `hipcc` ビルド、[notes/native-4xr9700.md](notes/native-4xr9700.md)）；`serve/serve.sh` と同じノブを受け入れ、2026-11-03 から `MAXLEN` をフルコンテキストにデフォルト。昔は 32,768 がデフォルトで、そのデフォルトは落とし穴だった：150 秒で `/health` に応答する起動は健康そう、実態はチェックポイントの宣言の一小部にしかサーブしていない（`text_config.max_position_embeddings = 262144`）、そしてこのマシンのアーカイブ台帳は 262,059-token のプロンプトまで走り p99 は 245,792——だから今 `setup.py` は走っている serve の `max_model_len` をチェックポイントと突き合わせて言う。
+   `serve/native.sh` はコンテナ無しランチャー（プラグインと vLLM は venv、`libr9k` はホスト `hipcc` ビルド、[notes/native-4xr9700.md](notes/native-4xr9700.md)）；`serve/serve.sh` と同じノブを受け入れ、2026-11-03 から `MAXLEN` をフルコンテキストにデフォルト。昔は 32,768 がデフォルトで、そのデフォルトは落とし穴だった：150 秒で `/health` に応答する起動は健康そう、実態はチェックポイントの宣言の一小部にしかサーブしていない（`text_config.max_position_embeddings = 262144`）、そしてこのマシンのアーカイブ台帳は 262,059-token のプロンプトまで走り p99 は 245,792——だから今 `setup.py` は走っている serve の `max_model_len` をチェックポイントと突き合わせて言う。
    OpenAI 互換 API はポート 8080（`PORT=`）、モデル名 `Qwen3.8`（DeepSeek のランチャーは `DeepSeek-V4.1`）。各 serve スクリプトは実測済みのデフォルトを運び、ノブの一つひとつの横に理由が書いてある；`R9K_*=stock` か `=0` でどのカーネルも vLLM 自身に戻せる。スクリプトに `WEBUI=1`、または `WEBUI=same` でページを起動自身のポートに——上の「監視する」参照。
 
 3. **確かめる**（各項が何を証明するかの横書き付き；この順序で走る）：

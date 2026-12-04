@@ -66,7 +66,7 @@ ck("no bench/ or tools/ file carries a model name in its own source",
 
 # 2. The resolver and the launcher must agree about the box's one name, or a green bench run is measuring something
 #    the launcher did not start.
-_ltxt = Path(ROOT, "serve", "native-flashnext.sh").read_text()
+_ltxt = Path(ROOT, "serve", "native.sh").read_text()
 # The launcher names the served model per family: the Nemotron-H block sets one, everything else falls back to the
 # ${SERVED_NAME:-...} in the argv. Both are read, so this guard follows the box across a checkpoint swap instead of
 # pinning whichever family happened to be standing the day it was written (it was written the day Super VL took the

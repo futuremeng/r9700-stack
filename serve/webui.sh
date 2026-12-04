@@ -17,7 +17,7 @@
 #        the sidecar binds loopback like every URL it prints; 0.0.0.0 answers on every interface),
 #        R9K_WEB_BIND (the same choice one level down, read by webui.py as its --bind default; the machine-local
 #        env file below normally holds it), LOCAL_ENV (path to that file, default
-#        ~/.config/r9700-stack/native.env -- the same file serve/native-flashnext.sh reads),
+#        ~/.config/r9700-stack/native.env -- the same file serve/native.sh reads),
 #        POLL_S, KEEP, GPUS (sysfs root), SMI=1 (fill the sysfs gaps from rocm-smi: it opens /dev/kfd, so
 #        leave it off while measuring; SMI="<command>" overrides the default invocation),
 #        VERSION (string to show as the engine version), FORE=1 (no nohup).
@@ -87,7 +87,7 @@ ARGS+=(--bind "$BIND")
 [ -n "$JOURNAL_ATTACH" ] && ARGS+=(--journal-attach "$JOURNAL_ATTACH")
 
 if [ "${DRY:-0}" = 1 ]; then
-  # A preview must not touch state -- the rule serve/native-flashnext.sh learned the hard way. Without this branch
+  # A preview must not touch state -- the rule serve/native.sh learned the hard way. Without this branch
   # a preview would run the pkill below and take down the very sidecar it was only printing, and its 1 m / 15 m /
   # 1 h windows would start over from empty.
   echo "sidecar: python3 $DIR/webui.py ${ARGS[*]}   (DRY: nothing started, nothing stopped)"

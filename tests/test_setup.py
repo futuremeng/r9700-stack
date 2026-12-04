@@ -110,7 +110,7 @@ ck("--help names the new flags, so the default n is discoverable",
 
 # ---------------------------------------------------------------------------- what a recipe can run ----
 ck("the native launcher is not classified as container-only (it only mentions docker in a comment)",
-   S.container_recipe("native-flashnext.sh") is False)
+   S.container_recipe("native.sh") is False)
 ck("the container recipes are classified by delegating to serve.sh",
    all(S.container_recipe(n) is True for n in ("27b.sh", "flashnext.sh")))
 names = [n for n, _ in S.recipes()]
@@ -121,7 +121,7 @@ ck("a checkpoint only container recipes want is a note on a native run, not a wa
 ck("... and a warning when this run did take the container path",
    S.model_visibility({"27b.sh"}, "docker") == "warn")
 ck("a checkpoint a native recipe wants stays a warning",
-   S.model_visibility({"native-flashnext.sh"}, "native") == "warn")
+   S.model_visibility({"native.sh"}, "native") == "warn")
 ck("a model named only by helpers (deploy.sh fetches, nobody runs) is a note",
    S.model_visibility({"deploy.sh"}, "native") == "note")
 
@@ -216,10 +216,10 @@ with tempfile.TemporaryDirectory() as td:
 
     old_state = S.STATE
     S.STATE = Path(td) / "state"
-    S.state_write("launch.json", {"recipe": "native-flashnext.sh", "webui": "same", "port": 8080,
+    S.state_write("launch.json", {"recipe": "native.sh", "webui": "same", "port": 8080,
                                   "started": int(time.time()) - 600, "log": str(log), "session": None,
                                   "pid": None, "up_at": None, "died_at": None})
-    ck("the launch record round-trips", S.state_read("launch.json")["recipe"] == "native-flashnext.sh")
+    ck("the launch record round-trips", S.state_read("launch.json")["recipe"] == "native.sh")
     S.state_update("launch.json", died_at=123)
     ck("and can be annotated without losing the rest of it",
        S.state_read("launch.json")["died_at"] == 123 and S.state_read("launch.json")["port"] == 8080)
@@ -229,7 +229,7 @@ with tempfile.TemporaryDirectory() as td:
     S.left_vllm = lambda: 0
     rc, txt = capture(S.launch_status)
     ck("a recorded launch with no VLLM process is a warning that names its recipe and its log",
-       "warn" in txt and "native-flashnext.sh" in txt and str(log) in txt, txt[:300])
+       "warn" in txt and "native.sh" in txt and str(log) in txt, txt[:300])
     ck("... and it prints the log's last lines instead of sending the reader to find them",
        "world_size=4" in txt and "|" in txt, txt[-300:])
     S.left_vllm = lambda: 5
@@ -340,7 +340,7 @@ with tempfile.TemporaryDirectory() as _wd:
     ck("a caller with no record gets the old, narrower answer (nothing to weigh the silence against)",
        S.watch_dead(59999, None, None, 9) is None)
     S.left_vllm = real_left
-R0 = {"recipe": "native-flashnext.sh", "session": "r9700-x"}
+R0 = {"recipe": "native.sh", "session": "r9700-x"}
 ck("clearing those ranks with the recipe's own STOP takes all five: switch, armed restart, ranks, signature, "
    "recipe -- and the case it must never cover is a launch that is only slow",
    S.stop_wedge_would(R0, True, 3, "EngineDeadError", True) is True
@@ -353,8 +353,8 @@ ck("and the watcher runs STOP=1 on the recipe rather than a hand-rolled pkill: t
    'STOP="1"' in open(ROOTP / "setup.py").read() and "def stop_wedge(" in open(ROOTP / "setup.py").read())
 
 # ...and the other half of the same outage: a session that outlives its launch refuses the NEXT launch. Measured:
-# fault at 06:28, ranks cleared by STOP, and at 06:45 `setup.py --launch native-flashnext.sh` still said "a tmux
-# session named r9700-native-flashnext is already up" -- 17 minutes of a dead box kept down by an empty pane.
+# fault at 06:28, ranks cleared by STOP, and at 06:45 `setup.py --launch native.sh` still said "a tmux
+# session named r9700-native is already up" -- 17 minutes of a dead box kept down by an empty pane.
 ck("a pane the record says is over, holding no VLLM process, is a corpse: close it and launch",
    S.corpse_session("r9700-x", 0, {"session": "r9700-x", "died_at": 1234})[0] is True
    and S.corpse_session("r9700-x", 0, {"session": "r9700-x", "up_at": 1234, "died_at": None})[0] is True)
@@ -374,7 +374,7 @@ ck("the watcher is a flag on setup.py, so a reader who finds a stray python is p
 # this box has actually seen in its own logs, never into leftover ranks, and never more than a few times an hour.
 # Each rule below names the loop or the outage it exists to prevent.
 NOW = 1_000_000
-REC = {"recipe": "native-flashnext.sh", "webui": "same", "config": "256k", "session": "r9700-x"}
+REC = {"recipe": "native.sh", "webui": "same", "config": "256k", "session": "r9700-x"}
 ck("off unless told: the default stays \u00a74's rule, seen not resurrected",
    S.restart_ok(REC, "illegal memory access", 0, NOW, [], False)[0] is False
    and "off" in S.restart_ok(REC, "illegal memory access", 0, NOW, [], False)[1])
@@ -404,7 +404,7 @@ for _sig, _line in (("illegal memory access",
                     ("HSA_STATUS_ERROR", "HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION: 0x105")):
     ck(f"the signature {_sig!r} matches the line it was copied from", S.crash_sig(_line) == _sig, _line[:80])
 ck("the words an operator's own STOP leaves behind are not a crash signature",
-   S.crash_sig("STOP=1 bash serve/native-flashnext.sh\ntmux kill-session -t r9700-native-flashnext") is None)
+   S.crash_sig("STOP=1 bash serve/native.sh\ntmux kill-session -t r9700-native") is None)
 # Measured rather than assumed, 2026-11-15 06:10: this is what this box's deliberate STOP actually leaves in the log
 # tail (the same tail the watcher would read), captured and run through crash_sig before the TEST launch started.
 # It matters because the alternative is a watcher that relaunches a four-card serve because an operator stopped it.
@@ -431,7 +431,7 @@ with tempfile.TemporaryDirectory() as td:
     ck("a restart goes back through setup.py with the recipe, the pages choice, the stored config, the tmux "
        "choice and the flags THIS launch was given (a restart that drops them is a restart into another launch)",
        got and got[0][:5] == [sys.executable, str(ROOTP / "setup.py"), "--yes", "--launch",
-                              "native-flashnext.sh"]
+                              "native.sh"]
        and ["--config", "256k"] <= got[0] and "--no-tmux" in got[0]
        and ["--max-model-len", "262144"] <= got[0], str(got[:1])[:240])
 _wsrc = (ROOTP / "setup.py").read_text().split("def watch_loop(")[1].split("def arm_watch(")[0]
@@ -470,7 +470,7 @@ def _webui_of(rec):
 _c1 = {"side": _webui_of({"recipe": "x.sh", "webui": "side"}),
        "record": _webui_of({"recipe": "x.sh", "webui": "1"}),
        "none": _webui_of({"recipe": "x.sh"})}
-_cmd = S.restart_cmd({"recipe": "native-flashnext.sh", "webui": "same", "config": "256k",
+_cmd = S.restart_cmd({"recipe": "native.sh", "webui": "same", "config": "256k",
                       "rest": ["--launch", "x"], "no_tmux": True})
 ck("restart_cmd re-runs the recipe through setup.py --yes with the record's config, tmux choice and flags: "
    "a restart that drops the flags someone typed is a restart into a different launch",
@@ -495,7 +495,7 @@ ck("--check never reaches the restart: the check return stands before the gate i
    _src.split("def launch(cfg")[1].index("if cfg.check:") < _src.split("def launch(cfg")[1].index("restart_after_update(cfg)"))
 
 # ---------------------------------------------------------------------------- the tmux environment ----
-text = (ROOTP / "serve" / "native-flashnext.sh").read_text()
+text = (ROOTP / "serve" / "native.sh").read_text()
 os.environ["VENV"] = "/home/x/venv-r9700"
 os.environ["GPUS"] = "0,1,2,3"
 os.environ["R9K_FOLD"] = "1"
@@ -551,13 +551,13 @@ with tempfile.TemporaryDirectory() as _td:
                 setattr(c, f, dflt)
         return c
 
-    S.conf_save("256k", {"recipe": "native-flashnext.sh", "docker": "no", "webui": "same", "tmux": True,
+    S.conf_save("256k", {"recipe": "native.sh", "docker": "no", "webui": "same", "tmux": True,
                          "env": {"MAXLEN": "262144"}, "rest": []}, "the standing 256k launch")
     os.environ["MAXLEN"] = "32768"                      # inherited from some earlier hand-typed command
     c = _cfg2()
     S.conf_stage(c)
     ck("one stored configuration: a bare run takes it, asks nothing, and the file outranks the shell's MAXLEN",
-       c.conf_applied is True and c.launch == "native-flashnext.sh" and c.webui == "same"
+       c.conf_applied is True and c.launch == "native.sh" and c.webui == "same"
        and os.environ["MAXLEN"] == "262144" and S.asks_whether_to_start(c) is False,
        f"{c.launch} {c.webui} MAXLEN={os.environ['MAXLEN']}")
     ck("flags typed this run still beat the file for that run, and do not rewrite it",
@@ -565,7 +565,7 @@ with tempfile.TemporaryDirectory() as _td:
        and (_c.webui, _c.docker) == ("off", "yes")
        and json.loads((S.CONF / "256k.json").read_text())["webui"] == "same")
     os.environ.pop("MAXLEN", None)
-    S.conf_save("32k", {"recipe": "native-flashnext.sh", "docker": "no", "webui": "side", "tmux": True,
+    S.conf_save("32k", {"recipe": "native.sh", "docker": "no", "webui": "side", "tmux": True,
                         "env": {"MAXLEN": "32768"}, "rest": []})
     ck("two files and no keyboard: it stops and names --config NAME rather than picking one",
        S.conf_stage(_cfg2()) is False and S.conf_stage(_cfg2(config="32k")).__class__ is not None
@@ -582,10 +582,22 @@ with tempfile.TemporaryDirectory() as td:
     ck("the launch list labels container recipes AND says how to turn that path on",
        "[container recipe: setup.sh --docker" in txt, txt[:200])
     ck("the native recipe is offered without the label",
-       "serve/native-flashnext.sh" in txt and "native-flashnext.sh   Native" in txt)
+       # the list shows each recipe's file name plus ITS OWN head line, so this pins the claim as well as the name
+       "serve/native.sh" in txt and "native.sh   The native path:" in txt)
     rc, txt = capture(S.launch, cfg(check=True), "docker")
     ck("on the container path nothing is labelled",
        "[container recipe" not in txt)
+    # The native launcher was native-flashnext.sh while serving a Qwen4-35B-A3B pack, and this list IS the entry
+    # point (recipes() globs serve/*.sh and shows the file name as the claim). Renamed 2026-12-04; the old path is an
+    # executable compat shim, not a second recipe -- and old names must still resolve, because stored configurations
+    # and notes carry them.
+    rn = [n for n, _ in S.recipes()]
+    ck("the launch list offers the native engine once, under a name that says what it is",
+       "native.sh" in rn and "native-flashnext.sh" not in rn, str(rn)[:200])
+    ck("...and the old name (or the short form) still resolves instead of failing with 'no serve/...'",
+       S.recipe_resolves("native-flashnext.sh") == "native.sh"
+       and S.recipe_resolves("native-flashnext") == "native.sh"
+       and S.recipe_resolves("27b") == "27b.sh")
     rc, txt = capture(S.launch, cfg(launch="27b.sh"), "native")
     ck("a container recipe on a native run is refused with the exact command that would take it",
        "FAIL" in txt and "--docker --launch 27b.sh" in txt, txt[:250])
@@ -629,7 +641,7 @@ ck("unknown on either side returns None rather than a made-up number",
 # Since 2026-11-18 the launcher carries per-family MAXLEN defaults -- the Nemotron-H one inside its `FAM=nemotronh`
 # block, the Flash-Next one as the global line -- so "whichever match the regex meets first" would let a family
 # default answer for the global one. Both are located in their own place and checked against their own README line.
-_nativetxt = (ROOTP / "serve" / "native-flashnext.sh").read_text()
+_nativetxt = (ROOTP / "serve" / "native.sh").read_text()
 _readme = (ROOTP / "README.md").read_text()
 _famblock = re.search(r'if \[ "\$FAM" = nemotronh \]; then(.*?)\nfi', _nativetxt, re.S)
 _q4mblock = re.search(r'if \[ "\$FAM" = qwen4moe \]; then(.*?)\nfi', _nativetxt, re.S)
@@ -721,7 +733,7 @@ ck("no source file in the tree carries a control byte (an escaped \\b that arriv
    not _ctrl, "; ".join(_ctrl[:4]))
 
 ck("README.md names the two optional profiles, so the standing launch is not the only one anyone can find",
-   "CTX=256k bash serve/native-flashnext.sh" in _readme and "CTX=1m bash serve/native-flashnext.sh" in _readme)
+   "CTX=256k bash serve/native.sh" in _readme and "CTX=1m bash serve/native.sh" in _readme)
 
 _nativeenv = Path.home() / ".config" / "r9700-stack" / "native.env"
 _ckpt_dir = None
@@ -735,7 +747,7 @@ _fam_here = bool(_ckpt_dir) and Path(_ckpt_dir, "config.json").exists() and \
 
 def _dry(ctx):
     e = dict(os.environ, DRY="1", FORCE="1", CTX=ctx)
-    r = subprocess.run(["bash", str(ROOTP / "serve" / "native-flashnext.sh")],
+    r = subprocess.run(["bash", str(ROOTP / "serve" / "native.sh")],
                        env=e, capture_output=True, text=True, timeout=180)
     return r.stdout + r.stderr, r.returncode
 
@@ -833,7 +845,7 @@ ck("gateway.sh forwards gate overrides but states no default for any of them -- 
    [l.strip()[:60] for l in _gsh.splitlines() if re.match(r"^\s*(?:export )?GATE_[A-Z_]+:?=", l)][:3])
 
 _bad_order = {}
-for _n in ("native-flashnext.sh", "gateway.sh", "webui.sh", "embed.sh", "embed-watch.sh"):
+for _n in ("native.sh", "gateway.sh", "webui.sh", "embed.sh", "embed-watch.sh"):
     _L = (ROOTP / "serve" / _n).read_text().splitlines()
     _src = next((i for i, l in enumerate(_L) if "lib/localenv.sh" in l and not l.lstrip().startswith("#")), None)
     _first = [l.strip()[:38] for i, l in enumerate(_L)
@@ -1088,7 +1100,7 @@ ck("and the engine-side dead end is named where it lives (vLLM's finished-reques
 # machine-local file carries a real WEBUI_PORT=8181 (the standalone page's port). A WEBUI=same relaunch on
 # 2026-11-16 honoured it, so the launch journalled requests-8181.jsonl while the standalone page attached
 # requests-8180.jsonl: gauges live, request list frozen at the restart. A name was enough to reopen the hole.
-_rsrc = (ROOTP / "serve" / "native-flashnext.sh").read_text()
+_rsrc = (ROOTP / "serve" / "native.sh").read_text()
 _wb = re.search(r'  if \[ "\$\{WEBUI:-\}" = same \]; then\n(.*?)\n  fi\n', _rsrc, re.S)
 ck("the recipe's WEBUI_PORT handling is a block a test can run, not a comment about it",
    _wb is not None and "WPORT=" in (_wb.group(1) if _wb else ""),
@@ -1152,8 +1164,8 @@ ck("the machine-local file is found through the helper the launcher sources, not
 ck("and PORT is then what the launcher really binds (this box: the engine on 8180, the door on 8080)",
    S.launcher_var(_rsrc, "PORT", "8080") == "8180", S.launcher_var(_rsrc, "PORT", "8080"))
 ck("and the watchdog asks the record's port first, falling back to the launcher rather than to a bare 8080",
-   S.watch_port({"port": 8123}) == 8123 and S.watch_port({"recipe": "native-flashnext.sh"}) == 8180,
-   f"{S.watch_port({'port': 8123})} / {S.watch_port({'recipe': 'native-flashnext.sh'})}")
+   S.watch_port({"port": 8123}) == 8123 and S.watch_port({"recipe": "native.sh"}) == 8180,
+   f"{S.watch_port({'port': 8123})} / {S.watch_port({'recipe': 'native.sh'})}")
 
 
 def _argv_of(port):

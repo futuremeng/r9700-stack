@@ -126,7 +126,7 @@ fi
 [ -z "$LLAMA_SERVER" ] && { echo "llama-server not found. On this box (no root): git clone https://github.com/ggml-org/llama.cpp ~/llama.cpp && cmake -S ~/llama.cpp -B ~/llama.cpp/build -DGGML_NATIVE=ON -DCMAKE_BUILD_TYPE=Release && cmake --build ~/llama.cpp/build -j16, then LLAMA_SERVER=~/llama.cpp/build/bin/llama-server bash serve/embed.sh (no cmake on the box and no sudo? pip install cmake into a venv -- that is what this box did, .venv/bin/cmake). Or let setup.py do it: ./setup.sh --embedding" >&2; exit 1; }
 
 # the GGUF by mmap path: one file, page cache, no anon for the weights. DRY writes nothing -- the same
-# rule native-flashnext.sh learned the hard way on 2026-11-04 (a DRY run must not touch the state of
+# rule native.sh learned the hard way on 2026-11-04 (a DRY run must not touch the state of
 # the thing that is actually running).
 # Measured on this box 2026-11-15, so the claim is stated at its real size: the GGUF mapping reads 618,368 kB
 # resident, ALL of it clean (Private_Clean, 0 dirty, 0 anon, Locked 0) -> reclaimable page cache, never swap.

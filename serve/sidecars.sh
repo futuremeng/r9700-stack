@@ -27,7 +27,7 @@
 #
 # (1) ORDER. serve/cpu-sidecars.md states the rule in both directions -- up: engine first, the CPU serves
 #     after it reaches serving; down: monitors, door, sidecars, engine. A launcher cannot implement the up
-#     half by itself: serve/native-flashnext.sh ends in `exec vllm serve`, so nothing it starts can come
+#     half by itself: serve/native.sh ends in `exec vllm serve`, so nothing it starts can come
 #     after the engine is up. That is why setup.py calls this file (it is the thing that waits for /health),
 #     and why the hand-started path prints one line telling you to call it.
 # (2) BUDGET. The group spends cores and RAM in ranges chosen so that no two serves share one (16-31 embed,

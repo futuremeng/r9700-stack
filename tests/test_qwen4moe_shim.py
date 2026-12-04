@@ -205,7 +205,7 @@ with tmpdir() as t:
            "real file" in str(e), str(e))
 
 # --------------------------------------------------------------------------------------------- the launcher side
-# The bridge is only half a route: serve/native-flashnext.sh has to detect the family (from the sidecar, not from
+# The bridge is only half a route: serve/native.sh has to detect the family (from the sidecar, not from
 # config.json -- rewriting those strings is what the compose step does) and then pass what THIS family needs.
 # G8's whole point is that a missing chat template is silent until a client asks for /v1/chat/completions, so the
 # flag being on the launch line is the guard, and a DRY run is the way to read it without a card.
@@ -213,15 +213,23 @@ def dry_launch(model_dir: Path, **extra) -> str:
     # Just the `launch:` line -- what the launcher would exec. The negative assertions (no --enforce-eager, no
     # --speculative-config) read against this alone, so it stays clean of log chatter.
     env = dict(os.environ, DRY="1", FORCE="1", MODEL=str(model_dir), **extra)
-    r = subprocess.run(["bash", os.path.join(ROOT, "serve", "native-flashnext.sh")],
+    r = subprocess.run(["bash", os.path.join(ROOT, "serve", "native.sh")],
                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
     return next((ln for ln in r.stdout.splitlines() if ln.startswith("launch:")), "")
+
+
+def dry_launch_named(script: str, model_dir: Path, **extra) -> str:
+    """Same DRY run, but through a recipe path chosen by name -- for the compat shim under serve/."""
+    env = dict(os.environ, DRY="1", FORCE="1", MODEL=str(model_dir), **extra)
+    r = subprocess.run(["bash", os.path.join(ROOT, "serve", script)],
+                       cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+    return (r.stdout + r.stderr)
 
 
 def dry_launch_all(model_dir: Path, **extra) -> str:
     # Everything the launcher printed: for assertions about what it SAYS (a pre-flight refusal) rather than what it runs.
     env = dict(os.environ, DRY="1", FORCE="1", MODEL=str(model_dir), **extra)
-    r = subprocess.run(["bash", os.path.join(ROOT, "serve", "native-flashnext.sh")],
+    r = subprocess.run(["bash", os.path.join(ROOT, "serve", "native.sh")],
                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
     return r.stdout + r.stderr
 
@@ -297,6 +305,25 @@ with tmpdir() as t:
        both[-200:] if both else "no launch line")
     ck("...and one knob still reads exactly as it did before (nothing downstream parses a surprise shape)",
        '--engram-config {"use_thp": true}' in dry_launch(dst, ENGRAM_THP="1"))
+
+# --------------------------------------------------------------------------- the launcher's own name (2026-12-04)
+# The script was called native-flashnext.sh while serving Qwen4-35B-A3B, and setup.py's `--launch` list is built by
+# globbing serve/*.sh and printing the file name as the claim -- so the wrong name was a wrong claim AT THE ENTRY
+# POINT, in front of whoever picks a launch. The rename kept the old path as an executable shim, because every note,
+# CHANGELOG line and stored launch configuration written before this date names it, and this repo's history is meant
+# to stay runnable. Both halves are pinned: history still executes, and the launch list does not offer two names for
+# one engine.
+with tmpdir() as t:
+    src, dst = pack(t / "FP8"), t / "shim"
+    S.compose(src, dst)
+    thru_shim = dry_launch_named("native-flashnext.sh", dst)
+    ck("the old recipe path still runs (history's commands execute) and says what it is",
+       "compat shim" in thru_shim and "launch:" in thru_shim, thru_shim[-160:])
+    both = [dry_launch_named(s, dst, TP="2", DP="2") for s in ("native-flashnext.sh", "native.sh")]
+    ck("...and it runs the SAME launcher: the launch line is identical for the same pack and knobs",
+       [ln for ln in both[0].splitlines() if ln.startswith("launch:")]
+       == [ln for ln in both[1].splitlines() if ln.startswith("launch:")],
+       "\n".join(x for x in (both[0], both[1]) if "launch:" in x)[-200:])
 
 print("PASS (0 failing)" if not fail else f"FAIL ({fail} failing)")
 sys.exit(1 if fail else 0)

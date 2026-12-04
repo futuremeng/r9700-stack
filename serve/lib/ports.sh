@@ -11,7 +11,7 @@
 # Why this is a file instead of a comment: the ports were literals in six files, and two of those literals
 # disagreed. The NAMES disagreed worse than the numbers did:
 #
-#   * PORT is the ENGINE's port to serve/native-flashnext.sh and serve/webui.sh and THIS sidecar's port to
+#   * PORT is the ENGINE's port to serve/native.sh and serve/webui.sh and THIS sidecar's port to
 #     serve/embed.sh. native.env therefore says PORT=8180 (the engine moved there on 2026-11-15 so the door
 #     could own 8080) -- and serve/embed.sh sources the same file, so `bash serve/embed.sh` started its
 #     llama-server on 8180 against the running engine and pointed -m at the 27B checkpoint directory. That

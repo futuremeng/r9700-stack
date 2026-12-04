@@ -55,7 +55,7 @@ px——必须点开才能读——所以本 README 用的是生成的这页。�
 </p>
 
 <p align="center"><b>起一台机器，或检查一台已经在跑这个仓库的机器：</b><br>
-<code>./setup.sh --yes --launch native-flashnext.sh --webui same</code><br>
+<code>./setup.sh --yes --launch native.sh --webui same</code><br>
 <sub>它会汇报显卡及其真正落位的 32 GB BAR0、<code>/dev/kfd</code>、内核命令行、memlock、走 docker 还是原生路径、每个
 checkpoint，然后构建并启动。这里不会去拉任何 wheel 或 checkpoint，已经在跑的启动不会被动。两条路径（含镜像）都在下文
 <a href="#deploying"><b>部署</b></a>。</sub></p>
@@ -342,7 +342,7 @@ MODEL=/models/GLM-5.3-Flash-NVFP4-RedHat GPUS=0,1,2,3,4,5,6,7 TP=8 OFFLOAD_GB=0 
   'SPEC_EXTRA="use_local_argmax_reduction": true' 'R9K_FP8_LINEARS=self_attn\.(in_proj_qkvbfg_a|o_proj|f_b_proj|g_b_proj)$' \
   bash serve/serve.sh                                               # GLM-5.3-Flash，八张卡（notes/glm53.md）
 bash serve/ds41-exl3.sh                                            # DeepSeek-V4.1-Flash EXL3，八张卡（notes/exl3-plan.md）
-bash serve/native-flashnext.sh                                     # 这台机器，不用 docker：用 native.env 点名的 checkpoint
+bash serve/native.sh                                     # 这台机器，不用 docker：用 native.env 点名的 checkpoint
 ```
 
 OpenAI 兼容的 API 在 8080 端口应答（`PORT=`），模型名 `Qwen3.8`（DeepSeek 启动器是 `DeepSeek-V4.1`）。这台机器的原生启动**一次只应答一个名字**——今天是 `Qwen3.8`，另一个 checkpoint 持卡那天是 `SuperVL`——并且是有意不设别名：`bench/` 和 `tools/` 里的工具去问 `/v1/models`，而不是记住某一个（`bench/served_model.py`、`tests/test_served_names.py`）。`MAXLEN=131072 KVMEM=0.8` 是 DeepSeek 的 128k 配方。
@@ -379,7 +379,7 @@ DRY=1  bash serve/sidecars.sh     # 计划；什么都不启动，什么都不�
 
 这条管道也是整个拓扑上唯一同时握着一个请求**和**它的应答的东西，这就是 Monitor 的每请求正文捕获挂在它上面的原因：`GATEWAY_CAPTURE=<bytes>` 加上请求头 `X-R9K-Capture: 1`，把该请求每侧的前 N 个字节存进一个最近 50 行的环形缓冲，放在内存里，从 `/api/capture` 读——带密钥、从不公开，因为那些行是提示文本。没提出要求的请求只付一个头部正则的代价，且哪里都不存。没有它时，详情面板只能说自己没有什么：引擎的 `FinishedRequestStats` 记录携带计时、token 计数，不带正文——连路径或模型名都没有。
 
-最后那个从句正是“把门当作做决定的地方”的理由，而自 2026-11-19 起有两个决定住在那儿。它**不转发引擎的控制面**——23 条路径（`/sleep`、`/reset_prefix_cache`、`/collective_rpc`、权重更新一族），vLLM 自己的 `--api-key` 从未守卫过它们：`GUARDED_PREFIX` 是 `/v1`、`/v2`、`/inference`、`/cohere`，这也让 `/tokenize` 和 `/classify` 无人看守。它们在门这里应答 404，引擎根本不会被联系；`GATEWAY_ADMIN=1` 把它们转发给一个 loopback 对端。而 `GATEWAY_KEY` 按路径给**模型流量**设密钥——敞开：`/health`、`/metrics`、Monitor 及其数据端点；设密钥：一切能到达模型的东西，外加 `/api/notify`——只对远端对端的请求校验，因为本地进程反正已经能到 `127.0.0.1:8180`。它出厂时和门禁一样**只观察**：在 `/api/gate` 上计数并点名一个密钥本来会拒绝的东西，`GATEWAY_KEY_ENFORCE=1` 是那个独立开关。`serve/native-flashnext.sh` 干脆拒绝把引擎绑到可路由地址上（要反对就大声说出来：`ALLOW_LAN_ENGINE=1`），而 `tools/recipe-check.py` 报告我们的哪些插座面向局域网，而不是信任那个以前写着 `HOST=0.0.0.0` 的机器本地文件。
+最后那个从句正是“把门当作做决定的地方”的理由，而自 2026-11-19 起有两个决定住在那儿。它**不转发引擎的控制面**——23 条路径（`/sleep`、`/reset_prefix_cache`、`/collective_rpc`、权重更新一族），vLLM 自己的 `--api-key` 从未守卫过它们：`GUARDED_PREFIX` 是 `/v1`、`/v2`、`/inference`、`/cohere`，这也让 `/tokenize` 和 `/classify` 无人看守。它们在门这里应答 404，引擎根本不会被联系；`GATEWAY_ADMIN=1` 把它们转发给一个 loopback 对端。而 `GATEWAY_KEY` 按路径给**模型流量**设密钥——敞开：`/health`、`/metrics`、Monitor 及其数据端点；设密钥：一切能到达模型的东西，外加 `/api/notify`——只对远端对端的请求校验，因为本地进程反正已经能到 `127.0.0.1:8180`。它出厂时和门禁一样**只观察**：在 `/api/gate` 上计数并点名一个密钥本来会拒绝的东西，`GATEWAY_KEY_ENFORCE=1` 是那个独立开关。`serve/native.sh` 干脆拒绝把引擎绑到可路由地址上（要反对就大声说出来：`ALLOW_LAN_ENGINE=1`），而 `tools/recipe-check.py` 报告我们的哪些插座面向局域网，而不是信任那个以前写着 `HOST=0.0.0.0` 的机器本地文件。
 
 引擎前面它还跑一个**准入门**，自 2026-11-16 起**只观察不动手**：`GATE_POLICY=observe` 读引擎的伤害信号——`num_preemptions_total` **在动**（从运行中的请求手里收回块）或池到达 `GATE_KV_HIGH=0.92`——保留环形缓冲、计数器和 Monitor 上的那一行，而**不放**、不拒、不延迟任何东西。它之前的两次干预都被测成纯延迟，来自两个不同下午的数字：v1 把 14 个请求扣住、9 个在等，耗满了 25 s 上限 [notes/admission-gate.md](notes/admission-gate.md) §6，v2 扣住 28 个、25 个在等，耗满它的 5 s——**穿过门 5.019 s，直达引擎 0.002 s**——而这些新来的在等的 KV，正被已经在跑的请求握着（§7）。它还把类别搞反了：那天把 902,153 token 的池填满的四行声明的正文各约 1.2 KB（`max_tokens` 没设，所以它们的承诺是 262,144 token 窗口的剩余部分），从小正文出口通过了；而 973 个长提示请求——94.8% 命中前缀缓存，每个 7-37 s——一次都没被抢占过。observe 计数而不动手的内容：`gated_seen`、按声明大小的拆分、`arrived_shut`（一个策略本来会对其行动的新请求）、以及 `shut`——历史环上伤害信号处于开启的比例和最长的连续段，这是进度条上 900 个点说不出的数字（环的 0.71，339 s，还在继续）。`GATE_POLICY=hold` 重新武装干预，`GATE_DISABLE=1` 把读取也一并去掉。它的状态——理由、仪表、计数器、占空比和一条 900 次轮询的历史带——在 Monitor 的 Recent 屏上，也在 `GET /api/gate`。
 
@@ -443,14 +443,14 @@ About 页面交出的客户端配置，粘到哪里都对：每个端口应答�
 
 ## 部署
 
-要求：2、4 或 8 张 Radeon AI PRO R9700，主机上的 ROCm 10，模型权重放在 `~/models` 下（`Qwen3.8-Flash-Next-MXFP4-FP8-GPTQ`、`Qwen3.8-27B-NVFP4` 配 `Qwen3.8-27B-DFlash2-FP8`、八卡的 `GLM-5.3-Flash-NVFP4-RedHat`；DeepSeek-V4.1-Flash 用 EXL3 权重包的分片与配置加上基础 checkpoint 的两个 Engram 分片和 tokenizer 拼成的目录——配方在 `serve/ds41-exl3.sh` 的文件头——外加 Engram 表约 200 GB 主存）。两种跑法：在镜像里（docker），或**完全不用 docker**（一个 venv 加一台在主机上构建的 `libr9k.so`，`serve/native-flashnext.sh`）——后者就是产出这些数字的那台机器的跑法。
+要求：2、4 或 8 张 Radeon AI PRO R9700，主机上的 ROCm 10，模型权重放在 `~/models` 下（`Qwen3.8-Flash-Next-MXFP4-FP8-GPTQ`、`Qwen3.8-27B-NVFP4` 配 `Qwen3.8-27B-DFlash2-FP8`、八卡的 `GLM-5.3-Flash-NVFP4-RedHat`；DeepSeek-V4.1-Flash 用 EXL3 权重包的分片与配置加上基础 checkpoint 的两个 Engram 分片和 tokenizer 拼成的目录——配方在 `serve/ds41-exl3.sh` 的文件头——外加 Engram 表约 200 GB 主存）。两种跑法：在镜像里（docker），或**完全不用 docker**（一个 venv 加一台在主机上构建的 `libr9k.so`，`serve/native.sh`）——后者就是产出这些数字的那台机器的跑法。
 
 0. **把机器设好，或检查一台已经在跑这个仓库的机器**：`./setup.sh`（引导：先找到一个能建带 pip 的 venv 的 Python 3.10+，然后跑 `setup.py`，检查都在它手里）。它把机器走一遍，并打印每条要求出自哪个文件：看到的卡及其真正落位的 32 GB BAR0（`/sys/bus/pci/devices/*/resource`，不是 ReBAR 声明）、`/dev/kfd`、内核命令行、memlock、**docker 或原生路线**、钉住的镜像以及它的 nightly 钉版有没有动过、`serve.sh` 挂载的第二个 checkout、serve 脚本点名的每个 checkpoint，以及不需要 GPU 的测试。
    ```bash
    ./setup.sh --check                          # 只报告，什么都不改
    ```
    ```bash
-   ./setup.sh --yes --launch native-flashnext.sh --webui same   # 检查，然后启动原生启动
+   ./setup.sh --yes --launch native.sh --webui same   # 检查，然后启动原生启动
    ```
    ```bash
    ./setup.sh --docker --launch 27b            # 容器路线：需要被要求才走，默认不走
@@ -468,7 +468,7 @@ About 页面交出的客户端配置，粘到哪里都对：每个端口应答�
    ```bash
    ./stop.sh                                   # 唯一一条退路：监视器、门、sidecar、引擎——并且它会数清都关了什么
    ```
-   **原生路线是默认；容器路线是唯一需要开口要的，且默认回答不要**（`--docker` 接受它，`--no-docker` 不经提示直接拒绝，`--yes` 不代答它）。后面每一步都跟着这个答案走：容器路线关掉时，镜像不被检查也不被构建，`serve.sh` 挂载的第二个 checkout 不被 clone，容器专属配方在启动列表里被标注而不是被提供，只有它们想要的 checkpoint 只是一条说明而不是警告。它转而在原生侧检查：venv 在 `serve/native-flashnext.sh` 设置的那个 `LD_LIBRARY_PATH` 下能否 import vLLM/torch/hip（ROCm wheel 需要一个本地解包的 OpenMPI 运行时，不需要 root），以及主机构建的 `libr9k.so`——**按新鲜度而不是按存在与否**——它的哈希、`kernels/build.sh` 写出的那份拷贝与启动器经 `R9K_LIB` 加载的那份拷贝是否一致，以及任何一份是否比它出自的最新的 `.hip` 更旧（1a 步的构建行以一条 `cp` 结尾就是这个原因）。它对一次启动做的事：在 `tmux` 里启动它（它必须比 ssh 会话多活四分钟的加载时间，加载期间有窗格可以 attach，会话随后就是存活探针；`--no-tmux` 三者全部放弃），在 GPU 还被一个已停止的启动握着时、或 `OFFLOAD_GB` 要的主存锁定量超过 `RLIMIT_MEMLOCK` 时事先拒绝，注意到一个死掉的启动而不是干等 7 分钟的 `/health` 窗口，并打印那份日志的最后几行加上清场用的 `STOP=1`。每次运行把 venv、`libr9k.so` 哈希和启动（配方、日志、会话）记录在 `.r9700-state/` 下，于是下一次运行报告会漂移到哪，并回答“我的启动死了吗，该读哪个日志”——整套方法，包括 `STOP=1` 背后的 `SIGTERM` 事实，都在 [notes/launch-methodology.md](notes/launch-methodology.md)。它点名 venv/pip/`hipcc` 命令而不是替你去运行：ROCm wheel 约 20 GB，永不由脚本抓取，而且这里什么都不碰 `~/models`、启动缓存或一个已经起来的启动。主机侧的 BAR0/ACS/PCIe 交换机电机在两个脚本里都没有：那在 [host/README.md](host/README.md)。一次死亡留下的是一个文件，不是一段记忆：`.r9700-state/faults.jsonl` 每次死亡得到一行 fsync 的记录——裁决、签名、运行时长、前门的在飞与门禁计数器、驱动的缺页事件及其 PCI 功能与故障形状、重启决定——写在任何重启**之前**，于是一个自己回来的 serve 事后不能声称什么都没发生；`tools/fault-report.py` 之后读它，得到每天的死亡数、之间的中位运行时长、哪些卡和哪些故障形状占主导。每卡的比率自成一桩声明：一个 PCI 功能在 `HW_ALERT_WINDOW_S` 内出现 `HW_ALERT_N` 次缺页事件（默认 3 / 7 天）会立起一份常驻的 `ALERT.json`，追加 `alerts.jsonl`，经 About 页面配置的 webhook **呼一次手机**，并把 Monitor 的故障卡从一个计数变成一条指令——*这张卡、这么多次，跟隔壁换一下看故障跟不跟着搬*。送达是声明的一部分：告警文件记录机器人答了什么，卡上写 `pinged` 或 `NOT pinged`，`tools/fault-report.py --alert-test` 重新问一遍而不触发任何告警，因为钉钉对一个错关键词回的是 HTTP 200 加一个 JSON `errcode`——“POST 返回了 200”不是有人被告知了的证据。`WATCH_RESTART=1` 让一个低概率崩溃自己重置而不是等人来，由 `RESTART_WINDOW_S` 内的 `RESTART_MAX` 封顶，并在 PCIe 链路低于额定速率运行时拒绝重启进去——重启进一块正在退化的 GPU，会把一台可修的机器变成一场没人解释得了的停摆。整条链，以及为什么是呼手机而不是刷仪表盘：[notes/supervision.md](notes/supervision.md)。
+   **原生路线是默认；容器路线是唯一需要开口要的，且默认回答不要**（`--docker` 接受它，`--no-docker` 不经提示直接拒绝，`--yes` 不代答它）。后面每一步都跟着这个答案走：容器路线关掉时，镜像不被检查也不被构建，`serve.sh` 挂载的第二个 checkout 不被 clone，容器专属配方在启动列表里被标注而不是被提供，只有它们想要的 checkpoint 只是一条说明而不是警告。它转而在原生侧检查：venv 在 `serve/native.sh` 设置的那个 `LD_LIBRARY_PATH` 下能否 import vLLM/torch/hip（ROCm wheel 需要一个本地解包的 OpenMPI 运行时，不需要 root），以及主机构建的 `libr9k.so`——**按新鲜度而不是按存在与否**——它的哈希、`kernels/build.sh` 写出的那份拷贝与启动器经 `R9K_LIB` 加载的那份拷贝是否一致，以及任何一份是否比它出自的最新的 `.hip` 更旧（1a 步的构建行以一条 `cp` 结尾就是这个原因）。它对一次启动做的事：在 `tmux` 里启动它（它必须比 ssh 会话多活四分钟的加载时间，加载期间有窗格可以 attach，会话随后就是存活探针；`--no-tmux` 三者全部放弃），在 GPU 还被一个已停止的启动握着时、或 `OFFLOAD_GB` 要的主存锁定量超过 `RLIMIT_MEMLOCK` 时事先拒绝，注意到一个死掉的启动而不是干等 7 分钟的 `/health` 窗口，并打印那份日志的最后几行加上清场用的 `STOP=1`。每次运行把 venv、`libr9k.so` 哈希和启动（配方、日志、会话）记录在 `.r9700-state/` 下，于是下一次运行报告会漂移到哪，并回答“我的启动死了吗，该读哪个日志”——整套方法，包括 `STOP=1` 背后的 `SIGTERM` 事实，都在 [notes/launch-methodology.md](notes/launch-methodology.md)。它点名 venv/pip/`hipcc` 命令而不是替你去运行：ROCm wheel 约 20 GB，永不由脚本抓取，而且这里什么都不碰 `~/models`、启动缓存或一个已经起来的启动。主机侧的 BAR0/ACS/PCIe 交换机电机在两个脚本里都没有：那在 [host/README.md](host/README.md)。一次死亡留下的是一个文件，不是一段记忆：`.r9700-state/faults.jsonl` 每次死亡得到一行 fsync 的记录——裁决、签名、运行时长、前门的在飞与门禁计数器、驱动的缺页事件及其 PCI 功能与故障形状、重启决定——写在任何重启**之前**，于是一个自己回来的 serve 事后不能声称什么都没发生；`tools/fault-report.py` 之后读它，得到每天的死亡数、之间的中位运行时长、哪些卡和哪些故障形状占主导。每卡的比率自成一桩声明：一个 PCI 功能在 `HW_ALERT_WINDOW_S` 内出现 `HW_ALERT_N` 次缺页事件（默认 3 / 7 天）会立起一份常驻的 `ALERT.json`，追加 `alerts.jsonl`，经 About 页面配置的 webhook **呼一次手机**，并把 Monitor 的故障卡从一个计数变成一条指令——*这张卡、这么多次，跟隔壁换一下看故障跟不跟着搬*。送达是声明的一部分：告警文件记录机器人答了什么，卡上写 `pinged` 或 `NOT pinged`，`tools/fault-report.py --alert-test` 重新问一遍而不触发任何告警，因为钉钉对一个错关键词回的是 HTTP 200 加一个 JSON `errcode`——“POST 返回了 200”不是有人被告知了的证据。`WATCH_RESTART=1` 让一个低概率崩溃自己重置而不是等人来，由 `RESTART_WINDOW_S` 内的 `RESTART_MAX` 封顶，并在 PCIe 链路低于额定速率运行时拒绝重启进去——重启进一块正在退化的 GPU，会把一台可修的机器变成一场没人解释得了的停摆。整条链，以及为什么是呼手机而不是刷仪表盘：[notes/supervision.md](notes/supervision.md)。
 
 1a. **原生（不用 docker）**。在主机上一次性做完；`./setup.sh --check` 会报告每件缺的东西和该跑的命令（确切的版本和 URL 在 [notes/native-4xr9700.md](notes/native-4xr9700.md)）。**先读代码块下面的说明：0.32 时代的 wheel 索引一个都不在线了，这些行记录的是这台机器当初怎么建起来的——它们不是今天从零重建 venv 的办法。**
    ```bash
@@ -486,7 +486,7 @@ About 页面交出的客户端配置，粘到哪里都对：每个端口应答�
    ```bash
    cd kernels && HIPCFLAGS=-I$HOME/opt/rocm-dev/opt/rocm/core-10.1/include ./build.sh && cp libr9k.so ../r9700_vllm/kernels/
    ```
-   torch 2.13.0+git733fca1 和 triton 3.8.0 随那个 wheel 一起来；索引是按 commit 的，旧钉版会过期（这个发布抓的那个截至 2026-11-02 已经 404，vLLM 0.33 把风味改名为 `rocm72`，而且没有任何 0.32 时代的钉版还在线——查了六个），所以 **venv 才是留档的正身：留着它，别指望重建**。[notes/vllm-0.33.md](notes/vllm-0.33.md) 有两次 0.33.0 门禁——容器线在 v0.4.3 移到了 `v0.33.0-rocm100` 发布镜像，而这个 venv 的配对重测欠着，不能跟着就走。上面的构建行是主机 `hipcc`、gfx1201、全部 68 个导出检查，并且以 `cp` 结尾，因为启动器加载的是 `r9700_vllm/kernels/` 下面那份拷贝。那些 wheel 链接 OpenMPI 4，而主机没有：把运行时用 `dpkg-deb -x` 解包到 `~/opt/openmpi`（不需要 root；deb 清单在说明里），启动器的 `OPENMPI=` 那一行把它放进 `LD_LIBRARY_PATH`。之后每个 serve 旋钮都与容器里完全一样地工作——第 2 步的那个代码块，把 `serve/serve.sh` 换成 `serve/native-flashnext.sh`——而这条路线不需要的东西是 dockerd/containerd、一个镜像、或 `serve.sh` 挂到 `/opt/r9700` 的第二个 checkout。256k 启动上的主存（四个 worker 各 12.5 GiB RSS，`Mlocked` 为 0，因为在四卡上专家住在显存里），以及两卡卸载配置要的东西（约 120 GB，其中 38.7 GiB 是 PLE 表——绝不是 docker 配额），都在 [notes/native-4xr9700.md](notes/native-4xr9700.md) 里实测过；容器层本身的代价在这里没有量过，因为这台机器上根本没有 docker 这个二进制。
+   torch 2.13.0+git733fca1 和 triton 3.8.0 随那个 wheel 一起来；索引是按 commit 的，旧钉版会过期（这个发布抓的那个截至 2026-11-02 已经 404，vLLM 0.33 把风味改名为 `rocm72`，而且没有任何 0.32 时代的钉版还在线——查了六个），所以 **venv 才是留档的正身：留着它，别指望重建**。[notes/vllm-0.33.md](notes/vllm-0.33.md) 有两次 0.33.0 门禁——容器线在 v0.4.3 移到了 `v0.33.0-rocm100` 发布镜像，而这个 venv 的配对重测欠着，不能跟着就走。上面的构建行是主机 `hipcc`、gfx1201、全部 68 个导出检查，并且以 `cp` 结尾，因为启动器加载的是 `r9700_vllm/kernels/` 下面那份拷贝。那些 wheel 链接 OpenMPI 4，而主机没有：把运行时用 `dpkg-deb -x` 解包到 `~/opt/openmpi`（不需要 root；deb 清单在说明里），启动器的 `OPENMPI=` 那一行把它放进 `LD_LIBRARY_PATH`。之后每个 serve 旋钮都与容器里完全一样地工作——第 2 步的那个代码块，把 `serve/serve.sh` 换成 `serve/native.sh`——而这条路线不需要的东西是 dockerd/containerd、一个镜像、或 `serve.sh` 挂到 `/opt/r9700` 的第二个 checkout。256k 启动上的主存（四个 worker 各 12.5 GiB RSS，`Mlocked` 为 0，因为在四卡上专家住在显存里），以及两卡卸载配置要的东西（约 120 GB，其中 38.7 GiB 是 PLE 表——绝不是 docker 配额），都在 [notes/native-4xr9700.md](notes/native-4xr9700.md) 里实测过；容器层本身的代价在这里没有量过，因为这台机器上根本没有 docker 这个二进制。
 
 1b. **在镜像里**。构建一次（官方 vLLM ROCm 10 nightly 加插件；内核在里面编译）：
    ```bash
@@ -513,15 +513,15 @@ About 页面交出的客户端配置，粘到哪里都对：每个端口应答�
    ```
    原生、无容器，而且光秃秃一条启动命令就是全部：checkpoint 来自 `~/.config/r9700-stack/native.env` 的 `MODEL=`，所以一个脚本服务这台机器当下在用的任何一个。今天又是 **Qwen3.8-Flash-Next**；2026-11-18 有一天曾是 **Nemotron-3.5-Super-VL-120B NVFP4**，现在停在 `~/.config/r9700-stack/launches-available/supervl-32k.json`。启动器里每个家族块都带着那个 checkpoint 实测过的形态（Super VL 是：`MAXLEN=32768 NSEQ=16 NBT=8192 MTP=4`，cudagraph 尺寸到 160，`nemotron_v3` 推理，`pythonic` 工具调用，以及 `--mm-processor-kwargs {}`，因为那个处理器拒绝 Qwen 的 `size` 关键字），所以什么都不必靠人记。
    ```bash
-   bash serve/native-flashnext.sh                          # native.env 的 MODEL，带上那个家族实测过的旋钮
+   bash serve/native.sh                          # native.env 的 MODEL，带上那个家族实测过的旋钮
    ```
    上下文深度是一个具名配方，因为这些深度不同的地方不止那个数字——**常驻是 32k**。`CTX=256k` 图像开着，而且违反直觉地让 KV 池*更大*（2,846,376 tokens 对 1,099,694：定容由 `NBT` 封顶，不是 `MAXLEN`）。`CTX=1m` 是 checkpoint 自己的 `max_position_embeddings`，它**自己把图像关掉**：编码器缓存预算跟着窗口走，在那个深度起来是 1,046,529 tokens，会在 init 弄死一个 worker——所以这个配方丢掉编码器、以 `NSEQ=1` 启动，池 3,482,333 tokens。两个深度都不受内存限制（冷大海捞针从 30k 到 600k 都能命中而显存平稳）；墙是时间。完整记录：[notes/nemotron-super-vl.md](notes/nemotron-super-vl.md)。未知的 `CTX` 以退出码 2 结束，而不是悄悄落到 32k。
    ```bash
-   CTX=256k bash serve/native-flashnext.sh                 # 262,144 窗口，图像开着，16 流
+   CTX=256k bash serve/native.sh                 # 262,144 窗口，图像开着，16 流
    ```
    以及 checkpoint 自己的 1,048,576——图像关闭，一次一个请求：
    ```bash
-   CTX=1m bash serve/native-flashnext.sh                   # 1,048,576：图像关，NSEQ=1
+   CTX=1m bash serve/native.sh                   # 1,048,576：图像关，NSEQ=1
    ```
    serve **一次只应答一个名字**——今天是 `Qwen3.8`，120B 持卡那天是 `SuperVL`——并且有意不设从一到另一个的别名：还在发这台机器不跑的模型名的客户端，相信自己接到的是一个它其实没接的东西，而 vLLM 的拒绝（`The model \`X\` does not exist.`，不带它服务什么的清单）是这条错觉诚实的终点。每个 bench 和工具都靠读 `/v1/models` 来问（`bench/served_model.py`），`MODEL=<name>` 是对第二个引擎做 A/B 时的覆盖；名字从不记在源文件里（`tests/test_served_names.py`）。
    ```bash
@@ -529,10 +529,10 @@ About 页面交出的客户端配置，粘到哪里都对：每个端口应答�
    ```
    那次启动——四张卡、checkpoint 完整的 256k 上下文、启动器如今默认的 fp8 主 KV、Monitor 和 About 挂在 serve 自己的端口——是常驻启动（`256k.json`，从 `262k` 改名，因为 262,144 就是 256 × 1024）；Super VL 的配置停在它旁边，所以仓库里仍然恰好只有一个常驻启动。
    ```bash
-   MODEL=$HOME/models/Nemotron-Super-VL-120B-NVFP4 bash serve/native-flashnext.sh   # 120B 回来：家族块设置它的旋钮
+   MODEL=$HOME/models/Nemotron-Super-VL-120B-NVFP4 bash serve/native.sh   # 120B 回来：家族块设置它的旋钮
    ```
    那行命令里没有的一条机器事实是绑定地址。启动器的 `HOST` 默认是 `127.0.0.1`——上游自己的默认——而这台机器的 `0.0.0.0` 来自 `native.env`，启动器把它当默认值 source（`serve/lib/localenv.sh` 是唯一 source 它的地方，五个启动器都是），并在日志里点名它。任何会改变一个数字含义的东西都不进那个文件（notes/launch-methodology.md §10）。
-   `serve/native-flashnext.sh` 是无容器的启动器（插件和 vLLM 在 venv 里，`libr9k` 用主机 `hipcc` 构建，[notes/native-4xr9700.md](notes/native-4xr9700.md)）；它接受与 `serve/serve.sh` 相同的旋钮，并且自 2026-11-03 起把 `MAXLEN` 默认成完整上下文。它过去默认 32,768，而那个默认是个坑：一个 150 秒内应答 `/health` 的启动看起来很健康，实际只服务 checkpoint 声明的一小部分（`text_config.max_position_embeddings = 262144`），而这台机器的留档账本跑到了 262,059-token 的提示、p99 是 245,792——所以现在 `setup.py` 会把运行中 serve 的 `max_model_len` 与 checkpoint 对照并说出来。
+   `serve/native.sh` 是无容器的启动器（插件和 vLLM 在 venv 里，`libr9k` 用主机 `hipcc` 构建，[notes/native-4xr9700.md](notes/native-4xr9700.md)）；它接受与 `serve/serve.sh` 相同的旋钮，并且自 2026-11-03 起把 `MAXLEN` 默认成完整上下文。它过去默认 32,768，而那个默认是个坑：一个 150 秒内应答 `/health` 的启动看起来很健康，实际只服务 checkpoint 声明的一小部分（`text_config.max_position_embeddings = 262144`），而这台机器的留档账本跑到了 262,059-token 的提示、p99 是 245,792——所以现在 `setup.py` 会把运行中 serve 的 `max_model_len` 与 checkpoint 对照并说出来。
    OpenAI 兼容 API 在 8080 端口（`PORT=`），模型名 `Qwen3.8`（DeepSeek 启动器是 `DeepSeek-V4.1`）。每个 serve 脚本都携带实测的默认值，每个旋钮旁边写着理由；`R9K_*=stock` 或 `=0` 把任何内核切回 vLLM 自己的。任何脚本上 `WEBUI=1`，或 `WEBUI=same` 把页面挂到启动自己的端口上：见上面的“观察它”。
 
 3. **检查它**（每一项证明了什么写在旁边；按这个顺序跑）：

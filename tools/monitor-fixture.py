@@ -194,7 +194,7 @@ def main(argv):
                                    "(2026-11-14T20:59:09 .. 2026-11-15T09:52:00) -- 6 read / SQC (data) / ring 24",
                            "do": "the fault follows the CARD, not the rank: swap this card with a neighbour and "
                                  "see whether the faults move with it",
-                           "session": "r9700-native-flashnext", "recipe": "native-flashnext.sh",
+                           "session": "r9700-native", "recipe": "native.sh",
                            "config": "262k", "log": "/home/jiulu/logs/setup-132052.log",
                            "sig": "illegal memory access", "age_s": 1800.0,
                            # The delivery attempt, refused. This is the branch a healthy box never shows and the

@@ -25,7 +25,7 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-LAUNCHER = HERE.parent / "serve" / "native-flashnext.sh"
+LAUNCHER = HERE.parent / "serve" / "native.sh"
 
 # The knobs that change what a measured number means. Deliberately not everything: `--host` or the model path
 # being different is an operational fact, not a measurement-config fact, and this tool should stay boring enough
@@ -402,7 +402,7 @@ def main(argv):
     url_mode = bool(url)
     cmd = production_args()
     if not cmd:
-        print("could not get the launch line from serve/native-flashnext.sh (DRY run failed)", file=sys.stderr)
+        print("could not get the launch line from serve/native.sh (DRY run failed)", file=sys.stderr)
         return 2
     try:
         if url:
@@ -501,9 +501,9 @@ def main(argv):
             print("\n  and the LAUNCH FLAGS ARE UNPROVABLE: the payload carries no argv, so an in-process page "
                   "older than the flag comparison is answering -- restart the serve to make that claim provable")
         print(f"\nrestore with:")
-        print(f"  STOP=1 bash serve/native-flashnext.sh")
-        print(f"  tmux new-session -d -s r9700-native-flashnext 'WEBUI=same LOG=<the launch's log> "
-              f"bash $PWD/serve/native-flashnext.sh 2>&1 | tee -a <log>'")
+        print(f"  STOP=1 bash serve/native.sh")
+        print(f"  tmux new-session -d -s r9700-native 'WEBUI=same LOG=<the launch's log> "
+              f"bash $PWD/serve/native.sh 2>&1 | tee -a <log>'")
         print(f"the live box was started as: {st.get('launch')}")
     if not url_mode:
         # "no socket of ours is exposed" is a claim about measurements that were never taken. Same lesson as the

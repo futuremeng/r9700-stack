@@ -105,7 +105,7 @@ ARGS=()
 # would congratulate a process that never bound (the exact mistake serve/embed.sh learned on 2026-11-15).
 if ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":$GATEWAY_PORT\$"; then
   echo "something already listens on :$GATEWAY_PORT -- the engine cannot be moved off it by this script."
-  echo "  stop the launch (STOP=1 bash serve/native-flashnext.sh), then start this, then relaunch the engine"
+  echo "  stop the launch (STOP=1 bash serve/native.sh), then start this, then relaunch the engine"
   echo "  on ENGINE_PORT=$ENGINE_PORT."
   exit 1
 fi

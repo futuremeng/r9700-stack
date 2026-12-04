@@ -62,7 +62,7 @@ lead with. None of the three crosses.</sub>
 </p>
 
 <p align="center"><b>Bring a box up, or check one that already runs this repo:</b><br>
-<code>./setup.sh --yes --launch native-flashnext.sh --webui same</code><br>
+<code>./setup.sh --yes --launch native.sh --webui same</code><br>
 <sub>It reports the cards with their 32 GB BAR0 actually placed, <code>/dev/kfd</code>, the kernel cmdline,
 memlock, docker or the native path, every checkpoint, then builds and starts. Nothing here fetches a wheel or a
 checkpoint, and a launch that is already running is left alone. Both paths, image included:
@@ -490,7 +490,7 @@ MODEL=/models/GLM-5.3-Flash-NVFP4-RedHat GPUS=0,1,2,3,4,5,6,7 TP=8 OFFLOAD_GB=0 
   'SPEC_EXTRA="use_local_argmax_reduction": true' 'R9K_FP8_LINEARS=self_attn\.(in_proj_qkvbfg_a|o_proj|f_b_proj|g_b_proj)$' \
   bash serve/serve.sh                                               # GLM-5.3-Flash, eight cards (notes/glm53.md)
 bash serve/ds41-exl3.sh                                            # DeepSeek-V4.1-Flash EXL3, eight cards (notes/exl3-plan.md)
-bash serve/native-flashnext.sh                                     # this box, no docker: the checkpoint native.env names
+bash serve/native.sh                                     # this box, no docker: the checkpoint native.env names
 ```
 
 An OpenAI-compatible API answers on port 8080 (`PORT=`), model name `Qwen3.8` (`DeepSeek-V4.1` for the DeepSeek
@@ -629,7 +629,7 @@ never contacted; `GATEWAY_ADMIN=1` forwards them to a loopback peer. And `GATEWA
 path** — open: `/health`, `/metrics`, the Monitor and its data endpoints; keyed: everything that reaches a model,
 plus `/api/notify` — asked of remote peers, since a local process already reaches `127.0.0.1:8180` anyway. It ships
 **observing** like the gate does: it counts and names at `/api/gate` what a key would have refused, and
-`GATEWAY_KEY_ENFORCE=1` is the separate switch. `serve/native-flashnext.sh` refuses to bind the engine to a routable
+`GATEWAY_KEY_ENFORCE=1` is the separate switch. `serve/native.sh` refuses to bind the engine to a routable
 address at all (`ALLOW_LAN_ENGINE=1` says otherwise out loud), and `tools/recipe-check.py` reports which of our
 sockets face the LAN rather than trusting the machine-local file that used to say `HOST=0.0.0.0`.
 
@@ -879,7 +879,7 @@ Requirements: 2x, 4x or 8x Radeon AI PRO R9700, ROCm 10 on the host, the model w
 `GLM-5.3-Flash-NVFP4-RedHat` for eight cards; for DeepSeek-V4.1-Flash a directory composed of the EXL3 pack's shards and
 config plus the base checkpoint's two Engram shards and tokenizer — `serve/ds41-exl3.sh`'s header has the recipe — and
 about 200 GB of host RAM for the Engram tables). Two ways to run it: in the image (docker), or with **no docker at
-all** (a venv plus a `libr9k.so` built on the host, `serve/native-flashnext.sh`), which is what the box behind
+all** (a venv plus a `libr9k.so` built on the host, `serve/native.sh`), which is what the box behind
 these numbers runs.
 
 0. **Set the box up, or check one that already runs this repo**: `./setup.sh` (bootstrap: it finds a Python 3.10+
@@ -892,7 +892,7 @@ these numbers runs.
    ./setup.sh --check                          # report only, changes nothing
    ```
    ```bash
-   ./setup.sh --yes --launch native-flashnext.sh --webui same   # check, then start the native launch
+   ./setup.sh --yes --launch native.sh --webui same   # check, then start the native launch
    ```
    ```bash
    ./setup.sh --docker --launch 27b            # the container path: asked for, default no
@@ -923,7 +923,7 @@ these numbers runs.
    with the container path off, the image is not inspected or built, the second checkout `serve.sh` mounts is not cloned,
    the container recipes are labelled in the launch list rather than offered, and a checkpoint only they want is a note
    instead of a warning. What it checks natively instead: the venv importing vLLM/torch/hip under the same
-   `LD_LIBRARY_PATH` `serve/native-flashnext.sh` sets (the ROCm wheels need a locally unpacked OpenMPI runtime, no root),
+   `LD_LIBRARY_PATH` `serve/native.sh` sets (the ROCm wheels need a locally unpacked OpenMPI runtime, no root),
    and the host-built `libr9k.so` **as freshness, not existence** — its hash, whether the copy `kernels/build.sh` wrote
    and the copy the launcher loads through `R9K_LIB` agree, and whether either is older than the newest `.hip` it came
    from (step 1a's build line ends in a `cp` for that reason). What it does with a launch: starts it inside `tmux` (it has
@@ -981,7 +981,7 @@ these numbers runs.
    `r9700_vllm/kernels/`. Those wheels link OpenMPI 4, which the host does not have: unpack the runtime with `dpkg-deb -x`
    under `~/opt/openmpi` (no root; the deb list is in the note) and the launcher's `OPENMPI=` line puts it on
    `LD_LIBRARY_PATH`. Every serve knob then works exactly as in the container — step 2's block with
-   `serve/native-flashnext.sh` in place of `serve/serve.sh` — and what this path does not need is dockerd/containerd, an
+   `serve/native.sh` in place of `serve/serve.sh` — and what this path does not need is dockerd/containerd, an
    image, or the second checkout `serve.sh` mounts at `/opt/r9700`. Host RAM on the 256k launch (four workers at 12.5 GiB
    RSS each, `Mlocked` 0, because on four cards the experts live in VRAM), and what the two-card offload configuration
    wants instead (about 120 GB, 38.7 GiB of it the PLE table — never a docker allowance), are both measured in
@@ -1026,7 +1026,7 @@ these numbers runs.
    `nemotron_v3` reasoning, `pythonic` tool calls, and `--mm-processor-kwargs {}` because that processor refuses Qwen's
    `size` kwarg), so nothing has to be remembered by hand.
    ```bash
-   bash serve/native-flashnext.sh                          # native.env's MODEL, with that family's measured knobs
+   bash serve/native.sh                          # native.env's MODEL, with that family's measured knobs
    ```
    Context depth is a named profile, because the depths differ in more than the number — **32k standing**. `CTX=256k`
    keeps images on and, counter-intuitively, makes the KV pool *bigger* (2,846,376 tokens against 1,099,694: sizing is
@@ -1037,11 +1037,11 @@ these numbers runs.
    [notes/nemotron-super-vl.md](notes/nemotron-super-vl.md). An unknown `CTX` exits 2 rather than quietly falling through
    to 32k.
    ```bash
-   CTX=256k bash serve/native-flashnext.sh                 # 262,144 window, images on, 16 streams
+   CTX=256k bash serve/native.sh                 # 262,144 window, images on, 16 streams
    ```
    And the checkpoint's own 1,048,576 - images off, one request at a time:
    ```bash
-   CTX=1m bash serve/native-flashnext.sh                   # 1,048,576: images off, NSEQ=1
+   CTX=1m bash serve/native.sh                   # 1,048,576: images off, NSEQ=1
    ```
    The serve answers **one name at a time** — `Qwen3.8` today, `SuperVL` for the day the 120B held the cards — and
    there is deliberately no alias from one to the other: a client still sending a name for a model this box does not
@@ -1056,14 +1056,14 @@ these numbers runs.
    About on the serve's own port — is the standing one (`256k.json`, renamed from `262k` because 262,144 is 256 × 1024);
    the Super VL config sits parked beside it, so the store still holds exactly one standing launch.
    ```bash
-   MODEL=$HOME/models/Nemotron-Super-VL-120B-NVFP4 bash serve/native-flashnext.sh   # the 120B back: family block sets its knobs
+   MODEL=$HOME/models/Nemotron-Super-VL-120B-NVFP4 bash serve/native.sh   # the 120B back: family block sets its knobs
    ```
    One box fact is not in that line: the bind address. The launcher's `HOST` default is `127.0.0.1` — upstream's own — and
    this machine's `0.0.0.0` comes from `native.env`, which the launcher sources as a default (`serve/lib/localenv.sh` is
    the one place that sources it, for all five launchers) and names in the log. Nothing that changes what a number means
    goes in that file (notes/launch-methodology.md §10).
    file.
-   `serve/native-flashnext.sh` is the container-free launcher (plugin and vLLM in a venv, `libr9k` built with the host
+   `serve/native.sh` is the container-free launcher (plugin and vLLM in a venv, `libr9k` built with the host
    `hipcc`, [notes/native-4xr9700.md](notes/native-4xr9700.md)); it takes the same knobs as `serve/serve.sh` and, since
    2026-11-03, defaults `MAXLEN` to the full context. It used to default to 32,768, and that default was a trap: a launch
    answering `/health` in 150 s looked healthy while serving a fraction of what the checkpoint declares

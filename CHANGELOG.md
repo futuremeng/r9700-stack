@@ -1,5 +1,32 @@
 # Changelog
 
+## The native launcher is `serve/native.sh` now -- the name that said "flashnext" was a wrong claim at the entry point
+
+`setup.py:recipes()` builds the `--launch` list by **globbing `serve/*.sh` and printing each file's name plus its own head
+line as the claim**. So the entry point was offering `native-flashnext.sh` for a launch that brings up **Qwen4-35B-A3B**, on a
+script that also knows the `qwen4moe` and `nemotronh` packs (it picks the family from the pack's sidecar, not from its own
+name). That is not cosmetics: whoever picks a launch is reading a claim.
+
+So `git mv serve/native-flashnext.sh serve/native.sh`, with the header rewritten to say what it actually is (the native path
+-- stock vLLM wheels in a venv plus the plugin, no container, no root; today Qwen4-35B-A3B at 256k with graphs). Two things
+keep history runnable, because this repo's notes and changelogs are meant to be executable, not just preserved:
+
+* `serve/native-flashnext.sh` survives as a **compat shim**: it says so on stderr and `exec`s the real launcher with the same
+  arguments and environment, so `STOP=1 bash serve/native-flashnext.sh` and every `MODEL=... bash serve/native-flashnext.sh`
+  ever written still works. It is in `recipes()`' skip list, so the launch list shows one honest name instead of the same
+  engine twice under two claims.
+* `COMPAT_RECIPE` + `recipe_resolves()` map the old name (and the short form), so a **stored configuration**, `.r9700-state
+  /launch.json`, or a command copied out of a note resolves instead of dying with `no serve/...`.
+
+What was deliberately **not** rewritten: the 43 CHANGELOG and 24 PROGRESS lines, the measured-attribution lines in
+`notes/*.md`, and the `.r9700-state` alert/fault logs. Those records carry the name they were written under; the shim is what
+keeps them live.
+
+Pinned by tests: the list contains `native.sh` and not `native-flashnext.sh`; `recipe_resolves` maps the old and short forms;
+and a DRY run through the old path prints the notice and produces an **identical launch line** to `native.sh` for the same pack
+and knobs. The rename also caught a silent one: `tests/test_served_names.py` reads the launcher **by path**, so it read the
+shim and went red three ways at once -- a guard that had been asserting against the real file for months.
+
 ## The TP2 x DP2 arm is wired, and the pre-flight that comes with it refuses the boot this box cannot afford (new `DP` env, `tools/plebudget-check.py`, `tests/test_plebudget.py`)
 
 Gate G14 pointed at one experiment: this checkpoint has two KV heads, so on TP4 a rank holds at most one of them (5,120

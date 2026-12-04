@@ -185,6 +185,19 @@ def state_write(name, data):
 # re-asks and writes a new file when the answers differ. It lives next to native.env for the same reason that
 # file does: it is a fact about this box and this operator, not about the repository.
 CONF = Path(os.environ.get("R9K_CONF_DIR", Path.home() / ".config" / "r9700-stack" / "launches"))
+
+# serve/native.sh was called serve/native-flashnext.sh until 2026-12-04. The old path still runs (an executable compat
+# shim execs the real launcher), but it is not a recipe: recipes() skips it so `--launch` offers one honest name.
+# Anything that already stores the old name -- a saved configuration, `.r9700-state/launch.json`, an operator typing the
+# command a note told them -- resolves through this map rather than failing with "no serve/...".
+COMPAT_RECIPE = {"native-flashnext.sh": "native.sh"}
+
+
+def recipe_resolves(name):
+    """The recipe a stored or typed name means, after the compat map and the short form `--launch native`."""
+    if not name:
+        return name
+    return COMPAT_RECIPE.get(name, name if name.endswith(".sh") else COMPAT_RECIPE.get(name + ".sh", name + ".sh"))
 # The keys that make a configuration. Everything else in the file (its name, a note, when it was saved or last
 # used) is metadata and is deliberately NOT in the fingerprint: renaming or annotating must not fork a config.
 CONF_KEYS = ("recipe", "docker", "webui", "tmux", "env", "rest")
@@ -216,7 +229,7 @@ def conf_fingerprint(d):
 
 def conf_auto_name(d):
     """A name for a shape nobody named: the recipe plus the knobs that are the reason it is a new shape. The
-    store is meant to be READ, so `native-flashnext-262144` and not `native-flashnext-3f9a1c2b04`."""
+    store is meant to be READ, so `native-262144` and not `native-3f9a1c2b04`."""
     env = [str(v) for k, v in sorted((d.get("env") or {}).items())]
     base = (d.get("recipe") or "launch")[:-3] if (d.get("recipe") or "").endswith(".sh") else (d.get("recipe") or "launch")
     tail = "-".join(re.sub(r"[^A-Za-z0-9.]", "", x) for x in env[:3])
@@ -260,7 +273,7 @@ def conf_apply(cfg, name, d):
     default for a bare ./setup.sh, and a flag typed this run still beats it for that run (it does not rewrite
     the file -- that is --config / --save-config, so an experiment cannot quietly become the box's config)."""
     if not cfg.explicit.get("launch"):
-        cfg.launch = d.get("recipe") or cfg.launch
+        cfg.launch = COMPAT_RECIPE.get(d.get("recipe") or "", d.get("recipe")) or cfg.launch
     if not cfg.explicit.get("docker"):
         cfg.docker = d.get("docker") or cfg.docker
     if not cfg.explicit.get("webui"):
@@ -583,7 +596,7 @@ def container_recipe(name):
 
 def left_vllm():
     """How many vLLM processes hold the GPUs. SIGTERM does not stop the ranks, so a launch can be dead while
-    27-31 GiB a card stays allocated (serve/native-flashnext.sh's own pre-flight, measured 2026-10-31).
+    27-31 GiB a card stays allocated (serve/native.sh's own pre-flight, measured 2026-10-31).
     pgrep -c prints 0 and exits 1 when there are none, so the number is what is parsed, not the return code."""
     txt = out(["pgrep", "-cf", "VLLM[::]"])[1].strip()
     return int(txt) if txt.isdigit() else 0
@@ -1465,10 +1478,14 @@ def recipes():
     out_ = []
     for p in sorted((ROOT / "serve").glob("*.sh")):
         if p.name in ("serve.sh", "webui.sh", "webmeta.sh", "deploy.sh", "embed.sh", "embed-watch.sh",
-                      "gateway.sh", "sidecars.sh", "percept.sh", "percept-watch.sh"):
+                      "gateway.sh", "sidecars.sh", "percept.sh", "percept-watch.sh", "native-flashnext.sh"):
             # gateway.sh starts no vLLM and owns no GPU: it is a front door, not a launch
             # embed.sh is not an engine recipe: it starts no vLLM and owns no GPU, so it is offered by its own
             # flag (--embedding) and its own step, not in the launch list a GPU launch is picked from.
+            # native-flashnext.sh is the compat shim for serve/native.sh (the name said Flash-Next; the script serves
+            # the Qwen4-35B-A3B and NemotronH packs too). Listing it would offer the same launch twice under two
+            # claims, one of them stale -- so the launch list says `native.sh`, and old names resolve via
+            # COMPAT_RECIPE below.
             continue
         head = ""
         for line in p.read_text(errors="replace").splitlines()[1:6]:
@@ -1499,7 +1516,7 @@ def launch_model_names(text):
     its MODEL=/DRAFT=/DRAFTER= lines resolve to (exported environment first, then the machine-local file, then
     the script's own default -- launcher_var's order).
 
-    Why both halves: serve/27b.sh writes MODEL=/models/... (the regex sees it), serve/native-flashnext.sh
+    Why both halves: serve/27b.sh writes MODEL=/models/... (the regex sees it), serve/native.sh
     writes MODEL=${MODEL:-$HOME/models/...} (only launcher_var sees that, and an operator's MODEL= outranks
     the default the way the shell ranks it). A name only ANOTHER recipe's script mentions is not this
     launch's business -- that is what made setup step 5 demand checkpoints the selected launch never
@@ -1694,7 +1711,7 @@ def host(cfg):
         + ("" if hard == resource.RLIM_INFINITY else
            " -- pinned host memory wants unlimited (notes/tcclaviger-fork-analysis.md); serve.sh passes "
            "--ulimit memlock=-1 into the container, so a finite cap here only bites the native path "
-           "(serve/native-flashnext.sh) and host-side pinning"))
+           "(serve/native.sh) and host-side pinning"))
     note(f"this box's cap is where PROGRESS.md's '11.7 GiB per process' comes from: offloading 34 GB/rank "
          f"of experts is a container --ulimit and vm.nr_hugepages question, not a ulimit question")
     dead_core()
@@ -1716,7 +1733,7 @@ def want_docker(cfg, have_docker):
                            "is the only one this box has")
         return True, "asked for with --docker"
     if not have_docker:
-        return False, ("no docker on PATH: this box is a native-path box (serve/native-flashnext.sh runs vLLM "
+        return False, ("no docker on PATH: this box is a native-path box (serve/native.sh runs vLLM "
                        "out of a venv instead of the pinned image)")
     return (ask_no(cfg, "deploy with docker (the pinned stock-vLLM image; serve/serve.sh and the container "
                         "recipes)?"),
@@ -1731,7 +1748,7 @@ def deployment(cfg):
     want, why = want_docker(cfg, bool(shutil_which("docker")))
     if not want:
         note(why)
-        note("native path: serve/native-flashnext.sh (stock vLLM wheels in a venv plus a host-built "
+        note("native path: serve/native.sh (stock vLLM wheels in a venv plus a host-built "
              "libr9k.so). --docker turns the container path on, --no-docker keeps it off without asking")
         native(cfg)
         return "native"
@@ -1801,7 +1818,7 @@ def venv_patches(vdir):
 
 
 def native(cfg):
-    """The no-docker, no-root path: serve/native-flashnext.sh. Its wheels are ~20 GB, so they are reported,
+    """The no-docker, no-root path: serve/native.sh. Its wheels are ~20 GB, so they are reported,
     never fetched here."""
     venv = NATIVE_VENV
     py = venv / "bin" / "python3"
@@ -1818,7 +1835,7 @@ def native(cfg):
              "build matters -- the box's own is what notes/native-4xr9700.md measures)")
         return
     # the ROCm vLLM wheels link OpenMPI, which this box has unpacked locally, not system-wide: exactly what
-    # serve/native-flashnext.sh's OPENMPI= line puts on LD_LIBRARY_PATH, so check the import the same way
+    # serve/native.sh's OPENMPI= line puts on LD_LIBRARY_PATH, so check the import the same way
     mpi = Path(os.environ.get("OPENMPI", Path.home() / "opt" / "openmpi" / "usr" / "lib" / "x86_64-linux-gnu"))
     env = dict(os.environ)
     if mpi.exists():
@@ -1826,7 +1843,7 @@ def native(cfg):
         ok(f"OpenMPI runtime for the vLLM wheels: {mpi}")
     else:
         warn(f"no OpenMPI runtime at {mpi}: the ROCm vLLM wheels cannot load (libmpi_cxx.so.40)",
-             "unpack the runtime locally (no root): serve/native-flashnext.sh's OPENMPI= points at it")
+             "unpack the runtime locally (no root): serve/native.sh's OPENMPI= points at it")
     rc, txt = out([str(py), "-c", "import vllm, torch; print(vllm.__version__, torch.__version__, "
                                    "torch.version.hip)"], timeout=240, env=env)
     if rc == 0:
@@ -1834,7 +1851,7 @@ def native(cfg):
     else:
         tail = [ln for ln in txt.splitlines() if ln.startswith(("OSError", "ImportError", "ModuleNotFoundError"))]
         bad(f"native venv cannot import vllm: {(tail or txt.splitlines())[-1]}",
-            "the LD_LIBRARY_PATH and OPENMPI= lines of serve/native-flashnext.sh are the answer for "
+            "the LD_LIBRARY_PATH and OPENMPI= lines of serve/native.sh are the answer for "
             "libmpi/libhipblas errors; a GPU is not needed for this import")
     # the venv's patch state, reported like a version number: a patched wheel and a stock one are different
     # artifacts, and the difference only bites at 05:00 when a fault is being attributed to something
@@ -1888,7 +1905,7 @@ def libr9k(cfg):
             rec[key] = {"path": str(p), "sha": sha256(p), "size": p.stat().st_size,
                         "mtime": int(p.stat().st_mtime)}
     if not load.exists():
-        warn(f"{load} missing -- serve/native-flashnext.sh refuses without it",
+        warn(f"{load} missing -- serve/native.sh refuses without it",
              "cd kernels && HIPCFLAGS=-I$HOME/opt/rocm-dev/opt/rocm/core-10.1/include ./build.sh && "
              "cp libr9k.so ../r9700_vllm/kernels/ ($HOME/opt/rocm-dev is where this box's hipcc headers live)")
         return rec
@@ -1949,7 +1966,7 @@ def image(cfg, have="docker"):
         ok(f"libr9k.so in the build repo: {so} ({so.stat().st_size // 1024} KiB)")
     else:
         note("libr9k.so not built yet: serve.sh does it inside the image on the first launch "
-             "(cd kernels && ./build.sh); the native path needs hipcc (see serve/native-flashnext.sh)")
+             "(cd kernels && ./build.sh); the native path needs hipcc (see serve/native.sh)")
 
 
 def buildrepo(cfg, have="docker"):
@@ -2256,8 +2273,8 @@ def corpse_session(sess, left, rec):
 
     start_tmux makes the session the liveness probe, and it is a good probe while anything is running -- but
     neither a crash nor STOP closes it, and that turns the next launch away. Measured 2026-11-15: the launch
-    faulted at 06:28, `STOP=1` cleared its ranks, and at 06:45 `setup.py --launch native-flashnext.sh` still
-    refused with "a tmux session named r9700-native-flashnext is already up" -- a session holding nothing, 17
+    faulted at 06:28, `STOP=1` cleared its ranks, and at 06:45 `setup.py --launch native.sh` still
+    refused with "a tmux session named r9700-native is already up" -- a session holding nothing, 17
     minutes after the engine stopped, was keeping the box down.
 
     Refusing stays the default: a session with ranks in it, or one the record does not vouch for, or one whose
@@ -2391,13 +2408,17 @@ def launch(cfg, have="docker"):
         # because further down the name becomes a path (serve/<pick>) and a missing ".sh" used to arrive as a
         # FileNotFoundError traceback out of pathlib -- after the line saying what it was about to run (2026-11-08).
         names = [n for n, _ in rs]
+        compat = recipe_resolves(pick) if not pick.endswith(".sh") else COMPAT_RECIPE.get(pick, pick)
+        if compat != pick and compat in names:
+            note(f"serve/{pick} is a compat shim for serve/{compat} -- running {compat}")
+            pick = compat
         if pick.endswith(".sh") and pick in names:
             pass
         elif pick + ".sh" in names:
             pick += ".sh"
         else:
             bad(f"no serve/{pick}", "--launch takes a name from the list above, e.g. --launch "
-                + (names[0] if names else "native-flashnext.sh"))
+                + (names[0] if names else "native.sh"))
             return
         cfg.launch = pick
     if pick is None:
@@ -2416,7 +2437,7 @@ def launch(cfg, have="docker"):
         return
     if container_recipe(pick) and have != "docker":
         bad(f"serve/{pick} runs through serve.sh, and this run takes the native path",
-            "./setup.sh --docker --launch " + pick + "   (or run a native recipe: serve/native-flashnext.sh)")
+            "./setup.sh --docker --launch " + pick + "   (or run a native recipe: serve/native.sh)")
         return
     env = dict(os.environ, WEBUI=WEBUI_ENV[cfg.webui])
     # the port THIS launcher will bind, not the one setup.py's environment happens to carry -- see launcher_var
@@ -2529,7 +2550,7 @@ def launch(cfg, have="docker"):
                      "with it: the record, not a page, is what outlives the death. A sidecar "
                      "(./setup.sh --webui side, or bash serve/webui.sh against a dead launch) is what reports "
                      "it live (notes/webui.md)")
-        # The front door, if this box asked for one. serve/native-flashnext.sh ends in `exec vllm serve`, so the
+        # The front door, if this box asked for one. serve/native.sh ends in `exec vllm serve`, so the
         # launcher cannot start anything after itself; setup.py is the thing that waits for /health, so it is the
         # thing that brings the gateway up. Without this the box comes back from a reboot with a working engine
         # on loopback and a dead LAN port -- the one place clients actually knock.
@@ -2550,7 +2571,7 @@ def launch(cfg, have="docker"):
                  f"{Path.home() / '.config/r9700-stack/native.env'}) and the door comes up here -- "
                  "serve/lib/ports.sh is the map, and it refuses a door that would stand on the engine's port")
         # ------------------------------ the CPU sidecar group: DEFAULT, and every guard printed ---------
-        # Why setup.py and not the launcher: serve/native-flashnext.sh ends in `exec vllm serve`, so nothing it
+        # Why setup.py and not the launcher: serve/native.sh ends in `exec vllm serve`, so nothing it
         # starts can come after the engine reaches serving -- and serve/cpu-sidecars.md's ordering rule says a
         # sidecar pulled up during the load window pays for that window. setup.py is the half that waits for
         # /health, so setup.py is the half that brings the group up. --no-sidecars declines it; the group's own

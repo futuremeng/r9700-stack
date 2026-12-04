@@ -437,6 +437,20 @@ Why it matters to us, in order of how actionable it is:
    notes keep; they publish it as an acceptance condition rather than a debug afterthought. We should do the same in the G9
    run sheet.
 
+## What to call the launcher now (2026-12-04): `serve/native.sh`
+
+Everything earlier in this note says `serve/native-flashnext.sh`, and those lines stay as written -- the path still runs, as a
+compat shim that says so and execs the real launcher. The name changed because `setup.py:recipes()` globs `serve/*.sh` and
+prints the file name as the claim in the `--launch` list, so the box was offering a "flashnext" recipe that brings up this
+checkpoint.
+
+```bash
+./setup.sh --launch native                 # the daily path: it records the recipe, ports and knobs it applied
+MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k bash serve/native.sh     # hand-launched, production shape
+STOP=1 bash serve/native.sh                # stop (the old path does this too)
+MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k TP=2 DP=2 bash serve/native.sh   # the gate G14 arm
+```
+
 ## Decisions (do not re-litigate)
 
 1. 4 cards, one engine, one served name `Qwen4-35B-A3B`, no aliases (repo policy; bench reads `/v1/models`

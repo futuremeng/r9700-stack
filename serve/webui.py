@@ -1968,7 +1968,7 @@ def launch_hint(meta):
     # fact about the box, not about the launch, and it comes from the machine-local env the launcher sources
     # (~/.config/r9700-stack/native.env). A page that outlives the box must not hand out a hard-coded address as
     # if it were the recipe.
-    return " ".join(parts + ["WEBUI=same", "bash", "serve/native-flashnext.sh"]) or None
+    return " ".join(parts + ["WEBUI=same", "bash", "serve/native.sh"]) or None
 
 
 def boot_ids(limit=12):
