@@ -297,6 +297,63 @@ MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k PREFIX_CACHE=0 bash serve/nat
 with `np.load(io.BytesIO(base64.b64decode(s)))` and diff runs elementwise. That is how the top-k flip was seen;
 nobody should try to read the payload as text (the first attempt diffed base64 characters and produced nonsense).
 
+## Cross-engine calibration: the same checkpoint on Strata (checked 2026-12-04, and it corrected one of our own claims)
+
+Someone ran Qwen4-35B-A3B to 288.8-319.6 tok/s decode on ONE RTX 3090 at 256K with MTP and vision loaded. I checked
+the source rather than taking the number: `Niko1221/Strata` (50,635 stars, MIT) PR **#7774** -- open, +5,505/-110,
+head `saatvik-viniak/Strata:qwen4-35b-a3b` -- carries a 327-line `docs/QWEN4_35B.md` bring-up with `results.json`
+receipts (3x V100-16GB), and the 3090 claims live in the fork `alesha-pro/Strata` branch `qwen4-opt` (86 stars;
+branch head commit "docs: update README for qwen4-opt (319.6 tok/s on 1x RTX 3090)"). The user's patch list appears
+there word for word: `route_and_plan_256x8` (fusing the **256x8** top-k router with the resident-expert planner,
+because upstream's fast path only handled **512x10** = Flash-Next), `STRATA_QFUSE/Q8_INPLACE/SMALL_UNR/Q8_SM60_BPS`,
+`lfuse_on`, GDN `gdn_ab_body`, `native_bf16` GEMV. What I did NOT verify: their kernel-level speedups.
+
+Architecture facts worth having in our ledger, independently confirmed and matching our pack's own
+`config.json` (`full_attention_interval: 4` over 40 layers, `num_experts: 256`, `num_experts_per_tok: 8`,
+`head_dim: 256`, `indexer_n_heads: 4`, `mtp_num_hidden_layers: 1`): **40 trunk layers = 30 GDN + 10 full-attention
+(QSA)**, 256 experts top-8 = 10,240 experts, ff 512, HC rank 256, 1M context. And `block_count 41` = 40 trunk +
+`blk.40` MTP using `nextn.hc_head_down/up/norm` -- NOT Flash-Next's `fc_*` layout, which is why their runtime
+refused the published MTP sidecar. Same class of failure as our `w2_weight_packed` one: **the published pack's
+layout vs what the engine expects**, and their fix is a re-pack tool (`mtp_qwen4_rt.py`, +203) rather than
+turning the drafter off. Worth remembering when we decide the MTP question again.
+
+Per-card decode, their receipts against ours (not the same quant, not the same engine -- that is the point):
+
+| setup | per-card aggregate | per stream |
+|---|---|---|
+| 1x3090, UD-IQ4_XS (~4.25 bpw), 256K int8 KV, `--spec 4 --spec-min-p 0.35` | 224-250 @c=8, 145-181 @c=4 | 62-75 @c=4, 35-58 @c=8 |
+| 1xV100-16GB, q4_lite | 77.8 chat decode; 4K prompt 2,498 tok/s; 16K prompt 2,606 | -- |
+| 3xV100, **8 slots x 1M** | 200.2 aggregate, KV in 1.29 GiB pinned RAM per slot (`--kv int8 --kv-resident 20480`) | -- |
+| **our 4xR9700, FP8, 256K graphs** | **~209 a card** (MTP=0, 830-837 @16) / ~312 (MTP=1, 1,243-1,251) | 51.9-52.4 / 80.3-81.2 |
+
+So per card we are in the **same band as a 3090 running 4-bit** (209 vs 224-250 at 8 streams), not 2x behind; the
+headline 288-320 is their best case (4-bit weights, 4 draft tokens, one stream). What they have that we do not,
+in the order I would chase it:
+
+1. **4-bit experts.** Decode on a 3B-active MoE is expert-weight bandwidth, and IQ4_XS moves ~4.25 bits where we
+   move 8. On gfx1201 the named paths are vllm#66130 (FlyDSL MXFP4 linear for gfx1200/1201, needs FlyDSL >= 0.4.0)
+   and AITER's fused_moe MXFP4 work (aiter#7558) -- neither is installed on this box.
+2. **A 4-bit PLE/Engram table.** Theirs is `per_layer_token_embd.weight` at IQ4_NL = **11.5 GB**, kept in shard 2
+   and read from RAM (`--ple-gguf`, `--ple-io ram`) -- the same table we carry at **19.08 GiB in fp8**, pinned.
+   Our host RAM is the tightest resource this box has shown (75.5 GiB used with graphs ON), so 7-8 GiB of host
+   headroom is worth having; `ENGRAM_THP=1` is the poor-man's version of the same worry.
+3. **KV in pinned host with a resident prefix.** `--kv-resident 20480` with 1.29 GiB pinned per 1M-slot is how
+   8 slots x 1M fit in 48 GiB of V100. That is the shape our `CTX=1m` profile should be compared against (the
+   upstream work in this direction is vllm#54327, bounded capacity + LRU eviction for the filesystem tier).
+4. **Confidence-gated speculation** (`--spec 4 --spec-min-p 0.35`). The pinned wheel has no min-p for MTP, but it
+   does have `suffix_decoding_min_token_prob` (default 0.1) with the `suffix` and `dspark` methods, and
+   `index_share_for_mtp_iteration` -- "do MTP iterations reuse the first step's sparse indices?" -- which is the
+   exact lever vllm#55357's index-sharing theory points at, and it only becomes testable at MTP>=2.
+5. **Vision encoder on CPU (0 MiB VRAM)**, while our G7 (vision kwargs) is still open. Freeing the encoder is KV
+   headroom at long context.
+
+**The correction:** our launcher said "never raise MTP above 1: the pack ships one mtp layer, there is no second
+draft depth to ask for". That is wrong -- the engine runs the same MTP layer `num_speculative_tokens` times (its
+own warning: "running multiple times of forward on same MTP layer, which may result in lower acceptance rate";
+step3p5/inkling are exempt), and Strata drives this exact checkpoint at `--spec 4` from one MTP block. MTP=2/3 are
+legal arms; and `MTP=2 SPEC_EXTRA='"index_share_for_mtp_iteration": false'` is now the arm that tests the
+index-sharing theory behind G11's spec-decode divergence.
+
 ## Decisions (do not re-litigate)
 
 1. 4 cards, one engine, one served name `Qwen4-35B-A3B`, no aliases (repo policy; bench reads `/v1/models`

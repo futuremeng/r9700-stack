@@ -133,7 +133,14 @@ if [ "$FAM" = qwen4moe ]; then
   # The residual 4/48 at MTP=0 is NOT the drafter: booted with ROUTED=1, one probe repeated 6x came back with
   # TWO distinct expert routings and exactly two first-token logprob values, while the other five probes were
   # 1/1 -- the MoE top-k is flipping at near-ties. Still open (gate G11).
-  # Never raise this above 1: the pack ships one mtp layer, there is no second draft depth to ask for.
+  # Depth: the pack ships ONE mtp layer, but that does NOT cap the draft depth -- the engine runs the same layer
+  # num_speculative_tokens times (its own warning: "running multiple times of forward on same MTP layer, which may
+  # result in lower acceptance rate"; the exemption list is step3p5/inkling). Corrected 2026-12-04 after reading
+  # Strata's Qwen4-35B-A3B bring-up (Niko1221/Strata#7774 and the qwen4-opt branch), which drives THIS model with
+  # `--spec 4` off a single MTP block. So MTP=2/3 are legal arms to explore, not forbidden ones -- and with MTP>=2 a
+  # QSA-specific knob becomes reachable: --speculative-config's index_share_for_mtp_iteration ("do MTP iterations
+  # reuse the first step's sparse indices?"), which is the exact lever upstream's MTP+PLE/QSA index reports
+  # (vllm#55357) point at. Ask for it with MTP=2 SPEC_EXTRA='"index_share_for_mtp_iteration": false'.
   : ${MTP:=0}
 fi
 VENV=${VENV:-$HOME/venv-r9700}
