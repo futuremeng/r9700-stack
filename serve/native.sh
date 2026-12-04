@@ -691,11 +691,14 @@ else
 fi
 [ "${OFFLOAD_GB:-0}" != 0 ] && ARGS+=(--cpu-offload-gb "$OFFLOAD_GB" --cpu-offload-params experts)
 [ -n "${KVDTYPE:-}" ] && ARGS+=(--kv-cache-dtype "$KVDTYPE")
-# Gate G19, opened 2026-12-04 by Radiance's dual-R9700 receipts (notes/qwen4-35b-a3b.md). This wheel resolves
-# mamba_ssm_cache_dtype=auto to the MODEL dtype (mamba_utils.py:104-110 -- the fp32 default belongs to kda_state_dtype,
-# a different calculator), so our 30 GDN layers accumulate recurrent state in bf16; Radiance keeps it f32 and names
-# "full-precision accumulation of recurrent states" as a requirement for claiming bit-exact output. MAMBA_SSM=float32
-# is the one-flag arm. Cost is KV capacity: the mamba page is ~536.6 KB today, so f32 roughly doubles that share.
+# Gate G19 -- arm kept, but it is a NO-OP on qwen4moe, and the reason is recorded so nobody re-burns a boot on it (2026-12-04).
+# This comment originally claimed the wheel resolves mamba_ssm_cache_dtype=auto to the model dtype (bf16), citing
+# mamba_utils.py:104-110. That calculator is not the one this family uses. CPU-side on the pinned wheel:
+# Qwen4Exp*.get_mamba_state_dtype_from_config -> (torch.bfloat16 conv, torch.float32 state) under "auto", and CacheConfig itself
+# resolves "auto" to float32 -- we already run f32. Booting MAMBA_SSM=float32 changed nothing (pool 2,902,889 identical, padding
+# 0.76% identical) and the drift was unchanged (MTP=0 4/48 -> 3/48, MTP=1 13/48 -> 12/48 at depth 160). Radiance's
+# `state-cache-dtype: f32` is parity with us, not an edge. gdn.py now logs the resolved dtypes at boot so this is never guessed.
+# Kept because the flag is real for families that DO use the generic calculator.
 [ -n "${MAMBA_SSM:-}" ] && ARGS+=(--mamba-ssm-cache-dtype "$MAMBA_SSM")
 [ "$PREFIX_CACHE" = 0 ] && ARGS+=(--no-enable-prefix-caching)
 [ "${EAGER:-0}" = 1 ] && ARGS+=(--enforce-eager)

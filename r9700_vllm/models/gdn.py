@@ -312,6 +312,16 @@ def onepage_state_shape_from_config(base_cls, vllm_config):
 
 def onepage_state_dtype_from_config(base_cls, vllm_config):
     dtypes = tuple(base_cls.get_mamba_state_dtype_from_config(vllm_config))
+    # Why this log exists (2026-12-04, gate G19): the launcher arm `MAMBA_SSM=float32` reaches the wheel's calculator
+    # (verified CPU-side: gated_delta_net_state_dtype(bf16, "auto", "auto") -> (bf16, bf16); with "float32" ->
+    # (bf16, float32)), our GDN kernels accept either (`state.dtype in (torch.float32, torch.bfloat16)`), yet the boot
+    # came back with a byte-identical KV pool (2,902,889 tokens) and an identical "Padding mamba page size by 0.76%".
+    # That is only consistent if the mamba page is attention-dominated and the padding absorbs the change -- or if the
+    # resolved dtype never reached the allocation. Print what was actually resolved, so a boot settles it.
+    logger.info_once("r9700: GDN state dtypes resolved to %s (mamba_cache_dtype=%s, mamba_ssm_cache_dtype=%s)",
+                     " ".join(str(d) for d in dtypes),
+                     vllm_config.cache_config.mamba_cache_dtype,
+                     vllm_config.cache_config.mamba_ssm_cache_dtype)
     if not (onepage_from_config(vllm_config) or PAGE_PAD):
         return dtypes
     return dtypes + onepage_record_shapes(vllm_config)[1]
@@ -322,14 +332,25 @@ def onepage_specs_from_config(base_cls, vllm_config):
     spec with the record appended."""
     import dataclasses
     specs = tuple(base_cls.get_mamba_specs_from_config(vllm_config))
+    # Unconditional, and on this path specifically, because gate G19 (2026-12-04) booted `--mamba-ssm-cache-dtype float32`
+    # three times with no change in the KV pool: qwen4_exp resolves its mamba cache here (not via
+    # get_mamba_state_dtype_from_config) and it was already (bf16 conv, float32 state). A flag that changes nothing is only
+    # invisible if nothing prints the resolved dtype. qwen4_exp takes the "not applied" branch below, so the dtype line has
+    # to be printed before the branch, not inside it.
+    if specs:
+        logger.info_once("r9700: mamba state dtypes resolved to %s (mamba_cache_dtype=%s, mamba_ssm_cache_dtype=%s)",
+                         " ".join(str(d) for d in specs[0].dtypes),
+                         vllm_config.cache_config.mamba_cache_dtype,
+                         vllm_config.cache_config.mamba_ssm_cache_dtype)
     if not specs or not (onepage_from_config(vllm_config) or PAGE_PAD):
         logger.info_once("r9700: one-page GDN state not applied at the model level (%s): stock mamba pages",
                          base_cls.__name__)
         return specs
     rs, rd = onepage_record_shapes(vllm_config)
     gdn = dataclasses.replace(specs[0], shapes=tuple(specs[0].shapes) + rs, dtypes=tuple(specs[0].dtypes) + rd)
-    logger.info_once("r9700: one-page GDN state: mamba page sized from %s for %s", base_cls.__name__,
-                     str([tuple(sh) for sh in gdn.shapes]))
+    logger.info_once("r9700: one-page GDN state: mamba page sized from %s for %s (state dtypes %s)",
+                     base_cls.__name__, str([tuple(sh) for sh in gdn.shapes]),
+                     " ".join(str(d) for d in gdn.dtypes))
     return (gdn,) + specs[1:]
 
 

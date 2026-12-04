@@ -95,7 +95,7 @@ pre-flight now judges the per-rank pinned total rather than the shared promise |
 | G15 MoE step cost on gfx1201 | **OPEN -- we have no local number.** sincoice rewrote a gfx1201 block-FP8 [128,128] MoE core for this exact quant scheme: **63.51 ms -> 12.50 ms a step (5.08x)**; davetha's engine reports 21.1 -> 4.2 ms on a different model. Ours: `probe32.sh @16` = 830 tok/s aggregate with 3B active parameters is about **5 TFLOP/s of useful work across four cards** -- a lot of headroom, but unquantified | measure our own grouped-GEMM / fused-MoE step cost before chasing anyone else's kernels |
 | G21 speculative depth (MTP=2 vs MTP=1) | **MEASURED CLOSED 2026-12-04: depth 2 buys 0%.** Three arms one window, same shape/probe: @16 aggregate 1,238-1,262 (MTP=1) vs 1,228-1,247 (MTP=2) vs 835-841 (MTP=0); power 201 vs 217 vs 178 W; pool 2,428,333 vs 2,383,309 vs 2,902,889. Mechanism from the engine's own counters: accepted/draft 0.812 at depth 1, 1.242 at depth 2 with **position-0 80.7% / position-1 43.5%** (conditional 53.9%) -- the reused MTP block is ~half as good on its second pass, exactly as `speculative.py:1381` warns | depth 2 is not worth another boot. If long-context speculative work is wanted, the external evidence says change the drafter (Radiance's u2 head + exact top-8 rerank; DFlash2's 8-token block diffusion), not the depth |
 | G20 AITER on RDNA4 (`AITER=1`) | **MEASURED CLOSED 2026-12-04: 0%.** Paired same-day boots, production shape: @16 835-846 vs 835-841 agg, @32 unchanged, power median 178 W both, KV pool and graph pool unchanged, `MODE=answers` identical (14/14, moved-and-wrong 0), depth curve prefill -1..-4% / decode in noise. Nothing visible attached: registration line byte-identical (md5 `430fb68b`), AR still PYNCCL + our `r9k_ar`/`ar4`, `[aiter] import` lines present in both boots. Consistent with our plugin owning this model's hot paths -- unproven until G15 | default stays off. Re-run when RDNA4 AITER kernels land (aiter#9015, #7558) or a pin brings the newer `amd-aiter` line |
-| G19 GDN recurrent-state dtype | **OPEN, newly motivated.** We run bf16: `mamba_ssm_cache_dtype="auto"` resolves the recurrent state to the model dtype (`mamba_utils.py:104-110`; the fp32 default belongs to `kda_state_dtype`, a different calculator), and `serve/native.sh` passes no `--mamba-ssm-cache-dtype`. Radiance's dual-R9700 Qwen4 config keeps it f32 as part of a claimed 0ULP-lossless setup, naming "full-precision accumulation of recurrent states" as a requirement. 30 GDN layers accumulate state across the whole sequence -- a plausible amplifier of the G11 residual and of the MTP=1 drift | one flag: `--mamba-ssm-cache-dtype float32`. Arm: 256k graphs MTP=0, then `MODE=answers` + `ple_history_gate` + first-token logprob spread, and record the pool cost (the mamba page is ~536.6 KB today, so f32 roughly doubles that share) |
+| G19 GDN recurrent-state dtype | **CLOSED 2026-12-04 -- and our premise was wrong: this family already runs f32.** CPU-side probe on the pinned wheel: `Qwen4Exp*.get_mamba_state_dtype_from_config` returns `['torch.bfloat16', 'torch.float32']` with `mamba_ssm_cache_dtype="auto"`, and the same with `float32` passed -- so conv state is bf16, recurrent state **f32 by default**, and `--mamba-ssm-cache-dtype float32` is a no-op here (boots byte-identical: pool 2,902,889 and `Padding mamba page size by 0.76%`). The bf16 claim came from reading the generic `_mamba_state_dtype` calculator in the 0.34 audit, which is not the calculator this family uses. Measured anyway (three boots): MTP=0 history gate 3/48 vs 4/48, effect gate identical, @16 834-846 vs 835-841, power 181 vs 178 W; MTP=1 history gate 12/48 vs 13/48 | Nothing to change: this is **parity** with Radiance's `state-cache-dtype: f32`, not a gap. The G11/MTP drift is not a state-dtype problem -- the leading suspect stays MoE top-k near-ties (`ROUTED=1` returned two distinct routings for one probe), and G15 is the route |
 | G18 NVFP4 KV on RDNA4 (the build) | **P1+P2 DONE 2026-12-04.** Contract `r9700_vllm/utils/nvfp4.py` + `tests/test_nvfp4_kv.py` (19/19); patch `r9700_vllm/compat/qsa_kvf4.py` + `tests/test_qsa_kvf4.py` (11/11, CPU-only) + a launcher guard that refuses `KVDTYPE=nvfp4` before the GPUs are taken. **Measured on the box (dummy weights, TP4/32k/eager/util 0.96): pool 2,509,549 (fp8) -> 3,742,105 (nvfp4) = +49.1%**, i.e. 7,620 -> 5,110 B/token/rank; the format accounts for 2,240 of the 2,510 observed and the remainder is left unexplained. **Both predictions falsified**: the attention block is 1056 for *both* dtypes (the 448/896/1792 page-doubling model was Flash-Next's), and the gain is 1.491x rather than 1.60x/1.78x because the GDN state and the bf16 indexer caches do not shrink. Engine init completed with the real shapes (15.86 s), all four ranks logged the patch | P3 writer in `amd/ops/qsa_prepare.py:_to_dst_dtype` (uint8 dst, per-16 amax -> e4m3, e2m1 RTNE, `evens | (odds << 4)`); P4 reader `r9k_qsa_attn_f4` in `kernels/r9k_qsa.hip`; P5 the bf16/fp8/nvfp4 effect ladder. Real weights are refused until then (`R9K_KVF4_FORCE=1` is the escape). Extrapolated production pool ~4.33M tokens -- an extrapolation, to be re-measured with real weights |
 | G17 KV precision vs the training recipe | **CLAIM VERIFIED 2026-12-04**: this checkpoint is **QAT'd for a native NVFP4 KV cache** (vLLM recipe page for this repo, updated 2026-12-04: "trained with quantization-aware training for a native NVFP4 KV cache (`--kv-cache-dtype nvfp4`), about 3.6x smaller than BF16 K/V; the QSA indexer cache uses FP8"). The pack agrees by absence: no `fp4`/`e2m1`/`nvfp4` string anywhere and **zero KV scale tensors** (Flash-Next ships `kv_calibration_report_mtp.json` + `model-kvscales.safetensors`). Our fp8 sits between bf16 and the trained-for precision | runtime check on the pinned wheel: AMD QSA accepts only `auto`/`bfloat16` -- `nvfp4`, `nvfp4_4over6`, `mxfp4` **and `fp8_e4m3` all False**; fp8 runs only via `R9K_QSA_KVF8=1`. So 4-bit KV here is kernel work (e2m1 QSA writer + reader), and quality is *pre-justified* by QAT, which reverses the prior written earlier today. Upstream's `amd` column passes no KV dtype at all, only `--monokernel` (absent in 0.32.0) and `VLLM_ROCM_USE_AITER=1` |
 | G16 answer-level stability (the verdict gate; G11 is the scalpel) | **MEASURED 2026-12-04 on the production shape** (TP4, 256k, graphs, MTP=0, `reasoning_effort=low`): 14 checkable questions x 6 greedy repeats -- **agreement 1.00, replies bit-identical 14/14, all 14 correct, `moved-and-wrong` 0**. Contrast the depth-160 history gate (4/48 answers move), so the residual is shallow at short answers and unmeasured for correctness at long ones. Added after a gate reading was over-claimed (logprob spread treated as a verdict). Trap recorded: the first version graded raw `/v1/completions` continuations and reported **6/14 wrong** on a serve that answers `14 / 27 / 28` correctly through chat -- it was extracting numbers out of the thinking span | `bench/greedy_stability.py MODE=answers` prints per-probe `agree`/`correct`/class and a `moved-and-wrong` summary; any arm (MTP, DP, graphs, KV dtype) is compared on that, not on logprob bits |
@@ -626,8 +626,9 @@ because nobody has profiled the step). Every number is TP4 unless stated, 256k, 
 | **AITER RDNA4 Triton paths** | **MEASURED CLOSED: 0%** (gate G20, 2026-12-04) | `AITER=1` booted against a same-day baseline at the production shape: throughput, power, pool, effect gate and depth curve all unchanged (prefill -1..-4%). It cost a 12.5-minute window to rule out a claim from upstream's recipe column, and it produced the c16-plateau finding instead |
 | the 1.7x gap to Radiance | **no local number exists** | Two external witnesses say our per-step cost on gfx1201 is the wall (their *unoptimized* baseline: 157.8 tok/s on 2 cards vs our ~100 on 4; sincoice's block-FP8 MoE rewrite 63.51 -> 12.50 ms). Until G15 profiles one decode step (MoE vs attention vs GDN vs AR), any prediction of what closes it is a guess dressed as a plan |
 
-`MAMBA_SSM=float32` (G19) is **not** on this table as a speed lever: it is a stability lever that should cost a little
-speed and some pool. Putting it here only to say so, because it will otherwise be asked about.
+`MAMBA_SSM=float32` (G19) was listed here as a candidate stability lever. **It is closed and it was a no-op** (measured later the
+same day): this family already resolves the GDN recurrent state to f32, so there was nothing to gain, and the boot that tested it
+killed the cheapest candidate explanation for the drift instead. It stays off this table because it is not a lever at all.
 
 ## Should we move the vLLM pin for this model? No -- and the reason is upstream state, not our plugin (2026-12-04)
 
@@ -648,6 +649,41 @@ needing re-measurement.
 **So: stay on `0.32.0+rocm723`, and spend the next windows on `AITER=1` and `NSEQ=64`** -- both are arms on the pin we
 ship. Move the pin when the thing that justifies it lands (native `qwen4_moe` merged, or an AMD recipe that requires the
 newer `amd-aiter` 0.1.28 line and a ROCm-10 python side), and then run the audit's launch protocol, not a fresh evaluation.
+
+## G19 closed -- and it cost us a correction: this family's GDN recurrent state is **already float32**, so `MAMBA_SSM=float32` was a no-op (2026-12-04, stop 16:01:40 -> answering 16:31:05 = 29.4 min, three boots)
+
+The premise we had recorded was wrong. It came from reading the generic calculator during the 0.34 audit
+(`mamba_utils.py:104-110`, `_mamba_state_dtype` returning the conv dtype when `auto`) and assuming that was the path this model
+takes. It is not. Settled CPU-side, no card touched:
+
+    Qwen4ExpForConditionalGeneration.get_mamba_state_dtype_from_config(vllm_config)
+      mamba_ssm_cache_dtype="auto"     -> ['torch.bfloat16', 'torch.float32']
+      mamba_ssm_cache_dtype="float32"  -> ['torch.bfloat16', 'torch.float32']
+
+**Conv state bf16, recurrent state f32, by default** -- we were already where Radiance's `state-cache-dtype: f32` puts them, and
+our kernels accept either (`r9700_vllm/models/gdn.py:110,146`: `state.dtype in (torch.float32, torch.bfloat16)`). The boot logs
+said so if you knew how to read them: the arm's first symptom was that the KV pool came back **byte-identical** (2,902,889) with
+the same `Padding mamba page size by 0.76%`.
+
+The arm was booted anyway, so the numbers are real and they close the hypothesis rather than defer it:
+
+| gate | MTP=0 default | MTP=0 + `float32` | MTP=1 default | MTP=1 + `float32` |
+|---|--:|--:|--:|--:|
+| history gate (48 probes, depth 160) | 4/48 | **3/48** | 13/48 | **12/48** |
+| effect gate `MODE=answers` REPS=6 | 14/14, m-w 0 | identical | identical | identical |
+| scalpel @depth 64 / @192 (streams differing) | 0/16, 2/16 | 0/16, 2/16 | -- | -- |
+| @16 aggregate | 835-841 | 834-846 | 1,238-1,262 | -- (pool 2,425,332 vs 2,428,333) |
+| power (busy median) | 178 W | 181 W | 201 W | -- |
+
+**What that buys us: nothing to adopt, and one fewer open question.** Radiance's f32 state is *parity*, not an edge -- so it comes
+off the "what do they have that we don't" list. And the enabler hypothesis for MTP is dead: the drafter's movement (12-13/48 at
+depth 160) is not a state-dtype artifact, because the state was already f32 in the runs that moved. The leading suspect stays what
+`ROUTED=1` showed -- MoE top-k flipping at near-ties -- and G15 remains the route to it.
+
+One plugin note from the same window: the dtype log line added to `onepage_state_dtype_from_config` **never fires for this
+family**, because qwen4_exp sizes its mamba cache through `get_mamba_specs_from_config` (our `onepage_specs_from_config`). That is
+why the boot looked silent about dtypes; the resolved dtypes are now printed on the path that actually runs, so the next person
+does not have to boot three times to find out what a flag does.
 
 ## G21, measured: **MTP depth 2 buys 0% over depth 1**, and the per-position acceptance counters say why (2026-12-04, stop 15:31:22 -> answering 15:52:01 = 20.6 min, three arms in one window)
 
@@ -842,13 +878,13 @@ configuration and asserted for the fast ones. Against that, their reproducibilit
 trials: 170.63 / 170.61 / 170.60), and their oracle probe is the same instrument we built (`max_logprob_diff`) -- now the third
 time that metric shows up as a *release gate* elsewhere rather than as our curiosity.
 
-**The one mechanism in their losslessness recipe that we lack** (checked locally, no window): they keep GDN state in f32.
-Our wheel with the default `mamba_ssm_cache_dtype="auto"` puts the **recurrent state in the model dtype, bf16**
-(`model_executor/layers/mamba/mamba_utils.py:104-110` -- `_mamba_state_dtype` returns `conv_state_dtype` when `auto`; the
-fp32 default exists only in `kda_state_dtype`, a different calculator), and `serve/native.sh` passes no
-`--mamba-ssm-cache-dtype` (the flag exists in 0.32.0, default `auto`). 30 GDN layers accumulate recurrent state across the
-whole sequence in bf16 on our box. That is a candidate contributor to our G11 residual and to the MTP=1 drift -- one flag and
-one measurement.
+**The one mechanism in their losslessness recipe that we lack** *(written 2026-12-04 morning; **retracted the same afternoon --
+see the G19 section: we already run f32**)*: they keep GDN state in f32, and the claim was that our
+`mamba_ssm_cache_dtype="auto"` resolved the recurrent state to the model dtype (bf16), citing
+`model_executor/layers/mamba/mamba_utils.py:104-110`. That calculator is not the one this family uses:
+`Qwen4Exp*.get_mamba_state_dtype_from_config` returns (bf16 conv, **float32** ssm) under `auto`. So this row is parity, and the
+`MAMBA_SSM=float32` launcher arm we added in response is a documented no-op on qwen4_exp (kept for families where the generic
+calculator does apply).
 
 **Tension with gate G18 worth stating plainly**: they serve bf16 KV on 2x32 GB at 131k context and never publish a KV pool
 size, so nothing in this repo supports "KV quantization is necessary for this model on R9700". Our fp8/nvfp4 line is about
@@ -980,12 +1016,12 @@ MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k TP=2 DP=2 bash serve/native.s
   *slope* by booting bf16 KV (`R9K_QSA_KVF8=0 KVDTYPE=`) and comparing `MODE=answers` + GSM8K to the fp8 numbers -- a window,
   not a code change; (b) match NVFP4's layout (e2m1 + a scale per 16 values) instead of guessing MXFP4, since that is what the
   checkpoint was trained on.
-* **G19 (`MAMBA_SSM=float32`) is now the best payoff-per-window arm we have**, and it has a second independent witness: both
-  R9700 Radiance forks (machddev's `tp2.yaml` and WANAB3's benchmark settings) keep `state-cache-dtype: f32` as part of a
-  *lossless* claim, while our `mamba_ssm_cache_dtype="auto"` resolves the GDN recurrent state to bf16. The payoff chain is
-  concrete: if it removes the G11 residual, MTP=1 becomes defensible again, and MTP=1 is a measured **+48% aggregate
-  (835-841 -> 1,238-1,262) and +52% per stream (52 -> 80)** at the cost of 16% of the pool. If it does not help, we have spent
-  one boot and one gate run to close a hypothesis.
+* **G19 is closed, and it bought a correction rather than a win.** The plan was: set `MAMBA_SSM=float32`, and if it removed the
+  G11 residual, MTP=1 (+48% aggregate) becomes defensible. Booting it showed the flag is a **no-op on this family** -- the GDN
+  recurrent state is already `float32` by default (CPU-probed: `(bf16, float32)` under `auto`), pool and page padding
+  byte-identical, and the drift unchanged (MTP=0 4/48 -> 3/48; MTP=1 13/48 -> 12/48). So Radiance's `state-cache-dtype: f32` is
+  parity, and the drafter's movement is not a state-dtype artifact. The MTP enabler route is dead; G15/`ROUTED` remain the way to
+  the drift's mechanism.
 * **G15 has free target lists now.** WANAB3's own attribution (and reverts) on gfx1201: `M=20480, n=384` reads already
   VRAM-bandwidth-bound; GQA-12 decode kernels to 0 VGPR spills = **+8.6% long-context QSA decode**; AR gather batching
   **3.31x**; decode/MTP batch upload 240 KiB -> 7.75 KiB. Two of those four sit on kernels we own (`r9k_qsa.hip`, `r9k_ar*`).
@@ -1023,9 +1059,10 @@ MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k TP=2 DP=2 bash serve/native.s
   unoptimized baseline at 157.8 tok/s on 2 cards vs our ~100 on 4; sincoice's block-FP8 MoE core 63.51 -> 12.50 ms; Radiance's
   engine not being at a plateau at c16 while ours is). What we lack is one profiled decode step split into MoE / QSA attention
   / GDN / all-reduce, and we have the plugin seams to get it.
-* **Try `--mamba-ssm-cache-dtype float32`** (gate G19). Radiance keeps the GDN state in f32 and names it as a requirement for
-  bit-exactness; our default resolves to bf16. One flag, one measurement: G16 + `ple_history_gate` + logprob spread + pool cost.
-  If it closes most of G11's residual, it also reopens MTP with a much better story.
+* **`--mamba-ssm-cache-dtype float32`: tried, no-op here (gate G19 closed).** Both R9700 Radiance forks keep
+  `state-cache-dtype: f32` as part of a lossless claim, and we read that as a gap for three weeks -- it is not: this family's
+  GDN recurrent state is already f32. The arm stays in the launcher (documented as a no-op for qwen4_exp) because the generic
+  calculator behind that flag does apply to other families.
 * **G15 (MoE/step cost on gfx1201) now has two external witnesses and still no local number.** Radiance's *unoptimized*
   baseline decodes this model at 157.8 tok/s on 2xR9700 against our ~100 on 4; sincoice rewrote the block-FP8 MoE core from
   63.51 ms to 12.50 ms. The next step is not writing a kernel -- it is measuring our own per-step cost (MoE and attention

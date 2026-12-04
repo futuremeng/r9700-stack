@@ -71,6 +71,32 @@ try:
     ck("fp8_e4m3 is NOT natively supported either -- production fp8 depends on our R9K_QSA_KVF8 patch",
        B.supports_kv_cache_dtype("fp8_e4m3") is False,
        "the wheel gained native fp8: our compat patch may be redundant, and notes/kv-fp8-qsa.md needs re-reading")
+
+    # Gate G19 (2026-12-04), pinned because we had the opposite recorded for weeks and then spent three boots finding out:
+    # this family's GDN **recurrent state is already float32**, so `--mamba-ssm-cache-dtype float32` is a no-op on qwen4_exp
+    # (pool and page padding came back byte-identical). The bf16 claim was read off the generic `_mamba_state_dtype`
+    # calculator, which is not the path this model takes.
+    from vllm.config import CacheConfig, ModelConfig, ParallelConfig, VllmConfig
+    from vllm.models.qwen4_exp.amd.model import Qwen4ExpForConditionalGeneration as M4
+    pack = os.path.expanduser("~/models/Qwen4-35B-A3B-FP8-shim")
+    if not os.path.isdir(pack):
+        print("  --   G19 GDN-dtype guard skipped: no local pack at", pack)
+    else:
+        mc = ModelConfig(model=pack, dtype="bfloat16", trust_remote_code=False)
+        pc = ParallelConfig(pipeline_parallel_size=1)
+        pc.tensor_parallel_size = 4
+        for ssm in ("auto", "float32"):
+            vc = VllmConfig(model_config=mc, cache_config=CacheConfig(mamba_ssm_cache_dtype=ssm), parallel_config=pc)
+            dt = [str(d) for d in M4.get_mamba_state_dtype_from_config(vc)]
+            ck(f"G19: mamba state dtypes are (bf16 conv, float32 state) with mamba_ssm_cache_dtype={ssm}: {dt}",
+               dt == ["torch.bfloat16", "torch.float32"],
+               "the GDN state dtype path moved upstream -- re-read gate G19 before repeating either 'we run bf16' "
+               "or 'f32 state is a stability lever'")
+        gdn = open(os.path.join(ROOT, "r9700_vllm", "models", "gdn.py")).read()
+        ck("and gdn.py logs the resolved dtypes on the path qwen4_exp actually takes (get_mamba_specs_from_config), "
+           "not only on the one it does not",
+           "mamba state dtypes resolved to" in gdn and "GDN state dtypes resolved to" in gdn,
+           "a flag that changes nothing is only invisible if nothing prints the resolved dtype")
     patch = open(os.path.join(ROOT, "r9700_vllm", "compat", "qsa_kvfp8.py")).read()
     ck("and that patch is still there, still keyed to the same guard strings",
        "R9K_QSA_KVF8" in patch and "bfloat16" in patch)

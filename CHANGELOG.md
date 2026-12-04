@@ -1,5 +1,41 @@
 # Changelog
 
+## G19 关门：`MAMBA_SSM=float32` 量了三次开机，结论是**我们自己记错了一件事**——这个家族的 GDN 递归状态**早就是 float32**（2026-12-04，停 16:01:40 -> 恢复回答 16:31:05 = 29.4 分钟，三次开机）
+
+计划原本是：f32 状态若压住 G11 残留，就把 MTP=1（实测 +48% 聚合、+52% 单流）重新打开。两个 Radiance fork 都把
+`state-cache-dtype: f32` 写进无损配方，我们据此认为「他们有、我们没有」。开机日志先给了异常信号：**池字节完全不变**
+（`GPU KV cache size: 2,902,889`，`Padding mamba page size by 0.76%` 也与基线一字不差）。
+
+不碰卡，在 CPU 上直接问 wheel 就结束了：
+
+    Qwen4ExpForConditionalGeneration.get_mamba_state_dtype_from_config(vllm_config)
+      mamba_ssm_cache_dtype="auto"     -> ['torch.bfloat16', 'torch.float32']
+      mamba_ssm_cache_dtype="float32"  -> ['torch.bfloat16', 'torch.float32']
+
+**conv 状态 bf16、递归状态 f32，默认就是 f32**；`CacheConfig` 把 `auto` 自己解析成 float32。我们此前的 bf16 记录来自读通用
+calculator（`mamba_utils.py:104-110`，0.34 audit 那节），而这条路不是本家族走的路。另外我们的 GDN kernel 本来就两种都吃
+（`r9700_vllm/models/gdn.py:110,146`：`state.dtype in (torch.float32, torch.bfloat16)`）。
+
+既然开了机，数字就记下来，它们把假设关掉而不是推迟：
+
+| 门 | MTP=0 默认 | MTP=0 +f32 | MTP=1 默认 | MTP=1 +f32 |
+|---|--:|--:|--:|--:|
+| 历史门（48 探针，深度 160） | 4/48 | **3/48** | 13/48 | **12/48** |
+| 效果门 `MODE=answers` REPS=6 | 14/14，m-w 0 | 同 | 同 | 同 |
+| scalpel（深度 64 / 192 流不同数） | 0/16, 2/16 | 0/16, 2/16 | — | — |
+| @16 聚合 | 835-841 | 834-846 | 1,238-1,262 | —（池 2,425,332 vs 2,428,333） |
+| 功耗（忙时中位） | 178 W | 181 W | 201 W | — |
+
+**收获是少了一个开放问题，而不是一项增益**：Radiance 的 f32 状态是**平价**，不是优势；MTP 的「启用钥匙」假设死了——drafter 在深度
+160 的 12-13/48 漂移与状态 dtype 无关，因为那些会漂移的运行本来就在 f32。主要嫌疑仍是 `ROUTED=1` 看到的 MoE top-k 近平手翻转，
+通往机制的路仍是 G15。
+
+顺带两条工程修正：(1) `gdn.py` 的 dtype 日志一开始加在了 `onepage_state_dtype_from_config`，但 qwen4_exp 走的是
+`get_mamba_specs_from_config` —— 生产日志里那句是 "one-page GDN state not applied at the model level"，所以那条日志永远不会出现；
+现在改成在分支之前无条件打印（下一次开机起可验证）。(2) `logger.info_once` 用参数做去重键，**传 list 会 `TypeError: unhashable
+type: 'list'`** —— 这类 once 日志的参数必须是可哈希标量/字符串。窗口 29.4 分钟，三次开机，生产已恢复（`prod-35b-256k-mtp0-g.log`，
+池 2,899,840，实测回答 `f32 was already on`）。
+
 ## 第四个同 GPU 见证：`WANAB3/r9700x2-extreme`（Radiance 2.4.0，Flash-Next 家族，2×R9700）——**它没有并发数据**；而并发数据我们自己 2026-10-04 就有，而且那才是「换引擎」真正的门
 
 核实过：建 2026-12-02、推 2026-12-04、4 star、Apache-2.0、Radiance 2.4.0 的 fork（分支 `mod/r9700-extreme`）、2,374 文件。目标与
