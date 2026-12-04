@@ -500,4 +500,14 @@ MODEL=~/models/Qwen4-35B-A3B-FP8-shim EAGER=1 EXTRA=--load-format\ dummy bash se
 # 4. real load, then the standing gates
 bench/gate.sh; bench/quality.py; bench/sanity_stress; soak; probe32
 tuning/decode_moe_sweep.py --E 256
+# 5. the test suite, the way it asks to be run
+LD_LIBRARY_PATH=$HOME/opt/openmpi/usr/lib/x86_64-linux-gnu ~/venv-r9700/bin/python3 tests/test_qwen4moe_shim.py
 ```
+
+Two ways to waste an hour here, both done once. **Without that `LD_LIBRARY_PATH`**, every test that imports vLLM dies on
+`OSError: libmpi_cxx.so.40: cannot open shared object file` -- about sixty files, and it reads exactly like the box's Python
+environment regressed. The libs are in `~/opt/openmpi/usr/lib/x86_64-linux-gnu` (not in `ldconfig`), the launcher exports them
+(`serve/native-flashnext.sh:213`), and several tests say so in their own docstrings. Second: **do not run the whole suite over a
+live serve.** Several tests want a GPU (a section of `test_conv1d_mixed_step.py` replays a real `causal_conv1d_fn` step),
+`test_gateway.py` wants a port, and a parallel sweep of all 94 files did not finish in 20 minutes while production held the
+cards. On a serving box, run the files that touch what you changed.

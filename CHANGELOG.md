@@ -1,6 +1,24 @@
 # Changelog
 
-## Two other boxes ran this same checkpoint on this same GPU, and their books now audit ours (new `bench/depth_curve.py`, and our KV bytes per token have an independent witness)
+## Two traps in the test suite, both paid for once: sixty gates look dead without `LD_LIBRARY_PATH`, and the gateway's orphan check was a coin flip
+
+Running the whole suite to check the commit below nearly produced a false incident report. **Without
+`LD_LIBRARY_PATH=$HOME/opt/openmpi/usr/lib/x86_64-linux-gnu`, every test that imports vLLM dies on `OSError:
+libmpi_cxx.so.40: cannot open shared object file`** -- about sixty files, and it reads exactly like the box's Python
+environment regressed overnight. Those libs are not in `ldconfig`; the launcher exports them
+(`serve/native-flashnext.sh:213`) and several tests say so in their own docstrings, but nothing gathers that knowledge in one
+place, so `notes/qwen4-35b-a3b.md` now carries it as step 5 of the box checklist. The other half of the same lesson: **do not
+run all 94 files over a live serve** -- a chunk of them want a GPU (`test_conv1d_mixed_step.py` replays a real
+`causal_conv1d_fn` step) and the sweep had not finished after 20 minutes while production held the cards.
+
+The suite also surfaced a real flake, now fixed: `tests/test_gateway.py`'s orphan-capture assertion failed **3 times in 6**,
+always with the same signature (`capture_wanted 3, capture_stored 2, capture_orphan 0`). Ordering, not loss: the door relays the
+final byte of an answer and *only then* files the capture (`serve/gateway.py:1109-1113`), so a client that reads
+`/api/capture` the instant the response closes can miss a row that was going to exist. The check now polls that endpoint for up
+to 5 s and still fails if the orphan never shows up -- which is the bug the check exists to catch. **8/8 green after the
+change**, was 3/6.
+
+## Two other boxes ran this same checkpoint on this same GPU, and their books now audit ours (new `bench/depth_curve.py`, and our KV bytes per token have an independent witness) (new `bench/depth_curve.py`, and our KV bytes per token have an independent witness)
 
 No GPU window taken -- all of this was read or measured against the live serve.
 

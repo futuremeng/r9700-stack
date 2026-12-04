@@ -587,9 +587,18 @@ try:
        len(json.loads(b)["ids"]) == 1 and json.loads(b)["stored"] == 1
        and json.loads(b)["ids"][0]["path"] == "/v1/chat/completions", str(json.loads(b)["ids"])[:160])
     http(KP, "/slow", "POST", '{"stream":true}', headers={"x-r9k-capture": "1"})    # SSE, carries no such id
-    st, b = http(KP, "/api/capture")
+    # The door relays the last byte of an answer and only then files the capture (serve/gateway.py:1109-1113), so a
+    # client that reads /api/capture the moment the response closes can miss a row that is perfectly well going to
+    # exist. This assertion flaked 3 times in 6 until it waited. Bounded poll: it still fails if the orphan is
+    # genuinely dropped, which is the bug this check exists to catch.
+    for _ in range(50):
+        st, b = http(KP, "/api/capture")
+        cj = json.loads(b)
+        if cj["orphans"] == 1 and cj["counts"]["capture_orphan"] == 1:
+            break
+        time.sleep(0.1)
     ck("an answer that carries no readable id is kept as an orphan and counted, not silently dropped",
-       json.loads(b)["orphans"] == 1 and json.loads(b)["counts"]["capture_orphan"] == 1, str(json.loads(b))[:200])
+       cj["orphans"] == 1 and cj["counts"]["capture_orphan"] == 1, str(cj)[:200])
     kd.terminate()
 
     # The disk journal: the RAM ring dies with the door's next restart, and analysis wants the pile -- whole
