@@ -45,7 +45,7 @@ What this file can and cannot catch, said out loud (a check that asserts nothing
 Run:  python3 tests/test_conv1d_mixed_step.py            (A always; B and C skip if vLLM/GPU is missing)
       GPU=0 python3 tests/test_conv1d_mixed_step.py      (no GPU replay)
   On the native box, arm C needs the OpenMPI runtime the launcher itself puts on LD_LIBRARY_PATH
-  (serve/native-flashnext.sh:60): LD_LIBRARY_PATH=$HOME/opt/openmpi/usr/lib/x86_64-linux-gnu \
+  (serve/native-flashnext.sh, the `OPENMPI=` default): LD_LIBRARY_PATH=$HOME/opt/openmpi/usr/lib/x86_64-linux-gnu \
   ~/venv-r9700/bin/python tests/test_conv1d_mixed_step.py
 """
 from __future__ import annotations
