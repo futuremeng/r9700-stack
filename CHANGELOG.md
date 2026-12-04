@@ -1,5 +1,53 @@
 # Changelog
 
+## Third set of same-model receipts: `machddev/radiance-r9700-qwen4` (Radiance 2.4.1, 2×R9700 TP=2) decodes this model **1.73x faster on half the cards** -- and one flag in its losslessness recipe is something we were never setting (gate G19)
+
+Read the repo rather than the README. Created **2026-12-04T12:02:55Z**, pushed 53 s later; a full import of Radiance 2.4.1
+(upstream `codeberg.org/StillDeadcode/radiance`, HTTP 200, own history through 2.4.0/2.4.1 on 2026-11-29) plus **two** tuning
+commits: 45 files, **+3,939/-424**. Every file its README's optimization table names was actually touched (`r4d_hc_bf16.hip`
++701/-179, `qwen4_dflash2.h` +247, `r4d_fp8_layout.cpp` +129, `r4d_rows.cpp` +88, `r4d_moe.hip` +73/-21, `r4d_ar_entry.hip`
++41/-5, attention kernels +8/+4/+57, `gemm_8a8_prefill` +39/-38), and it ships **raw JSON receipts**, so the numbers are
+readable rather than pictured.
+
+They are **not** serving the FP8 pack as shipped: rotated **int8** experts (`codes=i8 group=128 scale=bf16 transform=fwht128
+rule=search` -- Hadamard rotation, no fp4 hardware required), `qsa_qk`/`ple_key`/`ple_value` in bit-exact **bf16x12**, HC
+matrices bf16, `lm_head` int8, an MTP draft head as **u2 candidates + exact top-8 rerank** against `output.weight`, the PLE
+n-gram table kept **verbatim in host RAM** (our 19 GiB pinned table, same choice), vision tower in host RAM (our
+`MM_TP_MODE=data`, same conclusion). Serving: **bf16 KV + f32 GDN state**, `tp-wire: exact`, `deterministic: true`,
+`prefix-resume: exact`, 131,072 context, 128 seqs, MTP-3.
+
+Their depth sweep is protocol-shaped like `bench/depth_curve.py`, so it compares row by row (them: 2 cards, TP2, bf16 KV; us:
+4 cards, TP4, fp8 KV, graphs, MTP=0). At 124,069 prompt tokens: **168.5 vs 97.2 tok/s decode, 16,565 vs 12,268 prefill, 7.49 vs
+10.68 s TTFT** -- half the cards, twice our KV bytes per token. Credit split honestly: their *unoptimized* baseline already
+decodes at 157.84 tok/s, so the gap is mostly the engine; this fork's two commits buy +8% decode / +19% prefill on top. Second
+independent witness (after sincoice) that our gate **G15 -- MoE/step cost on gfx1201 -- is the wall**, and it is still unmeasured
+on our side.
+
+**Grading their "0ULP lossless" headline: evidenced for one arm, asserted for the fast ones.** Only `16a_final_0ulp_oracle.json`
+has oracle fields (`oracle_max_logprob_diff: 0.0`, `oracle_mismatches: []`), and that is a no-spec run at short/4k contexts;
+`nospec.json`, `mtp3.json` and `dflash2.json` -- which produce the advertised numbers -- carry **no oracle fields**, and the
+"bit-exact inference requires deterministic reduction ordering, full-precision accumulation of recurrent states..." line is
+prose in the suite metadata. Reassuring but not proof: three decode trials of 170.63 / 170.61 / 170.60. Their oracle probe is the
+same instrument we built (`max_logprob_diff`), now seen as a release gate a third time.
+
+**The actionable finding is a flag we do not set.** They keep GDN state in f32 and name full-precision recurrent accumulation as
+a requirement. In our wheel, `mamba_ssm_cache_dtype="auto"` resolves the recurrent state to the **model dtype (bf16)**
+(`model_executor/layers/mamba/mamba_utils.py:104-110`; the fp32 default belongs to `kda_state_dtype`, a different calculator),
+and `serve/native.sh` passed no `--mamba-ssm-cache-dtype`. So 30 GDN layers accumulate state across the whole sequence in bf16
+here -- a candidate contributor to the G11 residual and to the MTP=1 drift. Added: **`MAMBA_SSM=float32`** as a launcher arm
+(pinned by a DRY assertion in `tests/test_qwen4moe_shim.py`: the flag appears when set, and the default launch line is
+unchanged), and **gate G19** to measure it: `MODE=answers` + `ple_history_gate` + first-token logprob spread + the KV cost (the
+mamba page is ~536.6 KB today, so f32 roughly doubles that share). Needs a window.
+
+Also recorded as open rather than planned: our **`--max-num-seqs 16` per engine** ceiling means c32+ simply does not exist in our
+numbers while theirs runs to c128 (their optimized MTP-3: c16 977, c32 1,259, c64 1,516, c128 1,709 with every user above 21.2
+tok/s) -- an `NSEQ=64` arm is config only; `RadixArk/Qwen4-35B-A3B-Dflash2`, an 8-token block-diffusion drafter for this exact
+model whose benefit barely decays with depth (293 -> 245 tok/s across 0.6K-124K vs no-spec 180 -> 168), **existence unverified**
+(would need Hugging Face; not fetched); and rotated int8 as the step below fp8 that RDNA4 can already do. One tension stated
+plainly: they serve bf16 KV on 2x32 GB at 131k and publish no KV pool size, so nothing here challenges the G18 line -- our fp8
+and nvfp4 work is about 256k-1M context and concurrency, which their config never attempts. Production untouched (still
+TP4/256k/graphs/MTP=0, pool 2,902,889).
+
 ## fp4 KV P2, measured on the box: **+49.1% pool** -- and two of my own predictions died in the process (window: stop 14:19:31 -> answering 14:27:36 = 8.1 min)
 
 `r9700_vllm/compat/qsa_kvf4.py` (registered in the plugin, pinned in `compat/gate.py`, `tests/test_qsa_kvf4.py` 11/11 CPU-only)

@@ -668,6 +668,12 @@ else
 fi
 [ "${OFFLOAD_GB:-0}" != 0 ] && ARGS+=(--cpu-offload-gb "$OFFLOAD_GB" --cpu-offload-params experts)
 [ -n "${KVDTYPE:-}" ] && ARGS+=(--kv-cache-dtype "$KVDTYPE")
+# Gate G19, opened 2026-12-04 by Radiance's dual-R9700 receipts (notes/qwen4-35b-a3b.md). This wheel resolves
+# mamba_ssm_cache_dtype=auto to the MODEL dtype (mamba_utils.py:104-110 -- the fp32 default belongs to kda_state_dtype,
+# a different calculator), so our 30 GDN layers accumulate recurrent state in bf16; Radiance keeps it f32 and names
+# "full-precision accumulation of recurrent states" as a requirement for claiming bit-exact output. MAMBA_SSM=float32
+# is the one-flag arm. Cost is KV capacity: the mamba page is ~536.6 KB today, so f32 roughly doubles that share.
+[ -n "${MAMBA_SSM:-}" ] && ARGS+=(--mamba-ssm-cache-dtype "$MAMBA_SSM")
 [ "$PREFIX_CACHE" = 0 ] && ARGS+=(--no-enable-prefix-caching)
 [ "${EAGER:-0}" = 1 ] && ARGS+=(--enforce-eager)
 # Gate G11 (greedy reproducibility: bench/greedy_stability.py measures first-token logprobs moving up to 0.4 nats

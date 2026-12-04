@@ -93,6 +93,7 @@ trick the EXL3 route already uses (`serve/ds41-exl3.sh` composes its dir the sam
 "The TP2 x DP2 arm, tried and killed"). The arm is not dead, but graphs+DP is: retry `EAGER=1 ENGRAM_EADP=1 TP=2 DP=2`, and the
 pre-flight now judges the per-rank pinned total rather than the shared promise |
 | G15 MoE step cost on gfx1201 | **OPEN -- we have no local number.** sincoice rewrote a gfx1201 block-FP8 [128,128] MoE core for this exact quant scheme: **63.51 ms -> 12.50 ms a step (5.08x)**; davetha's engine reports 21.1 -> 4.2 ms on a different model. Ours: `probe32.sh @16` = 830 tok/s aggregate with 3B active parameters is about **5 TFLOP/s of useful work across four cards** -- a lot of headroom, but unquantified | measure our own grouped-GEMM / fused-MoE step cost before chasing anyone else's kernels |
+| G19 GDN recurrent-state dtype | **OPEN, newly motivated.** We run bf16: `mamba_ssm_cache_dtype="auto"` resolves the recurrent state to the model dtype (`mamba_utils.py:104-110`; the fp32 default belongs to `kda_state_dtype`, a different calculator), and `serve/native.sh` passes no `--mamba-ssm-cache-dtype`. Radiance's dual-R9700 Qwen4 config keeps it f32 as part of a claimed 0ULP-lossless setup, naming "full-precision accumulation of recurrent states" as a requirement. 30 GDN layers accumulate state across the whole sequence -- a plausible amplifier of the G11 residual and of the MTP=1 drift | one flag: `--mamba-ssm-cache-dtype float32`. Arm: 256k graphs MTP=0, then `MODE=answers` + `ple_history_gate` + first-token logprob spread, and record the pool cost (the mamba page is ~536.6 KB today, so f32 roughly doubles that share) |
 | G18 NVFP4 KV on RDNA4 (the build) | **P1+P2 DONE 2026-12-04.** Contract `r9700_vllm/utils/nvfp4.py` + `tests/test_nvfp4_kv.py` (19/19); patch `r9700_vllm/compat/qsa_kvf4.py` + `tests/test_qsa_kvf4.py` (11/11, CPU-only) + a launcher guard that refuses `KVDTYPE=nvfp4` before the GPUs are taken. **Measured on the box (dummy weights, TP4/32k/eager/util 0.96): pool 2,509,549 (fp8) -> 3,742,105 (nvfp4) = +49.1%**, i.e. 7,620 -> 5,110 B/token/rank; the format accounts for 2,240 of the 2,510 observed and the remainder is left unexplained. **Both predictions falsified**: the attention block is 1056 for *both* dtypes (the 448/896/1792 page-doubling model was Flash-Next's), and the gain is 1.491x rather than 1.60x/1.78x because the GDN state and the bf16 indexer caches do not shrink. Engine init completed with the real shapes (15.86 s), all four ranks logged the patch | P3 writer in `amd/ops/qsa_prepare.py:_to_dst_dtype` (uint8 dst, per-16 amax -> e4m3, e2m1 RTNE, `evens | (odds << 4)`); P4 reader `r9k_qsa_attn_f4` in `kernels/r9k_qsa.hip`; P5 the bf16/fp8/nvfp4 effect ladder. Real weights are refused until then (`R9K_KVF4_FORCE=1` is the escape). Extrapolated production pool ~4.33M tokens -- an extrapolation, to be re-measured with real weights |
 | G17 KV precision vs the training recipe | **CLAIM VERIFIED 2026-12-04**: this checkpoint is **QAT'd for a native NVFP4 KV cache** (vLLM recipe page for this repo, updated 2026-12-04: "trained with quantization-aware training for a native NVFP4 KV cache (`--kv-cache-dtype nvfp4`), about 3.6x smaller than BF16 K/V; the QSA indexer cache uses FP8"). The pack agrees by absence: no `fp4`/`e2m1`/`nvfp4` string anywhere and **zero KV scale tensors** (Flash-Next ships `kv_calibration_report_mtp.json` + `model-kvscales.safetensors`). Our fp8 sits between bf16 and the trained-for precision | runtime check on the pinned wheel: AMD QSA accepts only `auto`/`bfloat16` -- `nvfp4`, `nvfp4_4over6`, `mxfp4` **and `fp8_e4m3` all False**; fp8 runs only via `R9K_QSA_KVF8=1`. So 4-bit KV here is kernel work (e2m1 QSA writer + reader), and quality is *pre-justified* by QAT, which reverses the prior written earlier today. Upstream's `amd` column passes no KV dtype at all, only `--monokernel` (absent in 0.32.0) and `VLLM_ROCM_USE_AITER=1` |
 | G16 answer-level stability (the verdict gate; G11 is the scalpel) | **MEASURED 2026-12-04 on the production shape** (TP4, 256k, graphs, MTP=0, `reasoning_effort=low`): 14 checkable questions x 6 greedy repeats -- **agreement 1.00, replies bit-identical 14/14, all 14 correct, `moved-and-wrong` 0**. Contrast the depth-160 history gate (4/48 answers move), so the residual is shallow at short answers and unmeasured for correctness at long ones. Added after a gate reading was over-claimed (logprob spread treated as a verdict). Trap recorded: the first version graded raw `/v1/completions` continuations and reported **6/14 wrong** on a serve that answers `14 / 27 / 28` correctly through chat -- it was extracting numbers out of the thinking span | `bench/greedy_stability.py MODE=answers` prints per-probe `agree`/`correct`/class and a `moved-and-wrong` summary; any arm (MTP, DP, graphs, KV dtype) is compared on that, not on logprob bits |
@@ -589,6 +590,71 @@ Capacity, in our own measured units (5,986 B/token/rank today, of which 5,120 is
 * **Block size 1792 has a second-order cost** we have not quantified: coarser paging for prefix caching and scheduling. Worth
   measuring in P2 rather than arguing about.
 
+## A third same-model witness: `machddev/radiance-r9700-qwen4` (Radiance 2.4.1 tuned for 2×R9700, TP=2) -- and the one flag in its losslessness recipe we do not have (2026-12-04)
+
+Verified rather than skimmed. The repo was **created 2026-12-04T12:02:55Z and pushed 53 s later**; it is a full import of
+**Radiance 2.4.1** (upstream `codeberg.org/StillDeadcode/radiance`, HTTP 200; its own history runs through "Radiance 2.4.1"
+and "radiance 2.4.0: new models and quantisation paths" on 2026-11-29) plus **two** tuning commits: 45 files,
+**+3,939/-424**. Every file the README names was actually touched -- hyper-connections `r4d_hc_bf16.hip` +701/-179, DFlash2
+wiring `qwen4_dflash2.h` +247, `r4d_fp8_layout.cpp` +129, `r4d_rows.cpp` +88, MoE `r4d_moe.hip` +73/-21, all-reduce
+`r4d_ar_entry.hip` +41/-5, the paged-attention kernels +8/+4/+57, `gemm_8a8_prefill` +39/-38. It ships **raw JSON receipts**
+(`benchmarks/data/*.json`), not just figures, so the numbers can be read instead of admired.
+
+**What they actually run is not the FP8 pack as shipped.** Their recipe converts it to a `.rad` with: routed/trunk/shared
+experts in **rotated int8** (`rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search` -- Hadamard-rotated
+int8, no fp4 hardware needed); `qsa_qk`, `ple_key`, `ple_value` in a bit-exact **bf16x12**; hyper-connection matrices native
+bf16; `lm_head` int8; and an MTP draft head as **2-bit candidate head + exact top-8 rerank against `output.weight`**. The
+PLE n-gram table is kept **verbatim in host RAM** -- the same 19 GiB-class table we pin (`ngram-placement: ram`) -- and the
+vision tower goes to host RAM too (`vision-tower-placement: ram`, matching our `MM_TP_MODE=data` finding). Serving: **bf16 KV
+with f32 GDN state**, `tp-wire: exact`, `deterministic: true`, `prefix-resume: exact`, `max-model-len 131072`,
+`max-num-seqs 128`, MTP-3.
+
+**Their depth table is protocol-shaped like our `bench/depth_curve.py`, so it compares row by row** (single stream, zero
+prefix cache; them 2 cards TP2 bf16 KV, us 4 cards TP4 fp8 KV graphs MTP=0):
+
+| prompt tokens | them decode / prefill / TTFT | us decode / prefill / TTFT |
+|---|---|---|
+| 635 | 180.6 / 6,924 / 0.12 | ~102 / -- / 0.10 |
+| 8,804 | 175.7 / 15,707 / 0.56 | 100.9 / 13,866 / 0.67 |
+| 35,264 | 171.4 / 16,103 / 2.19 | 98.6 / 14,485 / 2.27 |
+| 70,905 | 169.3 / 16,171 / 4.38 | 98.5 / 13,708 / 4.78 |
+| 124,069 | 168.5 / 16,565 / 7.49 | 97.2 / 12,268 / 10.68 |
+
+**1.73x the decode, 1.35x the prefill, 1.43x better TTFT -- on half the cards, with twice our KV bytes per token.** So the gap
+is not bandwidth trickery; it is kernels and engine design. And the split of credit matters: their *unoptimized* Radiance
+baseline (`00_baseline.json`) already decodes at **157.84 tok/s** with prefill 13,120 -- so most of the gap is the engine, not
+this fork's two commits (which buy +8% decode, +19% prefill on top of it). Second independent witness next to sincoice for
+our still-unmeasured gate G15 (MoE/step cost on gfx1201): hand-tuned RDNA4 kernels beat our fp8-block MoE + Triton path by a
+lot, and rotated int8 is a path that does not wait for fp4 hardware.
+
+**Concurrency cannot be compared at all today, and that is our problem not theirs.** Their arms run `max-num-seqs 128` and
+report c1..c128 -- the unoptimized baseline saturates at c16 777 / c32 777 with TTFT exploding to 3.4 / 8.4 / 18.5 s, while
+the optimized MTP-3 arm reaches c16 977, c32 1,259, c64 1,516, c128 1,709 with every user above 21.2 tok/s. Our serve runs
+`--max-num-seqs 16` **per engine**, so c32 and beyond are unreachable without a restart. That is a config change, not code.
+
+**How much weight the "0ULP lossless" headline deserves: less than the README claims, and one thing more than I first
+thought.** Of the shipped JSONs, only `16a_final_0ulp_oracle.json` carries oracle fields (`oracle_ok: true`,
+`oracle_max_logprob_diff: 0.0`, `oracle_mismatches: []`) -- and that is a no-spec run at short/4k contexts. The three arms that
+produce the advertised numbers (`nospec.json`, `mtp3.json`, `dflash2.json`) carry **no oracle fields at all**, and the
+"bit-exact inference requires deterministic reduction ordering, full-precision accumulation of recurrent states, and zero-ULP
+lossless weight encoding" sentence is prose in the suite metadata, not a measurement. So: losslessness is evidenced for one
+configuration and asserted for the fast ones. Against that, their reproducibility is at least self-consistent (three decode
+trials: 170.63 / 170.61 / 170.60), and their oracle probe is the same instrument we built (`max_logprob_diff`) -- now the third
+time that metric shows up as a *release gate* elsewhere rather than as our curiosity.
+
+**The one mechanism in their losslessness recipe that we lack** (checked locally, no window): they keep GDN state in f32.
+Our wheel with the default `mamba_ssm_cache_dtype="auto"` puts the **recurrent state in the model dtype, bf16**
+(`model_executor/layers/mamba/mamba_utils.py:104-110` -- `_mamba_state_dtype` returns `conv_state_dtype` when `auto`; the
+fp32 default exists only in `kda_state_dtype`, a different calculator), and `serve/native.sh` passes no
+`--mamba-ssm-cache-dtype` (the flag exists in 0.32.0, default `auto`). 30 GDN layers accumulate recurrent state across the
+whole sequence in bf16 on our box. That is a candidate contributor to our G11 residual and to the MTP=1 drift -- one flag and
+one measurement.
+
+**Tension with gate G18 worth stating plainly**: they serve bf16 KV on 2x32 GB at 131k context and never publish a KV pool
+size, so nothing in this repo supports "KV quantization is necessary for this model on R9700". Our fp8/nvfp4 line is about
+256k-1M context and concurrency, which their config does not attempt. Their receipts do not challenge G18; they do remind us
+that KV bits are one lever among several, and not necessarily the cheapest one at 131k.
+
 ## The checkpoint is QAT'd for an NVFP4 KV cache: the claim is true, and on this box the blocker is kernels, not quality (2026-12-04)
 
 Someone asserted the model was "trained with KV in fp4". Checked rather than argued, and **it is true**. vLLM's own recipe
@@ -714,6 +780,25 @@ MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k TP=2 DP=2 bash serve/native.s
   *slope* by booting bf16 KV (`R9K_QSA_KVF8=0 KVDTYPE=`) and comparing `MODE=answers` + GSM8K to the fp8 numbers -- a window,
   not a code change; (b) match NVFP4's layout (e2m1 + a scale per 16 values) instead of guessing MXFP4, since that is what the
   checkpoint was trained on.
+* **Raise the concurrency ceiling and re-measure.** Production runs `--max-num-seqs 16` per engine; every external receipt we
+  have (Radiance c1..c128; boxwrench's agentic runs; sincoice's 632-question suite) works at 32-128, so our numbers simply do not
+  exist above c16. Next window: an `NSEQ=64` arm (config only, no code) with the probe ladder and p95 TTFT, plus the G16 effect
+  gate **under load** -- concurrency changes numerics too, and nobody has checked that either.
+* **Try `--mamba-ssm-cache-dtype float32`** (gate G19). Radiance keeps the GDN state in f32 and names it as a requirement for
+  bit-exactness; our default resolves to bf16. One flag, one measurement: G16 + `ple_history_gate` + logprob spread + pool cost.
+  If it closes most of G11's residual, it also reopens MTP with a much better story.
+* **G15 (MoE/step cost on gfx1201) now has two external witnesses and still no local number.** Radiance's *unoptimized*
+  baseline decodes this model at 157.8 tok/s on 2xR9700 against our ~100 on 4; sincoice rewrote the block-FP8 MoE core from
+  63.51 ms to 12.50 ms. The next step is not writing a kernel -- it is measuring our own per-step cost (MoE and attention
+  timing from one short profile run) so we know which of the two is the wall.
+* **`RadixArk/Qwen4-35B-A3B-Dflash2`: an 8-token block-diffusion drafter for this exact model**, outside vLLM's MTP. In
+  Radiance's receipts DFlash2 runs 293 -> 245 tok/s from 0.6K to 124K context against no-spec 180 -> 168 (1.6x, TTFT unchanged)
+  -- a drafter whose benefit barely decays with depth, the opposite of our MTP experience. **Not verified to exist as a public
+  checkpoint** (would need Hugging Face; not fetched), and integrating a non-MTP drafter into vLLM is its own project. A lead,
+  not a plan.
+* **Rotated int8 experts (`fwht128`, group 128, bf16 scales, RTN with search)** are a quantization path for RDNA4 that needs no
+  fp4 hardware -- directly relevant to our 4-bit-experts / MXFP4 / FlyDSL items, and a reminder that the step below fp8 weights
+  is not only 4-bit.
 * **AITER is not installed here** (`find_spec('aiter')` and `flydsl` both false) while upstream's `amd` column for *this very
   model* sets `VLLM_ROCM_USE_AITER=1`. Untried on gfx1201; the QSA indexer and fused-MoE paths are where it would matter.
 * **`--attention-config.indexer_kv_dtype` (fp8/mxfp4/nvfp4) exists in the pinned config but only `minimax_m3` reads it**; the
