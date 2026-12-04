@@ -446,6 +446,31 @@ elif [ -n "${KVDTYPE:-}" ]; then
 fi
 export R9K_QSA_KVF8
 
+# nvfp4 KV on this backend is ALLOCATION ONLY until the e2m1 writer and reader land (gate G18, P3/P4). The plugin raises
+# for any real checkpoint rather than serving a pool full of garbage -- so refuse HERE, before the GPUs are taken from
+# production, instead of failing after the stop.
+if [ "${KVDTYPE:-}" = nvfp4 ] || [ "${KVDTYPE:-}" = nvfp4_4over6 ]; then
+  if [ "${KVDTYPE:-}" = nvfp4_4over6 ]; then
+    echo "KVDTYPE=nvfp4_4over6: this stack implements plain nvfp4 only -- the 4over6 scale rule has no encoder in the" >&2
+    echo "  pinned wheel and we refuse to guess it (r9700_vllm/utils/nvfp4.py, gate G18)." >&2
+    exit 1
+  fi
+  : ${R9K_QSA_KVF4:=1}
+  export R9K_QSA_KVF4
+  case " ${EXTRA:-} " in
+    *" --load-format dummy "*)
+      echo "r9700: KVDTYPE=$KVDTYPE with a dummy load -- probing the packed pool/page math only (gate G18 P2)." ;;
+    *)
+      if [ "${R9K_KVF4_FORCE:-0}" != 1 ]; then
+        echo "KVDTYPE=$KVDTYPE: nvfp4 KV for ROCm QSA is allocation-only (gate G18)." >&2
+        echo "  The page math is wired (compat/qsa_kvf4.py); the e2m1 writer (amd/ops/qsa_prepare.py:_to_dst_dtype) and" >&2
+        echo "  the reader (kernels/r9k_qsa.hip) are not, so the plugin raises rather than serving garbage. Probe it with:" >&2
+        echo "    MODEL=... KVDTYPE=$KVDTYPE EAGER=1 CTX=32k EXTRA='--load-format dummy' bash serve/native.sh" >&2
+        exit 1
+      fi ;;
+  esac
+fi
+
 # The MoE gate cap, baked. Four launches on this box have died inside r9k_router_gemm_kernel<8, 2, true>: two on
 # 2026-11-04 (notes/launch-methodology.md section 12) and two on 2026-11-08 (notes/bug-router-gemm-oob.md). The
 # 11-04 discriminator was this cap at 4: 9 h 37 m of real traffic, zero illegal-access lines, zero

@@ -28,6 +28,10 @@ TESTED = {
     # 0.33.0 is arm B of the pin comparison, 2026-11-08: the patch logged its install line, and the full native
     # protocol (probe32, ladder, GSM8K+needles, sanity_stress to 2x, soak) passed -- notes/vllm-0.33.md.
     "qsa_kvfp8": (("e4a5b5537", "0.32.0", "0.33.0"), "vllm: an fp8 main KV cache in the ROCm QSA path (the NVIDIA reader already has one)"),
+    # nvfp4 main KV cache for Qwen4Exp QSA on ROCm (compat/qsa_kvf4.py). Written against 0.32.0; **the pin records what it
+    # was written to, not a passing gate** -- the first boot is the gate G18 P2 probe (dummy load, CTX=8k, eager), which
+    # has not run yet. Retired upstream when the ROCm QSA path takes an e2m1 KV page on its own.
+    "qsa_kvf4": (("0.32.0",), "vllm: nvfp4 (e2m1 + e4m3 block scales) main KV cache in the ROCm QSA path"),
     # stock's per-expert MoE placement batched into runs of adjacent slices (moe/h2dbatch.py): RoutedExperts._load_w13
     # and _load_w2 -- 147,912 pageable copies a rank, 15.0 GiB, 34.5 s of copy wall at 0.33-0.52 GB/s
     "moe_h2d_batch": (("0.32.0",), "vllm: batched expert weight placement in RoutedExperts"),

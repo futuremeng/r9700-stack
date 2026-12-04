@@ -68,6 +68,12 @@ def register() -> None:
         from .compat import qsa_kvfp8
         if qsa_kvfp8.patch():
             done.append("patch:qsa_kvfp8")
+    if not _disabled("qsa_kvf4"):
+        # nvfp4 KV for QSA on ROCm: allocation/page math only until the e2m1 writer and reader land (gate G18, P3/P4).
+        # It raises for a real checkpoint on purpose, so a probe can allocate a packed pool without ever serving garbage.
+        from .compat import qsa_kvf4
+        if qsa_kvf4.patch():
+            done.append("patch:qsa_kvf4")
     # REMOVED 2026-11-21: compat/mm_ocr_pass.py, which read a picture with k narrow per-line asks and put the text in
     # the prompt. It worked (CER 96.8% -> 32.3%) and its premise was refuted the same day: pictures were unreadable
     # because the vision tower was split across the TP ranks, and `MM_TP_MODE=data` makes the model read them exactly.

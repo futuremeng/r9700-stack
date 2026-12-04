@@ -42,8 +42,12 @@ notes = open(os.path.join(ROOT, "notes", "qwen4-35b-a3b.md")).read()
 # ---- what the launcher promises today ----
 ck("the family default KV dtype is still fp8_e4m3 behind R9K_QSA_KVF8",
    ": ${R9K_QSA_KVF8:=1}" in src and ": ${KVDTYPE:=fp8_e4m3}" in src)
-ck("the launcher never defaults to an nvfp4 KV dtype (the backend would refuse it)",
-   "KVDTYPE:=nvfp4" not in src and "KVDTYPE=nvfp4" not in src)
+ck("the launcher never DEFAULTS to an nvfp4 KV dtype (it is reachable only by an explicit KVDTYPE=)",
+   "KVDTYPE:=nvfp4" not in src and '"--kv-cache-dtype" "nvfp4"' not in src)
+ck("nvfp4 is reachable but guarded: the launcher refuses it unless the load is dummy (allocation-only, gate G18)",
+   "R9K_QSA_KVF4" in src and "allocation-only" in src and "--load-format dummy" in src)
+ck("and the compat patch that makes nvfp4 possible is opt-in and refuses a real checkpoint",
+   'os.environ.get("R9K_QSA_KVF4", "0") != "1"' in open(os.path.join(ROOT, "r9700_vllm", "compat", "qsa_kvf4.py")).read())
 ck("the launcher says out loud that the model is QAT'd for NVFP4 KV and this wheel refuses it",
    "QAT" in src and "nvfp4" in src and "R9K_QSA_KVF8" in src)
 
