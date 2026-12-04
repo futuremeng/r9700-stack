@@ -1,5 +1,33 @@
 # Changelog
 
+## 看了 `Maxrio9/Qwen4-Basalt-NVFP4`：引擎不能用（Blackwell-only），但它把**真正能动的速度杆**指出来了——不是 MTP 加深，而是 **DFlash2 drafter**，而且**我们 pin 里已经有加载器**，只有一行白名单拒绝（gate G22，2026-12-04，全程 CPU、零 GPU、零权重下载）
+
+`Maxrio9/Qwen4-Basalt-NVFP4` 是引擎 **Basalt**（`jesdga95/basalt`，2,768 star、MIT、C++/CUDA）的 **recipes + receipts 仓库**：2,641 文件里 2,592 个是收据。Basalt **只支持 NVIDIA Blackwell `sm_120`/`sm_121` + CUDA 13**，明确写了 Ampere/Ada/Hopper 不支持 —— 所以我们这台 4×R9700 用不上，它是见证人和方法学来源，不是引擎候选。（Qwen4 支持当天刚进 Basalt 上游：PR `#1263`，32 commit，+16,284/−396。）
+
+**它的并发曲线给了 c16 平台一个我们没有的透镜。** `gate_pass.json` 里有 c1/c4/c8/c32/c64：RTX PRO 6000 96 GB 是 c1 e2e 329.32 / decode 493.03；c8 e2e 551.71 / **decode 1,215.40**；c32 e2e 624.63 / decode 1,707.09；c64 **e2e 678.53 / decode 2,114.45**，37,306 MiB，0 OOM。两件事：(1) 他们**分开报 e2e 和 decode**，我们 `probe32` 报的是 e2e，c8 时 decode 表是 e2e 的 2.2 倍，所以「我们 c16 聚合 ~840 vs 他们 c64 e2e 679」这类比较必须先说清是哪个口径；(2) 他们 e2e 从 c8 到 c64 只涨 **1.23x**，而 decode 涨 **1.74x** —— 即使步成本低得多的引擎也在 prefill/step 侧饱和。这是「c16 平台是步成本（G15）而不只是批上限」的第二个独立见证。
+
+**他们用 `--kv int8`，不是 4-bit KV** ——哪怕卡有原生 FP4 tensor core、包是 NVFP4 权重。也就是说「checkpoint 为 NVFP4 KV 做过 QAT」（G17）不等于已知最快的服务栈在用 NVFP4 KV。这不推翻 G18（int8 和 fp8 都是 8 bit，可能只是他们 kernel 只支持 int8），但「4-bit KV 显然是赢」这句话目前没有任何人在这个 checkpoint 上演示过；我们测到的 +49.1% 是**分配**增益，不是速度。
+
+**顺带两个包的事实**：`RadixArk/Qwen4-35B-A3B-NVFP4`（35 文件，`architectures: ["Qwen4MoeForConditionalGeneration"]`，有 `hf_quant_config.json`）—— 证实了我们 shim 的 `qwen4_moe -> qwen4_exp` 映射就是未来包的形状，而且 **gate G6（`hf_quant_config.json`）第一次有了真实靶子**。不要和我们的 `Qwen/Qwen4-35B-A3B-FP8` 混：那是 NVFP4 **权重**，gfx1201 上没有 NVFP4 线性快路（`vllm#66130` 加的是 FlyDSL **MXFP4**，仍未合并，MXFP4 ≠ NVFP4），下它花 ~30 GB 换不到任何东西。
+
+**方法学可直接抄**（他们的发布门槛）：出厂频率 + 全程 NVML；**`temperature=0` 贪心 token-ID 位一致，且同时在 c=1 和 c=4/c=8 并发下**对钉住的控制构建与自己的 `--spec 0` 基线都 100% 一致；冷启动匹配 A/B/A（或 A/B/B/A）括号，候选必须赢过两侧对照；收据与 SHA 进仓库、私有校准数据不出。这正是我们 2026-10-04 那次 Radiance 过载测出 18/900、21/960 错答时**他们没测过**的那道门。另外他们有我们 G18 P5 该抄的量化质量梯子：按 prompt 类别（code/prose/structured 及 8k）记 `ppl`、`kl_mean/kl_p95/kl_max`、`top1_agree`、`ppl_ratio_vs_reference`、`greedy_prefix_match`（其 int8 KV 臂：`kl_mean 0.026`、`ppl_ratio 0.985`、`top1_agree 0.934-0.961`）。还有个坑映射到我们身上：他们引擎的 `--answer-room auto` 会在 200 token 截断思考并强制每请求重新 prefill 8,392 token，把 TTFT/decode 全弄脏 —— 我们的对应物就是 `reasoning_effort`（G13）必须钉死。
+
+## G22 打开：DFlash2 才是这个家族的 drafter 路线，我们 pin 里已经有它
+
+因为 G21 刚量到 **MTP 加深是死的**（深度 2 相对深度 1 是 0%），而世界上那些 Qwen4 大投机数字用的都不是加深 MTP：
+
+* `RadixArk/Qwen4-35B-A3B-Dflash2`（HF，2026-12-03 建）：**为这个 target 训练的 drafter**。395,158,784 参数、单个 bf16 safetensors（~754 MiB）、5 层因果 GQA（16 q / 2 kv，head_dim 128）、sliding 2048、`block_size 8`（锚点 + 7 提案）、selector rank 256 / top-k 16、aux 目标层 **`[19, 23, 27, 31, 35]`**、drafter KV **5,120 B/token**、max positions 1,048,576。
+* **我们的 wheel 已含全套**：`model_executor/models/registry.py:636` `"DFlash2DraftModel": ("qwen3_dflash2", "DFlash2Qwen3ForCausalLM")`、`model_executor/models/qwen3_dflash2.py`、`v1/worker/gpu/spec_decode/dflash2/speculator.py`（Triton，不是 CUDA-only），按 drafter 架构在 `spec_decode/__init__.py` 分派。生产日志本来就是 **`Using V2 Model Runner`**，我们的 `R9kQwen4ExpMTP` 已经走的就是这套 speculator 框架（`Capturing model for speculator...`）—— 不是另一条引擎路径，就是我们正在走的那条。
+* CPU 侧配置探针（`EngineArgs(...).create_engine_config()`）把目标、drafter 都解析成功了，然后死在 `model_executor/models/config.py:951`：`NotImplementedError: Qwen4Exp speculative decoding supports only its native MTP checkpoint and linear n-gram proposers`。
+
+上游已有完整的 blocker 地图与补丁：`vllm#56088` 列五个 blocker，`PixelML/deepspec-qwen38-flash-next`（MIT）公开三个 diff + 8 KB adapter overlay。对着**我们的 pin** 逐条判定：blocker 1（V1 runner 无 PLE 输入）**moot**，我们跑 V2；blocker 2（`get_mtp_target_hidden_states()` 返回 None 未防护）在我们 wheel 里**这个访问器根本不存在**（只有 `deepseek_v4*`），不是我们的 blocker；blocker 3（`sample_from_anchor` 抛错）存在但 DFlash2 包不含该 key，不触发；**blocker 4 就是撞到的墙**（修 PR `vllm#56295` needs-rebase、`vllm#66787`）；blocker 5（adaptive verification 与 GDN 后端结构不兼容）只有 `dspark` 的 `enable_adaptive_verification` 会走到，不用自适应验证就不绑。
+
+不是 bug 而是缺特性：目标必须交出**训练时那套 HyperConnection 边界的 aux hidden states**。`vllm#66787` 就是它，而且它的措辞正是陷阱：旧捕获「captured states that do not match the HC-mean inputs used to train the DFlash2 drafter」——**捕错了不会崩，只会把接受率静默砍半**。它的独立验证数字才是开这个门的理由：官方 FP8 包、DFlash2 K=4、4×H200 TEP4，**平均接受 2.59 / 2.69 / 2.74 / 2.75（C1/C4/C16/C64）**，三次重复一致到 ±0.03；错误捕获下只有 1.92 / 2.01 / 2.04 / 2.04。对照我们 G21：MTP=1 是 **0.812 accepted/draft**（深度 2 塌掉）。`PixelML` 还量到 `num_speculative_tokens=5` 最快、`7` 接受长度最高但更慢 —— 和我们 G21 同一课（更深不更好），但用的是一个真的好的 drafter。
+
+**体量与新发现的坑**：`#66787` 改动是 `vllm/models/qwen4_exp/**nvidia**/model.py` **+109/−8** + `config.py` +4/−2 + 309 行测试 —— 也就是说**上游只给 NVIDIA 路径写了捕获，我们用的是 `amd/model.py`，AMD 侧没人写**。PixelML 的 overlay 也是 6 文件 12 hunk、基于 9 月的旧布局（`vllm/v1/spec_decode/dflash.py`），我们 pin 已重命名为 `v1/worker/gpu/spec_decode/dflash/speculator.py`，不是逐行能套。再加上 spec decode 在我们的 GDN/PLE 栈上正是 G11 漂移的那台机器：我们 pin 有 `--use-replayssm`，但 RecoverSSM ops 只有 `kimi_k3`，Qwen4Exp 的是未合并的 `vllm#58863`。所以任何 drafter 臂都必须重跑漂移门（`ple_history_gate`、深度 `MODE=answers`），不能只看吞吐。
+
+新增 `tests/test_dflash2_support.py`（纯 CPU，12 项全绿）：钉住「pin 里有 DFlash2」「allowlist 仍拒绝」「RecoverSSM 只有 kimi_k3」「我们自己已经 patch 过 `SpecDecodeBaseProposer.__init__`（`mtp_allowlist`）」，并在上游合并 #56295/#66787 时故意失败报警。下一步 S1（读 diff 对着本 wheel 判断插件能否承载）**不需要停机窗口**。
+
 ## G19 关门：`MAMBA_SSM=float32` 量了三次开机，结论是**我们自己记错了一件事**——这个家族的 GDN 递归状态**早就是 float32**（2026-12-04，停 16:01:40 -> 恢复回答 16:31:05 = 29.4 分钟，三次开机）
 
 计划原本是：f32 状态若压住 G11 残留，就把 MTP=1（实测 +48% 聚合、+52% 单流）重新打开。两个 Radiance fork 都把

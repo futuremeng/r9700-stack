@@ -96,6 +96,7 @@ pre-flight now judges the per-rank pinned total rather than the shared promise |
 | G21 speculative depth (MTP=2 vs MTP=1) | **MEASURED CLOSED 2026-12-04: depth 2 buys 0%.** Three arms one window, same shape/probe: @16 aggregate 1,238-1,262 (MTP=1) vs 1,228-1,247 (MTP=2) vs 835-841 (MTP=0); power 201 vs 217 vs 178 W; pool 2,428,333 vs 2,383,309 vs 2,902,889. Mechanism from the engine's own counters: accepted/draft 0.812 at depth 1, 1.242 at depth 2 with **position-0 80.7% / position-1 43.5%** (conditional 53.9%) -- the reused MTP block is ~half as good on its second pass, exactly as `speculative.py:1381` warns | depth 2 is not worth another boot. If long-context speculative work is wanted, the external evidence says change the drafter (Radiance's u2 head + exact top-8 rerank; DFlash2's 8-token block diffusion), not the depth |
 | G20 AITER on RDNA4 (`AITER=1`) | **MEASURED CLOSED 2026-12-04: 0%.** Paired same-day boots, production shape: @16 835-846 vs 835-841 agg, @32 unchanged, power median 178 W both, KV pool and graph pool unchanged, `MODE=answers` identical (14/14, moved-and-wrong 0), depth curve prefill -1..-4% / decode in noise. Nothing visible attached: registration line byte-identical (md5 `430fb68b`), AR still PYNCCL + our `r9k_ar`/`ar4`, `[aiter] import` lines present in both boots. Consistent with our plugin owning this model's hot paths -- unproven until G15 | default stays off. Re-run when RDNA4 AITER kernels land (aiter#9015, #7558) or a pin brings the newer `amd-aiter` line |
 | G19 GDN recurrent-state dtype | **CLOSED 2026-12-04 -- and our premise was wrong: this family already runs f32.** CPU-side probe on the pinned wheel: `Qwen4Exp*.get_mamba_state_dtype_from_config` returns `['torch.bfloat16', 'torch.float32']` with `mamba_ssm_cache_dtype="auto"`, and the same with `float32` passed -- so conv state is bf16, recurrent state **f32 by default**, and `--mamba-ssm-cache-dtype float32` is a no-op here (boots byte-identical: pool 2,902,889 and `Padding mamba page size by 0.76%`). The bf16 claim came from reading the generic `_mamba_state_dtype` calculator in the 0.34 audit, which is not the calculator this family uses. Measured anyway (three boots): MTP=0 history gate 3/48 vs 4/48, effect gate identical, @16 834-846 vs 835-841, power 181 vs 178 W; MTP=1 history gate 12/48 vs 13/48 | Nothing to change: this is **parity** with Radiance's `state-cache-dtype: f32`, not a gap. The G11/MTP drift is not a state-dtype problem -- the leading suspect stays MoE top-k near-ties (`ROUTED=1` returned two distinct routings for one probe), and G15 is the route |
+| G22 a drafter that is **not** MTP (DFlash2) | **OPEN, S0 settled on CPU 2026-12-04.** Our pin already ships the drafter (`DFlash2DraftModel` -> `qwen3_dflash2`; `v1/worker/gpu/spec_decode/dflash2/speculator.py`, Triton) and production already runs the V2 runner + that speculator framework, so the wall is one allowlist: `model_executor/models/config.py:951` raises `NotImplementedError: Qwen4Exp speculative decoding supports only its native MTP checkpoint and linear n-gram proposers`. Behind it sits target-side HyperConnection aux-state capture (vllm#66787); the blocker map is vllm#56088 and the patches are public (vllm#56295, PixelML's 3 diffs + 8 KB overlay). Published DFlash2 acceptance on this family: **2.59-2.75 accepted tokens per verify step** vs our MTP=1 **0.812** | S1 read the diffs against this wheel (no window) -> S2 dummy boot with the drafter to find the next blocker -> S3 accepted-tokens-per-verify-step at c1/c16 -> S4 throughput plus the drift gates. `tests/test_dflash2_support.py` pins S0 and fails on purpose when upstream merges the fix |
 | G18 NVFP4 KV on RDNA4 (the build) | **P1+P2 DONE 2026-12-04.** Contract `r9700_vllm/utils/nvfp4.py` + `tests/test_nvfp4_kv.py` (19/19); patch `r9700_vllm/compat/qsa_kvf4.py` + `tests/test_qsa_kvf4.py` (11/11, CPU-only) + a launcher guard that refuses `KVDTYPE=nvfp4` before the GPUs are taken. **Measured on the box (dummy weights, TP4/32k/eager/util 0.96): pool 2,509,549 (fp8) -> 3,742,105 (nvfp4) = +49.1%**, i.e. 7,620 -> 5,110 B/token/rank; the format accounts for 2,240 of the 2,510 observed and the remainder is left unexplained. **Both predictions falsified**: the attention block is 1056 for *both* dtypes (the 448/896/1792 page-doubling model was Flash-Next's), and the gain is 1.491x rather than 1.60x/1.78x because the GDN state and the bf16 indexer caches do not shrink. Engine init completed with the real shapes (15.86 s), all four ranks logged the patch | P3 writer in `amd/ops/qsa_prepare.py:_to_dst_dtype` (uint8 dst, per-16 amax -> e4m3, e2m1 RTNE, `evens | (odds << 4)`); P4 reader `r9k_qsa_attn_f4` in `kernels/r9k_qsa.hip`; P5 the bf16/fp8/nvfp4 effect ladder. Real weights are refused until then (`R9K_KVF4_FORCE=1` is the escape). Extrapolated production pool ~4.33M tokens -- an extrapolation, to be re-measured with real weights |
 | G17 KV precision vs the training recipe | **CLAIM VERIFIED 2026-12-04**: this checkpoint is **QAT'd for a native NVFP4 KV cache** (vLLM recipe page for this repo, updated 2026-12-04: "trained with quantization-aware training for a native NVFP4 KV cache (`--kv-cache-dtype nvfp4`), about 3.6x smaller than BF16 K/V; the QSA indexer cache uses FP8"). The pack agrees by absence: no `fp4`/`e2m1`/`nvfp4` string anywhere and **zero KV scale tensors** (Flash-Next ships `kv_calibration_report_mtp.json` + `model-kvscales.safetensors`). Our fp8 sits between bf16 and the trained-for precision | runtime check on the pinned wheel: AMD QSA accepts only `auto`/`bfloat16` -- `nvfp4`, `nvfp4_4over6`, `mxfp4` **and `fp8_e4m3` all False**; fp8 runs only via `R9K_QSA_KVF8=1`. So 4-bit KV here is kernel work (e2m1 QSA writer + reader), and quality is *pre-justified* by QAT, which reverses the prior written earlier today. Upstream's `amd` column passes no KV dtype at all, only `--monokernel` (absent in 0.32.0) and `VLLM_ROCM_USE_AITER=1` |
 | G16 answer-level stability (the verdict gate; G11 is the scalpel) | **MEASURED 2026-12-04 on the production shape** (TP4, 256k, graphs, MTP=0, `reasoning_effort=low`): 14 checkable questions x 6 greedy repeats -- **agreement 1.00, replies bit-identical 14/14, all 14 correct, `moved-and-wrong` 0**. Contrast the depth-160 history gate (4/48 answers move), so the residual is shallow at short answers and unmeasured for correctness at long ones. Added after a gate reading was over-claimed (logprob spread treated as a verdict). Trap recorded: the first version graded raw `/v1/completions` continuations and reported **6/14 wrong** on a serve that answers `14 / 27 / 28` correctly through chat -- it was extracting numbers out of the thinking span | `bench/greedy_stability.py MODE=answers` prints per-probe `agree`/`correct`/class and a `moved-and-wrong` summary; any arm (MTP, DP, graphs, KV dtype) is compared on that, not on logprob bits |
@@ -650,6 +651,129 @@ needing re-measurement.
 ship. Move the pin when the thing that justifies it lands (native `qwen4_moe` merged, or an AMD recipe that requires the
 newer `amd-aiter` 0.1.28 line and a ROCm-10 python side), and then run the audit's launch protocol, not a fresh evaluation.
 
+## What `Maxrio9/Qwen4-Basalt-NVFP4` is, and the four things worth taking from it (read 2026-12-04)
+
+**First, the honest answer to "should we use it": no -- it is not an engine we can run.** It is a **recipes + receipts repository**
+(2,641 files, of which 2,592 are receipts) for **Basalt** (`jesdga95/basalt`: 2,768 stars, MIT, C++/CUDA, created 2026-10-06,
+pushed the same day I read it). Basalt is a *Blackwell-only* engine: "built specifically for NVIDIA Blackwell (`sm_120`/`sm_121`) +
+CUDA 13.0+ ... Pre-Blackwell Ampere, Ada, and Hopper GPUs are not supported". There is no ROCm path, so it is a witness and a
+methodology source, not an engine candidate. (Qwen4 support landed in Basalt upstream the same day: PR `#1263`, 32 commits,
++16,284/-396, merged 2026-12-04.)
+
+**1. Same checkpoint, real concurrency curves -- the c16 plateau lens we were missing.** `gate_pass.json` publishes per-card
+numbers at c1/c4/c8/c32/c64, e.g. RTX PRO 6000 96 GB: c1 329.32 e2e / 493.03 decode, c8 551.71 e2e / **1,215.40 decode**, c32 624.63
+e2e / 1,707.09 decode, c64 **678.53 e2e / 2,114.45 decode**, 37,306 MiB peak, 0 OOMs. Two lessons:
+
+* They report **e2e and decode separately**. Our `probe32` numbers are e2e, so prefill dilution is inside them; at c8 their decode
+table is 2.2x their e2e table. Any comparison of our c16 aggregate (~840) to their c64 e2e (679) must say which one it is.
+* Their e2e grows only **1.23x from c8 to c64** while decode grows **1.74x** -- i.e. even a much cheaper engine saturates on the
+prefill/step side. That is evidence our c16 plateau is *step cost* (G15), not merely a batch cap, and it is the second independent
+witness for that reading (the first being Radiance's x1.55-to-c64 curve).
+
+**2. `--kv int8`, not 4-bit KV -- even on a card with native FP4 tensor cores and an NVFP4 weight pack.** Every verified Basalt
+recipe passes `--kv int8`. Their pack is NVFP4 *weights*, not NVFP4 KV. So the checkpoint being QAT'd for NVFP4 KV (our G17) does
+not mean the fastest known serving stack uses NVFP4 KV. That does not close our G18 (int8 and fp8 are both 8-bit; their choice may
+simply be what their kernels support), but it does mean "4-bit KV is obviously the win" is not a fact anyone has demonstrated on
+this checkpoint. Recorded as a counter-witness next to our measured +49.1% *allocation* gain, which is capacity, not speed.
+
+**3. There is an official-shaped NVFP4 weight pack, and it is in the arch our shim exists for:** `RadixArk/Qwen4-35B-A3B-NVFP4`
+(35 files, `architectures: ["Qwen4MoeForConditionalGeneration"]`, has `hf_quant_config.json`). Two consequences: our shim's
+`qwen4_moe -> qwen4_exp` mapping is the confirmed shape for future packs, and **gate G6 (`hf_quant_config.json` draft path) now has
+a real target to test against** instead of a hypothetical. Do not confuse this with our pack (`Qwen/Qwen4-35B-A3B-FP8`): it is
+NVFP4 **weights**, and RDNA4 has no fast NVFP4 linear path in our pin (`vllm#66130` adds MXFP4 via FlyDSL, still open, and MXFP4 is
+not NVFP4). Downloading it to "see" would cost ~30 GB and buy nothing today.
+
+**4. Their verification discipline is the standard we should copy, and it is cheap to state.** Every promoted recipe must satisfy:
+stock factory clocks with NVML telemetry across the timed arms; **100% bit-exact greedy token-ID parity at `temperature=0` against
+both a pinned control build and its own `--spec 0` baseline, at c=1 AND concurrently at c=4/c=8**; cold matched A/B/A (or A/B/B/A)
+brackets so a candidate must beat both flanking control legs; and clean-release separation (receipts and SHAs in, private
+calibration data out). Note what that parity gate is: correctness **under concurrency** -- which is exactly the gate our own
+2026-10-04 Radiance run showed Radiance failing (18/900 bad at conc 9, 21/960 at conc 16) while nothing they published tested it.
+They also carry a **quantization-quality ladder** we should steal for G18 P5: per prompt class (code / prose / structured, and 8k
+variants) they record `ppl`, `kl_mean/kl_p95/kl_max`, `top1_agree`, `ppl_ratio_vs_reference` and `greedy_prefix_match` against an
+fp16 reference -- e.g. their int8 KV arm: `kl_mean 0.026`, `ppl_ratio 0.985`, `top1_agree 0.934-0.961`. Our `MODE=answers` 14-probe
+gate is coarser than that, and for an fp4 KV decision we want their shape.
+
+One hygiene trap of theirs that maps onto us: their engine's `--answer-room auto` silently cut reasoning at 200 tokens and forced a
+full 8,392-token re-prefill per request, distorting TTFT and decode tok/s -- so they require `--answer-room 0` for benchmarks. Our
+analogue is `reasoning_effort` (G13) plus our own probe-length clusters in the request journal: a benchmark that does not pin the
+reasoning setting is measuring the wrong thing.
+
+## The drafter that actually scales on this architecture is not MTP: it is DFlash2 -- our pin already ships the loader, and one config-level line refuses it (gate G22, opened 2026-12-04, settled on CPU with zero GPU and zero weight download)
+
+Found while reading `Maxrio9/Qwen4-Basalt-NVFP4` (the next section says what that repo is). It matters because of what G21 just
+measured: **MTP depth is dead** (depth 2 buys 0% over depth 1; the reused MTP block's position-1 acceptance falls to 43.5%). The
+receipts in the world that show big Qwen4 speculation numbers are not using deeper MTP. They use a different drafter.
+
+**What exists, verified rather than believed:**
+
+* `RadixArk/Qwen4-35B-A3B-Dflash2` (HF, created 2026-12-03): a drafter **trained for this exact target**. 395,158,784 parameters,
+  one bf16 safetensors (~754 MiB), 5 causal GQA layers (16 q / 2 kv heads, head_dim 128), sliding window 2048, `block_size 8`
+  = anchor + 7 proposals, selector rank 256 / top-k 16, `mask_token_id 248077 (<|MASK|>)`, aux target layers
+  **`[19, 23, 27, 31, 35]`**, draft KV cache **5,120 B/token** at bf16, max positions 1,048,576. `library_name: sglang`,
+  `architectures: ["DFlash2DraftModel"]`.
+* Our pinned wheel **contains the whole drafter stack**: `model_executor/models/registry.py:636`
+  `"DFlash2DraftModel": ("qwen3_dflash2", "DFlash2Qwen3ForCausalLM")`, the model file `model_executor/models/qwen3_dflash2.py`,
+  and `v1/worker/gpu/spec_decode/dflash2/speculator.py` (Triton kernels -- not CUDA-only), dispatched in
+  `v1/worker/gpu/spec_decode/__init__.py` by draft architecture. Our production boots say **`Using V2 Model Runner`** and our MTP
+  drafter (`R9kQwen4ExpMTP`) already goes through that same speculator framework (`Capturing model for speculator...`). This is not
+  another engine path; it is the path we are already on.
+* The refusal, measured CPU-side (`EngineArgs(model=shim,
+  speculative_config={"method":"dflash","model":<dflash2 config dir>,"num_speculative_tokens":7}).create_engine_config()`): the
+  target resolves (`Qwen4ExpForConditionalGeneration`), the draft resolves (`DFlash2DraftModel`, and it even overrides the draft's
+  1M max-model-len down to ours), then it dies at `vllm/model_executor/models/config.py:951-957`:
+
+  ```
+  NotImplementedError: Qwen4Exp speculative decoding supports only its native MTP checkpoint and linear n-gram proposers
+  ```
+
+**Upstream state: the fix exists, unmerged, with a map of every blocker.** `vllm#56088` enumerates five blockers to serving a
+DeepSpec DFlash/DSpark drafter against `qwen4_exp` (filed for Qwen3.8-Flash-Next -- the same architecture as this pack), and
+`PixelML/deepspec-qwen38-flash-next` (MIT) publishes the actual diffs: `01-model-runner-none-guard.diff`,
+`02-dflash-speculator-anchor-layout.diff`, `03-qwen4exp-spec-method-allowlist.diff`, plus an 8 KB `adapter/adapter-overlay.patch`
+and a `draft-config.json`. Checked against **our** pin:
+
+| blocker (#56088) | on our pin |
+|---|---|
+| 1. V1 runner cannot prepare PLE inputs (`RuntimeError: PLE inputs were not prepared`) | **moot** -- we boot `Using V2 Model Runner` |
+| 2. V2 runner subscripts a `None` `get_mtp_target_hidden_states()` | that accessor does not exist anywhere in this wheel (only `deepseek_v4*`), so not our blocker |
+| 3. DFlash speculator raises on `sample_from_anchor=True` | present (`dflash/speculator.py:80`), but the DFlash2 pack's `dflash_config` has no such key -> not triggered |
+| 4. `Qwen4Exp` spec-method allowlist omits `dflash`/`dspark` | **exactly the wall we hit.** Fix PRs: `vllm#56295` (needs-rebase), `vllm#66787` |
+| 5. Adaptive verification structurally incompatible with GDN backends | only reached via `dspark`'s `enable_adaptive_verification`; skip adaptive verification and it does not bind |
+
+And the part that is *not* a bug but a feature: the target must emit **auxiliary hidden states at the HyperConnection boundaries
+the drafter was trained on**. `vllm#66787` (`[Model] Capture Qwen4Exp auxiliary states for PP speculative decoding`, open, 18
+comments, updated the day I read it) is exactly that, and its own framing is the trap: the earlier capture "captured states that do
+not match the HC-mean inputs used to train the DFlash2 drafter" -- a wrong capture does not crash, it silently halves acceptance.
+Its independent validation is the number that makes this worth a gate: official FP8 pack, DFlash2 K=4, 4x H200 TEP4, **mean
+acceptance 2.59 / 2.69 / 2.74 / 2.75 at C1/C4/C16/C64** (three repeats, agreeing within +-0.03) versus **1.92 / 2.01 / 2.04 /
+2.04** with the earlier wrong capture.
+
+**Arithmetic against our own G21:** our MTP=1 accepted 44,162 / 55,138 draft tokens = **0.812 accepted per draft**, and depth 2
+collapsed. DFlash2's reported ~2.6-2.75 accepted tokens per verify step is a differently shaped metric, but the direction is not
+subtle: a trained 5-layer block drafter is roughly a 3x better drafter than this pack's single MTP layer. `PixelML` measured
+`num_speculative_tokens=5` as fastest while `7` gave the highest accepted length and was **slower** -- the same lesson as our G21
+(deeper is not better), on a drafter that is actually good.
+
+**Why this is not a flag, and what it would cost:** aux hidden states from 5 HyperConnection boundaries on a target we tune
+through a plugin; a 395M bf16 drafter's weights plus 5,120 B/token of draft KV; graph mode unknown (PixelML's receipts are eager,
+c=1, one boot per arm, and they say so). And spec decode on our GDN/PLE stack is exactly the machinery behind the G11 drift: our
+pin has `--use-replayssm`, but RecoverSSM ops exist here only for `kimi_k3` -- Qwen4Exp's RecoverSSM is the open `vllm#58863` (39
+comments). So any drafter arm re-runs the drift gates (`ple_history_gate`, `MODE=answers` at depth), not just a throughput table.
+For whoever builds it: `vllm#70677` (`[Feat][AMD] dflash2: UltraQuant DFlash2 draft backends and verify decode`) and `vllm#71185`
+(`DMTP: native MTP first token + DFlash2 block drafting`) are open work in the same space.
+
+**Staged plan (each step falsifiable; only S2+ needs the box):**
+
+1. ~~S0: does our pin contain the drafter, and where does it refuse?~~ Done, pinned by `tests/test_dflash2_support.py`.
+2. S1: read the three diffs + the adapter overlay against this wheel; decide whether `r9700_vllm` can carry them the way it already
+   carries `mtp_allowlist` (`r9700_vllm/spec/mtp_rocm.py` patches `SpecDecodeBaseProposer.__init__`).
+3. S2: dummy-weight boot with the drafter (`--load-format dummy`) to find the *next* blocker without paying a real load.
+4. S3: real load, measure **accepted tokens per verify step** (not accept rate -- PixelML's own correction: mean accept probability
+   is not the accepted-prefix probability) at c1 and c16.
+5. S4: only then compare throughput, and re-run `MODE=answers` + `ple_history_gate`; the launch decision stays what G21 said unless
+   the drift gate says otherwise.
+
 ## G19 closed -- and it cost us a correction: this family's GDN recurrent state is **already float32**, so `MAMBA_SSM=float32` was a no-op (2026-12-04, stop 16:01:40 -> answering 16:31:05 = 29.4 min, three boots)
 
 The premise we had recorded was wrong. It came from reading the generic calculator during the 0.34 audit
@@ -1016,6 +1140,16 @@ MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k TP=2 DP=2 bash serve/native.s
   *slope* by booting bf16 KV (`R9K_QSA_KVF8=0 KVDTYPE=`) and comparing `MODE=answers` + GSM8K to the fp8 numbers -- a window,
   not a code change; (b) match NVFP4's layout (e2m1 + a scale per 16 values) instead of guessing MXFP4, since that is what the
   checkpoint was trained on.
+* **The best remaining speed lever found so far is a drafter, not a config flag (gate G22).** Our pin already ships DFlash2
+  (`DFlash2DraftModel` -> `qwen3_dflash2`, `v1/worker/gpu/spec_decode/dflash2/speculator.py`, Triton) and we already run the V2
+  runner plus that speculator framework; the wall is one allowlist (`NotImplementedError: Qwen4Exp speculative decoding supports
+  only its native MTP checkpoint and linear n-gram proposers`, `model_executor/models/config.py:951`), behind which sits
+  target-side HyperConnection aux-state capture. Upstream has the map (`vllm#56088`) and the patches (`vllm#56295`, `vllm#66787`,
+  PixelML's three diffs + 8 KB overlay); published acceptance for DFlash2 on this family is 2.59-2.75 tokens/verify step versus
+  our MTP=1's 0.812. S1 (read the diffs against this wheel) needs no window and is next.
+* **Copy Basalt's promotion gate when we next evaluate an engine or a quantization:** bit-exact greedy token-ID parity at c1 *and*
+  c4/c8 versus a pinned control, cold matched A/B/A brackets, stock clocks + NVML, and a per-prompt-class
+  `ppl / kl_mean / top1_agree / greedy_prefix_match` ladder for quantization arms (G18 P5).
 * **G19 is closed, and it bought a correction rather than a win.** The plan was: set `MAMBA_SSM=float32`, and if it removed the
   G11 residual, MTP=1 (+48% aggregate) becomes defensible. Booting it showed the flag is a **no-op on this family** -- the GDN
   recurrent state is already `float32` by default (CPU-probed: `(bf16, float32)` under `auto`), pool and page padding

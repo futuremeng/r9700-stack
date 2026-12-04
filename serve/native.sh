@@ -760,6 +760,13 @@ fi
 # those 32 rows a step are exactly what is scarce. MTP=3 is the better choice for a single interactive stream:
 # MTP=3 bash serve/native.sh.
 MTP=${MTP:-2}
+# Gate G22 (notes/qwen4-35b-a3b.md), for whoever is tempted by these flags: the drafter that upstream receipts show actually
+# scaling on this architecture is DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, 395M bf16), and this wheel ships its loader
+# (`DFlash2DraftModel` -> `qwen3_dflash2`, Triton speculator, dispatched by the V2 runner we already use). Do not expect a flag to
+# work: `--speculative-config {"method":"dflash",...}` dies at config time with "Qwen4Exp speculative decoding supports only its
+# native MTP checkpoint and linear n-gram proposers" (model_executor/models/config.py:951), and behind that allowlist the target
+# must emit HyperConnection aux hidden states -- which upstream's fix (#66787) implements for `qwen4_exp/nvidia/model.py` only,
+# while we run `qwen4_exp/amd/model.py`. `tests/test_dflash2_support.py` pins all of this and fails when upstream lands.
 # MTP=0 (also accepted: off, none) means no drafter at all. vLLM rejects num_speculative_tokens=0, so until now
 # there was no way to ask for it -- and what it is worth switching off for is a correctness question, not a speed
 # one. Upstream carries open reports of MTP turning generation into a repetition loop on hybrid/PLE models:
