@@ -119,10 +119,22 @@ if [ "$FAM" = qwen4moe ]; then
   # CGSIZES list; the sibling's 32 would want 64-row graphs and 64 resident rows for a model whose per-stream
   # rate nobody on this box has timed.
   : ${NSEQ:=16}
-  # MTP=1 is the whole drafter this checkpoint ships (one mtp layer in the shards), and the correctness control
-  # is MTP=0: the upstream hybrid/PLE repetition reports (vllm#55357) name this architecture tree, and gate G4
-  # is open. Do not raise this above the shipped draft depth at any point; there is no second layer to draft.
-  : ${MTP:=1}
+  # MTP is OFF by default for this family, and that is a measured decision rather than an inherited default
+  # (2026-12-04, gate G11, notes/qwen4-35b-a3b.md). With MTP=1 this serve is not greedy-reproducible: 13/48
+  # answers move between two identical sequential runs, and bench/greedy_stability.py puts the divergence at
+  # generated token 2 -- the first draft/verify step -- with first-token logprobs moving by up to 0.43 nats.
+  # At MTP=0: maxlogp 0.000000 at every depth, 0/16 streams differ at depth 64 and 2/16 at 192, and the history
+  # gate drops 13/48 -> 4/48. The price, steady state on bench/probe32.sh @16 x300 at 256k graphs: aggregate
+  # 1,243-1,251 -> 830-837, per stream 80.3-81.2 -> 51.9-52.4 (about -33%). It also BUYS 19.6% of the KV pool
+  # back (2,428,333 -> 2,903,905 tokens: draft rows do not have to be resident). The drafter was earning real
+  # throughput here -- acceptance 89.2 % isolated (215/241), 80.1 % cumulative under probe traffic
+  # (44,162/55,138) -- which is exactly why it belongs written down as a decision: on 2026-12-04 the call was
+  # answer stability over ~1.5x per-stream decode. MTP=1 is one flag away; ask for it with that trade in hand.
+  # The residual 4/48 at MTP=0 is NOT the drafter: booted with ROUTED=1, one probe repeated 6x came back with
+  # TWO distinct expert routings and exactly two first-token logprob values, while the other five probes were
+  # 1/1 -- the MoE top-k is flipping at near-ties. Still open (gate G11).
+  # Never raise this above 1: the pack ships one mtp layer, there is no second draft depth to ask for.
+  : ${MTP:=0}
 fi
 VENV=${VENV:-$HOME/venv-r9700}
 REPO=${REPO:-$(dirname "$(realpath "$0")")/..}

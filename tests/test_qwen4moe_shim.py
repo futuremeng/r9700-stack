@@ -252,8 +252,10 @@ with tmpdir() as t:
        '--engram-config {"use_thp": true}' in arm, arm[-180:] if arm else "no launch line")
     ck("MTP=0 means no drafter at all, not num_speculative_tokens: 0 (which vLLM rejects)",
        "--speculative-config" not in dry_launch(dst, MTP="0"))
-    ck("and the default boot does carry a drafter (MTP=1 for this family -- the pack ships one mtp layer)",
-       "num_speculative_tokens" in dry_launch(dst))
+    ck("the default boot carries NO drafter (gate G11: answer stability over ~1.5x decode, decided 2026-12-04)",
+       "--speculative-config" not in dry_launch(dst))
+    ck("...and MTP=1 is a one-flag opt-in that still works (the pack ships exactly one mtp layer -- never more)",
+       '"num_speculative_tokens": 1' in dry_launch(dst, MTP="1"))
 
 print("PASS (0 failing)" if not fail else f"FAIL ({fail} failing)")
 sys.exit(1 if fail else 0)

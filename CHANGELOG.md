@@ -1,5 +1,32 @@
 # Changelog
 
+## Stability over throughput: MTP is off by default on this family now (13/48 -> 4/48), and the residual is the MoE top-k flipping at near-ties
+
+Fourth window of the day: STOP 11:07:09 -> answering 11:31:10 = **24.0 min**. The arm was `MTP=0`, chosen because
+gate G11's divergence begins at generated token 2 -- the first draft/verify step.
+
+| @16 x300, 256k, graphs | aggregate | a stream | KV pool | greedy instability |
+|---|---|---|---|---|
+| MTP=1 (acceptance 89.2 % isolated, 80.1 % cumulative) | 1,243-1,251 | 80.3-81.2 | 2,428,333 | 13/48 answers move |
+| **MTP=0 (production now)** | 830-837 | 51.9-52.4 | **2,903,905** | **4/48** |
+
+`bench/greedy_stability.py` at MTP=0 reads **maxlogp 0.000000 at every depth** -- so the 0.43-nat first-token
+wobble we had blamed on prefill was the draft/verify path all along -- with 0/16 streams differing at depth 64 and
+2/16 at 192. `bench/ple_history_gate.py` drops 13/48 -> 4/48. The drafter was earning ~1.5x per-stream decode and
+49% aggregate, and costing 19.6% of the KV pool (draft rows must be resident); the user's call on 2026-12-04 was
+answer stability, and `serve/native-flashnext.sh` now defaults this family to `MTP:=0` with that trade written
+into the comment and pinned by tests (`MTP=1` remains a one-flag opt-in; the pack ships exactly one mtp layer).
+
+**The residual is not the drafter.** Booted `ROUTED=1` (`--enable-return-routed-experts`) and repeated one probe 6
+times: it returned **two distinct expert routings** -- `routed_experts` is a base64 `.npy` of shape
+`(tokens, 40 layers, top-8)` uint8 -- and exactly two first-token logprob values, while five other probes were 1/1
+on both. The MoE top-k is flipping at near-ties. (First analysis attempt diffed the base64 *characters* and
+produced nonsense; the note records the decode recipe so nobody repeats that.)
+
+Two measurement traps we nearly ate: the first two `probe32.sh` samples on a cold MTP=0 boot read 485/528
+aggregate and only the third onward is the 830-837 steady state; and the OpenAI-shaped `logprobs.content` this
+engine does not return made a probe report deltas it had never measured.
+
 ## Gate G11 gets a localization: greedy divergence starts at generated token 2 -- the first draft/verify step -- and the arms to prove it are now one env each
 
 Follow-up to the 13/48 finding, no window taken for the measurement (the two probes run against the live serve).

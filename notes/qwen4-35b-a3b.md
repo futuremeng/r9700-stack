@@ -87,7 +87,7 @@ trick the EXL3 route already uses (`serve/ds41-exl3.sh` composes its dir the sam
 | G2 PLE fp8 loader | **PASSED 2026-12-04 (third boot).** (a) The embedding: `Initialized AMD PLE embedding ...ngram_embedding: quantization_method=Qwen4ExpPLEFp8EmbeddingMethod, weight_dtype=torch.float8_e4m3fn, weight_device=cpu, pinned=True` on all four ranks, under `EngramConfig(cpu_offload=True)` (vLLM's own default, no flag passed); the int6 hook stood aside as designed. (b) The MoE took two tries to stop being our fault: first the plugin's unconditional scale rename, then the *other* half of the same mistake -- re-quating the MTP experts to MXFP4 handed a stock-Fp8 draft MoE parameters it does not have (`mtp.layers.40.mlp.experts has no parameter 'w2_weight_packed'`). Both are per-checkpoint predicates now (`r9700_vllm/utils/scales.py`), and the clean boot says: `Model loading took 11.43 GiB / 43.2 s` a worker, `Available KV cache memory: 16.82 GiB` -> `GPU KV cache size: 1,965,351 tokens` | -- |
 | G3 QSA head_dim | effectively already passed by production: the sibling checkpoint this box serves is `head_dim 256` and the kernel asserts 256, so the number is not new. Still to check on THIS checkpoint: the 16 Q / 2 KV split (sibling: 24 / 2) and `indexer_n_heads 4` | `R9K_QSA=stock` and keep the plugin for the rest |
 | G4 PLE piecewise-replay padding / graphs vs eager | **MEASURED 2026-12-04 at 256k: graphs win, and the PLE shape did not bite there.** Both arms booted: eager `GPU KV cache size: 2,700,483 tokens`, graphs `2,428,333` (graph pool 1.56 GiB a card, actual vs 1.79 estimated). Same `bench/probe32.sh` wave: **@16 graphs 1,243-1,251 tok/s aggregate / 80.3-81.2 a stream; @16 eager 329-330 / 21.4 -- 3.8x.** @32 with NSEQ=16 (so queued) 1,259-1,261. Graphs boot slower: load 41.6 -> 55.0 s; wall 09:35:22->09:38:28 eager vs 09:45:0x->09:49:27 graphs. Host goes 56 -> 75.5 GiB used with graphs (per-rank RSS 16.7 GiB x 4, and the PLE pinned table is mapped in every rank so RSS double-counts; the unique delta is ~19 GiB) -- the tightest this box has read, 18.3 avail. `ple_layer_ids: [2]` is ACTIVE here (unlike the sibling's `None`), i.e. exactly the shape vllm#62675 covers -- and the wheel HAS that fix, which `bench/ple_history_gate.py` confirms at runtime (no history dependence). Retrieval at 106,094 tokens came back correct under graphs; that is not proof for 1m | family default is now `CTX=256k` with graphs ON; `CTX=1m` keeps `EAGER=1` (never booted at that depth -- NOT because of a missing patch) |
-| G11 greedy reproducibility | **OPEN -- the scariest number on this file: 13/48, and it starts at generated token 2.** `bench/ple_history_gate.py` sends N=48 greedy prompts at the live 256k graphs serve, repeats, fires a 16-way burst, repeats again: the burst adds nothing (**13/48** control vs **14/48** after), so no history dependence and no PLE stale tail. The control alone moves 13 of 48 answers. `bench/greedy_stability.py` then localizes it with vllm#62675's own metric: at `max_tokens=1` eight repeats of the same probe are bit-identical for 3 of 4 probes and spread over 6-7 values for the fourth (max \|delta\| 0.43 nats) -- so prefill is usually repeatable but not always. Going deeper: **14/16 streams differ at depth 192, median first-differing token = 2** -- the very first draft/verify step. Not length-related (the same filler at 13/61/205/781/1,549/3,085/6,157 tokens is identical at every length but 3,085; a 16-probe sweep found 3/16 unstable with no relation to `ptok % 64/128/256`) | **MTP=0 first.** Divergence beginning at the first verify step is exactly the fingerprint of vllm#55357 (MTP + PLE index on this architecture tree: "correct first token, garbage from the second"), which this repo ruled OUT for the Flash-Next family because `ple_layer_ids=None` there and the stride counters passed (notes/multimodal-input.md, PROGRESS.md). Here PLE is ACTIVE, so that ruling does not carry. Then `ROUTED=1` to diff `routed_experts` across repeats, then `EAGER=1` |
+| G11 greedy reproducibility | **PARTLY FIXED by turning the drafter off; residual open.** With MTP=1: 13/48 answers move between identical sequential runs, `max_tokens=1` repeats spread first-token logprobs by up to **0.43 nats**, and at depth 192 **14/16 streams differ with median first-differing token = 2** -- the first draft/verify step. Boot **MTP=0**: `maxlogp=0.000000` at every depth, **0/16** streams differ at depth 64, **2/16** at 192, history gate **13/48 -> 4/48**. Not a length effect (identical at 13/61/205/781/1,549/6,157 tokens; only 3,085 moved; no relation to `ptok % 64/128/256`). The residual is MoE routing: with `ROUTED=1`, one probe repeated 6x returned **two distinct expert routings** (shape `(tokens, 40 layers, top-8)`) and exactly **two** first-token logprob values, while the other five probes were 1/1 on both -- **top-k flipping at near-ties** | residual: does the flip come from exact ties (unstable tie-break) or from router logits that are themselves not repeatable? Needs `ROUTED=1` capture at N>=16 probes and a look at whether the two routings differ in one slot only |
 | G5 reasoning parser | **PASSED** with the shipped `qwen3` default: chat came back with `completion_tokens_details.reasoning_tokens` populated (50 of 66) and `content` clean; 200 more requests across the G4 arms all parsed | -- |
 | G10 long prefill | **PASS to 106,094 prompt tokens** under both arms (`bench/needle_long.py` cannot run on this checkpoint at all -- see the tiktoken finding below, so the probe is `bench/depth_probe.py` with the serve's own `usage.prompt_tokens` as the ruler). Cold 106k prefill: 9.81 s eager / 8.95 s graphs = **~11-12k tok/s prefill**; the same haystack re-sent took 0.62 s -> **prefix caching works at 106k depth** on this family | -- |
 
@@ -196,13 +196,18 @@ this family to `CTX:=256k` (262,144) -- deliberately not the small profile, beca
 32,768 would cut the window 8x below the serve this family replaced and nothing downstream would notice until a
 client's long request was truncated.
 
-Live at 10:00:33: `--max-model-len 262144`, `NSEQ=16`, `MTP=1`, graphs ON, `--chat-template …/tokenizer-compat/chat_template.jinja`,
-served name `Qwen4-35B-A3B`, `GPU KV cache size: 2,428,333 tokens` = **9.26 concurrent full-window requests**, 30.2 GiB a card,
-host 75.5 used / 18.3 avail (the tightest reading this box has given -- see the G4 row for what graphs costs in host RAM).
+Live at 10:00:33 (graphs ON, **MTP=1** then): `--max-model-len 262144`, `NSEQ=16`, `--chat-template
+…/tokenizer-compat/chat_template.jinja`, served name `Qwen4-35B-A3B`, `GPU KV cache size: 2,428,333 tokens` =
+**9.26 concurrent full-window requests**, 30.2 GiB a card, host 75.5 used / 18.3 avail (the tightest reading this
+box has given -- see the G4 row for what graphs costs in host RAM). That config is superseded an hour later by the
+MTP decision below; the graphs/pool/host numbers still stand.
 
-**Not measured, and it matters:** `CTX=1m` on this family (still eager-guarded by inheritance), graphs at 32k, any
-`NSEQ` other than 16, `MTP` other than 1 (the acceptance curve at 2/3/4 -- the Flash-Next family's knee is at 4 and
-the 35B pack ships exactly one draft layer, so 1 is the ceiling here anyway), and the whole bf16-parity line (G6).
+**Live now (since 11:31:10):** same except **MTP=0** -- `--max-model-len 262144`, `NSEQ=16`, graphs ON, no
+`--speculative-config`, `GPU KV cache size: 2,903,905 tokens` = **11.08 concurrent full-window requests**.
+
+**Not measured, and it matters:** `CTX=1m` on this family (still eager-guarded by inheritance -- and the patch
+reason for that guard was wrong, see the correction above), graphs at 32k, any `NSEQ` other than 16, `MTP` other
+than 0/1 (this pack ships exactly one draft layer, so 1 is the ceiling anyway), and the whole bf16-parity line (G6).
 
 ## 2026-12-04 GitHub sweep: what already exists for this family and this card that we are not using
 
@@ -252,26 +257,45 @@ Everything below is quoted from the PR/repo text, not measured here, and each li
   fit at 0.96 util. Action: one boot each, `--engram-config '{"use_thp": true}'`, reading the pool line and decode
   rate.
 
+## The MTP trade, measured (2026-12-04, third window, 24.0 min: STOP 11:07:09 -> answering 11:31:10)
+
+Gate G11's decisive arm was `MTP=0`, and it did most of what it promised. What it costs and buys, measured on this
+box at `CTX=256k` graphs, `bench/probe32.sh` at steady state:
+
+| | @16 aggregate | per stream | KV pool | greedy instability |
+|---|---|---|---|---|
+| MTP=1 (acceptance 89.2 % isolated, 80.1 % cumulative) | 1,243-1,251 | 80.3-81.2 | 2,428,333 | 13/48 answers move |
+| **MTP=0 (production now)** | 830-837 | 51.9-52.4 | **2,903,905** | **4/48** |
+
+So the drafter was earning **~1.5x per-stream decode** (+49% aggregate) and costing 19.6% of the KV pool (draft
+rows have to be resident) plus the instability. The call, made explicitly by the user on 2026-12-04: **answer
+stability first**. `MTP=1` is one flag away and the family default now documents that trade in the launcher itself.
+
+Two measurement caveats we nearly got wrong, both recorded so nobody re-reads them as physics: the first two
+`probe32.sh` samples on a freshly booted MTP=0 serve read 485 and 528 aggregate -- **cold**, before prefix caching
+and graph warm-up -- and only the third sample onward is the 830-837 steady state quoted above. And
+`greedy_stability.py`'s first version read OpenAI-style `logprobs.content`, which this engine does not return (it
+sends `token_logprobs` plus a per-position `top_logprobs` dict), so it reported zero deltas it had never measured.
+
 ## How to run gate G11 (every arm is one boot; the probes are already written)
 
 ```bash
-# current config (graphs ON, MTP=1) -- the baseline that shows the problem
+# production config (graphs ON, 256k, MTP OFF) -- the residual 4/48 lives here now
 ~/venv-r9700/bin/python3 bench/greedy_stability.py http://127.0.0.1:8180 16 1,8,64,192
 REPEAT=1 REPS=8 ~/venv-r9700/bin/python3 bench/greedy_stability.py http://127.0.0.1:8180 4
 MODE=lengths   ~/venv-r9700/bin/python3 bench/greedy_stability.py http://127.0.0.1:8180
 ~/venv-r9700/bin/python3 bench/ple_history_gate.py http://127.0.0.1:8180 48 16 160
 
-# the arms, one restart each -- MTP=0 first, because the divergence starts at the first verify step
-MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k MTP=0  bash serve/native-flashnext.sh   # then the probes again
+# the arms, one restart each -- note the polarity flipped when MTP became the default:
+MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k MTP=1   bash serve/native-flashnext.sh  # reproduce 13/48
 MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k ROUTED=1 bash serve/native-flashnext.sh # routed_experts per token
 MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k EAGER=1  bash serve/native-flashnext.sh # graphs out of the picture
 MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k PREFIX_CACHE=0 bash serve/native-flashnext.sh
 ```
 
-If `MTP=0` makes `greedy_stability` read `maxlogp=0, streams differ 0/16`, the drafter is the mechanism and the
-production question becomes "MTP=1 acceptance 89.2 % versus answer stability", which is a call to make with the
-user rather than a bug to fix silently. If MTP=0 does NOT stabilize it, `ROUTED=1` says whether the expert set
-itself moves, and `EAGER=1` says whether it is the graph replay.
+`ROUTED=1` returns `routed_experts` as a base64 `.npy` of shape `(tokens, 40 layers, top-8)` uint8 -- decode it
+with `np.load(io.BytesIO(base64.b64decode(s)))` and diff runs elementwise. That is how the top-k flip was seen;
+nobody should try to read the payload as text (the first attempt diffed base64 characters and produced nonsense).
 
 ## Decisions (do not re-litigate)
 
