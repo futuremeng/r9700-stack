@@ -299,6 +299,10 @@ with tmpdir() as t:
        "one table per DP replica" in dry_launch_all(dst, TP="2", DP="2", ENGRAM_THP="1"))
     ck("and the pre-flight costs the table at the size the boot prints, not a guess (19.07 GiB)",
        "PLE table 19.07 GiB" in dry_launch_all(dst, TP="2", DP="2", ENGRAM_THP="1"))
+    ck("DP with CUDA graphs ON is refused: it OOM-killed this box during graph capture on 2026-12-04",
+       "OOM-killed this box" in dry_launch_all(dst, TP="2", DP="2"))
+    ck("the retry that is still alive is graphs off (EAGER=1), and it reaches the launch line",
+       "--data-parallel-size 2" in dry_launch(dst, TP="2", DP="2", EAGER="1"))
     both = dry_launch(dst, ENGRAM_THP="1", ENGRAM_DPSH="0", ENGRAM_EADP="1")
     ck("the engram knobs compose into ONE --engram-config (separate flags would each silently overwrite the last)",
        '--engram-config {"use_thp": true, "dp_shared_memory": false, "embedding_across_dp": true}' in both,

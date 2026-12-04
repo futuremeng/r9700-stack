@@ -58,7 +58,8 @@ def main():
     # dp_shared_memory=False (vllm/config/engram.py raises on the pair), and ENGRAM_THP=1 with DP>1 turns the
     # sharing default off -- so the combination is either deliberate (say ENGRAM_DPSH=0) or a mistake discovered
     # after the GPUs were taken.
-    early = dp_host_plan(table=0, dp=a.dp, thp=tri(a.thp) is True, dp_shared_memory=tri(a.dpsh), eadp=eadp_on)
+    early = dp_host_plan(table=0, dp=a.dp, thp=tri(a.thp) is True, dp_shared_memory=tri(a.dpsh),
+                         eadp=eadp_on, tp=a.tp)
     if early["refuse"]:
         print(f"r9700: REFUSING -- {early['why']}", file=sys.stderr)
         return 3
@@ -89,7 +90,7 @@ def main():
 
     eadp = eadp_on
     plan = dp_host_plan(table=table, dp=a.dp, thp=tri(a.thp) is True, dp_shared_memory=tri(a.dpsh),
-                        eadp=eadp, shm_avail=shm_avail, mem_avail=mem_avail)
+                        eadp=eadp, tp=a.tp, shm_avail=shm_avail, mem_avail=mem_avail)
     shard = table // (a.tp * (a.dp if eadp else 1))
     print(f"r9700: PLE host budget for TP={a.tp} DP={a.dp}: {plan['why']} "
           f"(about {shard / GIB:.2f} GiB per rank{' spanning DP' if eadp else ''})")

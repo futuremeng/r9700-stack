@@ -349,6 +349,18 @@ if [ "$DP" -gt 1 ]; then
   if [ "$rc" -ne 0 ] && [ "${FORCE:-0}" != 1 ] && [ "${DRY:-0}" != 1 ]; then
     exit "$rc"
   fi
+  # Measured, not modeled: on 2026-12-04 a TP=2 DP=2 boot with graphs ON got through weight load (11.59 GiB a worker,
+  # 70 s) and died during `Capturing CUDA graphs (PIECEWISE)` -- kernel: "VLLM::Worker_DP invoked oom-killer", and at
+  # the kill the kernel summary read ~90 GB of anon plus ~79 GB of shmem/mapped on a 93 GB box. Four ranks at TP2 each
+  # carry a bigger weight share AND a bigger PLE shard, and the graph-capture host cost is per engine. So graphs+DP is
+  # refused here rather than rediscovered in someone's downtime window at minute four; the arm that still has a chance
+  # is graphs OFF plus one PLE shard a rank.
+  if [ "${EAGER:-0}" != 1 ] && [ "${DP_GRAPHS:-0}" != 1 ]; then
+    echo "refusing to launch: DP=$DP with CUDA graphs ON OOM-killed this box on 2026-12-04 (13:08:30, during graph capture)." >&2
+    echo "  retry it graphs-off and with one table shard a rank: EAGER=1 ENGRAM_EADP=1 ... DP=2" >&2
+    echo "  (DP_GRAPHS=1 says you have a reason to relive the measurement)." >&2
+    [ "${DRY:-0}" = 1 ] || exit 1
+  fi
 fi
 
 # Defaults by tensor-parallel size. NBT=8192 / NSEQ=32 are measured at TP4 with everything resident in VRAM:

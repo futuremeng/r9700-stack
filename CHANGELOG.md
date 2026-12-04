@@ -1,5 +1,28 @@
 # Changelog
 
+## TP2 x DP2 booted and was OOM-killed at graph capture: the pre-flight believed a flag instead of the box, and now it doesn't (window: STOP 13:04:26 -> answering 13:17:16 = 12.8 min)
+
+The G14 arm went up: `CTX=256k TP=2 DP=2` brought **two engines** to life (`ApiServer_0/1`, `EngineCore_DP0/DP1`,
+`Worker_DP*_TP*`) with all four ranks loading weights at **11.59 GiB a worker in 70.1 s** — so the topology, the DP flags
+and the KV argument are not the problem. It died at **13:08:30 inside `Capturing CUDA graphs (PIECEWISE)`**: kernel
+`VLLM::Worker_DP invoked oom-killer`, worker exit -9, and at the kill the kernel's summary read **~90 GB anon + ~79 GB
+shmem/mapped on a 93 GB box**. Production was restored to the known shape (TP4, 256k, graphs, MTP=0, pool 2,902,889
+tokens) at 13:17:16.
+
+What was wrong was my pre-flight, not just the config. It printed `PLE table 19.07 GiB x 1 = 19.07 GiB pinned host
+(shared-per-node)` because `dp_shared_memory` resolves to ON at DP>1 — and the box still ran with **four ranks each
+holding a 9.54 GiB shard (38.15 GiB)** plus TP2-sized weight shares plus a per-engine graph-capture cost. So:
+
+* `dp_host_plan` now judges `worst_bytes = max(promised, per-rank x ranks)` and reports both (`pinned_per_rank`,
+  `pinned_all_ranks`); `tests/test_plebudget.py` asserts the arm does **not** fit at 23 GiB free, and that
+  `ENGRAM_EADP=1` (one 4.77 GiB shard a rank) does.
+* `serve/native.sh` **refuses DP with graphs on**, quoting this measurement, with `DP_GRAPHS=1` as the override for
+  anyone who wants to relive it. The graph pool is per engine, and one engine at 256k with graphs already had this box at
+  75.5 GiB used.
+* The retry that is still alive is `EAGER=1 ENGRAM_EADP=1 TP=2 DP=2` — graphs off removes the per-engine capture cost,
+  EADP turns the replica into a shard, and together they fit in 23 GiB. Untried. The KV claim that motivated the arm
+  (TP4 storing a two-head KV store twice: 5,986 B/token/rank against the 5,120 bound) is untouched by this failure.
+
 ## The native launcher is `serve/native.sh` now -- the name that said "flashnext" was a wrong claim at the entry point
 
 `setup.py:recipes()` builds the `--launch` list by **globbing `serve/*.sh` and printing each file's name plus its own head

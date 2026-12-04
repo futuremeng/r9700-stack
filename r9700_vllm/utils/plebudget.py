@@ -60,7 +60,7 @@ def resolve_dp_shared_memory(user: bool | None, *, dp: int, thp: bool, cpu_offlo
 
 
 def dp_host_plan(*, table: int, dp: int, thp: bool = False, dp_shared_memory: bool | None = None,
-                 eadp: bool = False, shm_avail: int = 0, mem_avail: int = 0) -> dict:
+                 eadp: bool = False, tp: int = 0, shm_avail: int = 0, mem_avail: int = 0) -> dict:
     """Decide how many host copies of the table a launch needs, and whether this box can hold them.
 
     Returns {"mode", "copies", "host_bytes", "shm_bytes", "fits", "refuse", "why"}. `refuse` is a hard
@@ -87,16 +87,29 @@ def dp_host_plan(*, table: int, dp: int, thp: bool = False, dp_shared_memory: bo
     else:
         mode, copies, shm = "single replica", 1, 0
     host = table * copies
+    # The box measures what the flag only promises. On 2026-12-04 a TP=2 DP=2 boot with `dp_shared_memory` nominally ON
+    # died during CUDA-graph capture with `VLLM::Worker_DP invoked oom-killer` (kernel summary at the kill: ~90 GB of
+    # anon and ~79 GB of shmem/mapped on a 93 GB box). So the shared number is the HOPE and the per-rank number is
+    # what must actually fit; the difference is table x (dp - 1).
+    ranks = dp * (tp or 1) if tp else dp
+    pinned_per_rank = table // (tp * dp) if (eadp and tp) else (table // tp if tp else table)
+    pinned_all_ranks = pinned_per_rank * ranks
+    worst = max(host, pinned_all_ranks)
     why = (f"PLE table {table / GIB:.2f} GiB x {copies} = {host / GIB:.2f} GiB pinned host "
            f"({mode}); /dev/shm needs {shm / GIB:.2f} GiB")
+    if dp > 1 and tp:
+        why += (f"; worst case across {ranks} ranks (sharing not proven on this box) is "
+                f"{pinned_all_ranks / GIB:.2f} GiB = {pinned_per_rank / GIB:.2f} GiB a rank")
     fits = True
     if shm and shm_avail and shm > shm_avail:
         fits = False
         why += f" -- but /dev/shm has only {shm_avail / GIB:.2f} GiB free, and the wheel falls back to per-replica " \
                f"tables when shared memory cannot hold them"
-    if mem_avail and host > mem_avail:
+    if mem_avail and worst > mem_avail:
         fits = False
-        why += f" -- but only {mem_avail / GIB:.2f} GiB is available; try DP=1, embedding_across_dp (ENGRAM_EADP=1), " \
-               f"or free the page cache before launching"
+        why += (f" -- but only {mem_avail / GIB:.2f} GiB is available, and the pinned table alone can reach "
+                f"{worst / GIB:.2f} GiB across ranks. Try DP=1, embedding_across_dp (ENGRAM_EADP=1, one shard a rank "
+                f"instead of a replica), or free host memory before launching")
     return {"mode": mode, "copies": copies, "host_bytes": host, "shm_bytes": shm,
+            "pinned_per_rank": pinned_per_rank, "pinned_all_ranks": pinned_all_ranks, "worst_bytes": worst,
             "fits": fits, "refuse": False, "why": why}

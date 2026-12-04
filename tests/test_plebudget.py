@@ -64,11 +64,16 @@ ck("saying it out loud wins over the default, in both directions",
    resolve_dp_shared_memory(False, dp=2, thp=False) is False and
    resolve_dp_shared_memory(True, dp=2, thp=True) is True)
 
-p = dp_host_plan(table=t, dp=2)
-ck("TP2 x DP2 by default: ONE host table, shared per node, and /dev/shm has to hold it",
+p = dp_host_plan(table=t, dp=2, tp=2)     # the launcher always passes tp; per-rank sharding is unknowable without it
+ck("TP2 x DP2 by default: the wheel SAYS one host table shared per node, and /dev/shm would have to hold it",
    p["copies"] == 1 and p["mode"] == "shared-per-node" and p["shm_bytes"] == t, str(p["mode"]))
-ck("...so the arm is affordable on this box (47 GiB of /dev/shm, ~23 GiB of RAM free with production up)",
-   dp_host_plan(table=t, dp=2, shm_avail=int(47 * GIB), mem_avail=int(23 * GIB))["fits"])
+ck("but the box gets the vote, not the flag: at TP2xDP2 the per-rank pinned total is 9.54 GiB x 4 = 38.15 GiB",
+   p["pinned_per_rank"] == t // 2 and p["pinned_all_ranks"] == 2 * t and p["worst_bytes"] == 2 * t,
+   f"{p['pinned_all_ranks'] / GIB:.2f}")
+ck("...which is why the arm does NOT fit with 23 GiB free (measured: TP2xDP2 OOM-killed on this box 2026-12-04)",
+   dp_host_plan(table=t, dp=2, tp=2, shm_avail=int(47 * GIB), mem_avail=int(23 * GIB))["fits"] is False)
+ck("ENGRAM_EADP=1 is the way to make it fit at that much RAM: one shard a rank, 4.77 GiB, 19.07 across four",
+   dp_host_plan(table=t, dp=2, tp=2, eadp=True, shm_avail=int(47 * GIB), mem_avail=int(23 * GIB))["fits"])
 ck("but not if /dev/shm is smaller than the table -- then it is per-replica tables whether anyone likes it or not",
    dp_host_plan(table=t, dp=2, shm_avail=int(8 * GIB), mem_avail=int(23 * GIB))["fits"] is False)
 ck("huge pages take the sharing away by THEMSELVES (the wheel resolves dp_shared_memory to False under use_thp)",
@@ -81,9 +86,10 @@ ck("huge pages AND dp_shared_memory=0 is legal, and costs one table PER replica"
    p2["copies"] == 2 and p2["host_bytes"] == 2 * t and p2["mode"] == "one table per DP replica")
 ck("...which is exactly the boot this box cannot afford at 23 GiB available (measured 2026-12-04: 38.15 vs 23.45)",
    dp_host_plan(table=t, dp=2, thp=True, dp_shared_memory=False, mem_avail=int(23 * GIB))["fits"] is False)
-p3 = dp_host_plan(table=t, dp=2, eadp=True)
+p3 = dp_host_plan(table=t, dp=2, eadp=True, tp=2)
 ck("embedding_across_dp is the other way out: one logical table across TP and all DP ranks, no /dev/shm needed",
-   p3["copies"] == 1 and p3["shm_bytes"] == 0 and "all DP ranks" in p3["mode"], p3["mode"])
+   p3["copies"] == 1 and p3["shm_bytes"] == 0 and "all DP ranks" in p3["mode"] and p3["pinned_per_rank"] == t // 4,
+   p3["mode"])
 ck("DP=1 is neither shared nor replicated", dp_host_plan(table=t, dp=1)["copies"] == 1)
 
 # ------------------------------------------------- the two numbers the G14 decision itself rests on
