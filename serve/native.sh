@@ -143,6 +143,10 @@ if [ "$FAM" = qwen4moe ]; then
   # QSA-specific knob becomes reachable: --speculative-config's index_share_for_mtp_iteration ("do MTP iterations
   # reuse the first step's sparse indices?"), which is the exact lever upstream's MTP+PLE/QSA index reports
   # (vllm#55357) point at. Ask for it with MTP=2 SPEC_EXTRA='"index_share_for_mtp_iteration": false'.
+  # Caveat on the word "stability", written 2026-12-04: what was measured is ANSWER MOVEMENT (13/48 -> 4/48), not answer
+  # QUALITY. The verdict-level gate is bench/greedy_stability.py MODE=answers (per-probe agree/correct and a
+  # moved-and-wrong summary; production reads agreement 1.00 with 14/14 identical and correct). If MTP=1's moves turn out
+  # to be benign -- right answer, different wording -- this default is the wrong trade and should be re-decided on that.
   : ${MTP:=0}
 fi
 VENV=${VENV:-$HOME/venv-r9700}

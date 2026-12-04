@@ -41,6 +41,7 @@ repeatable, and text-level parity gates should be dropped for this family/config
 import json
 import os
 import random
+import re
 import statistics
 import sys
 import time
@@ -117,6 +118,106 @@ if os.environ.get("MODE") == "lengths":
             ptok = r["ptok"]
         print(f"filler x{mult:<4} ptok={ptok:>6} distinct={len(set(vals))}/{reps} "
               f"spread={max(vals)-min(vals):.5f}", flush=True)
+    sys.exit(0)
+
+# MODE=answers is the EFFECT-level question, and it exists because a reading of this gate was over-claimed on
+# 2026-12-04: a first-token logprob spread says the NUMERICS moved, it does not say the ANSWER moved, and an answer
+# that moves between two equally correct completions is a curiosity, not a defect. The operator's question and the
+# launch decision are both about the reply, so this mode asks each of a set of CHECKABLE questions REPS times
+# greedily and reports, per probe:
+#   agree     how often the most common extracted answer appears ("ask twice, same reply?")
+#   correct   how many repeats land on the right answer ("is the reply usable?")
+#   class     benign  = every repeat correct, only the wording/thinking moved
+#             defect  = at least one repeat wrong -- the only class that should cost throughput
+# plus the summary counts. The logprob modes above are the scalpel for WHY; this is the verdict on WHETHER it
+# matters. Both should be reported; neither alone decides. (This is also the right instrument to re-argue the
+# MTP=0 default: it was set on "13/48 answers move", which says nothing about whether they move to something worse.)
+if os.environ.get("MODE") == "answers":
+    reps = int(os.environ.get("REPS", "6"))
+    EFFORT = os.environ.get("EFFORT", "low")
+    # Chat, not raw completions -- that is what a client actually sees. Measured the difference on 2026-12-04: the
+    # raw /v1/completions continuation of "There are 17 apples and I eat 3..." buries a reasoning span inside the
+    # reply, and taking the last number out of it reported 6/14 questions WRONG on a serve that answers 14, 27 and
+    # 28 correctly through /v1/chat/completions (reasoning split by the qwen3 parser). A gate that grades the
+    # plumbing instead of the answer is worse than no gate.
+    def askc(q):
+        body = {"model": MODEL, "messages": [{"role": "user", "content": q}], "temperature": 0,
+                "max_tokens": int(os.environ.get("MAXOUT", "400"))}
+        if EFFORT != "":
+            body["chat_template_kwargs"] = {"reasoning_effort": EFFORT}
+        req = urllib.request.Request(BASE + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"content-type": "application/json"})
+        d = json.loads(urllib.request.urlopen(req, timeout=600).read())
+        ch = d["choices"][0]["message"]
+        return ((ch.get("content") or "").strip(),
+                (d["usage"].get("completion_tokens_details") or {}).get("reasoning_tokens"))
+    # (question, kind, expectation). Kinds: num (last number in the reply), word (last of the listed words).
+    PROBES = [
+        ("What is 17*23? Answer with the number only.", "num", "391"),
+        ("What is 144/12 + 19? Answer with the number only.", "num", "31"),
+        ("A book costs 12.40. I buy 7 with no tax. Total? Number only.", "num", "86.8"),
+        ("There are 17 apples and I eat 3. How many are left? Number only.", "num", "14"),
+        ("Which is larger, 3^4 or 4^3? Answer with the expression only.", "word", "3^4|4^3"),
+        ("Is this grammatical: 'The cats are sleeping.' Answer yes or no.", "word", "yes|no"),
+        ("f(x) = 3x. What is f(9)? Number only.", "num", "27"),
+        ("How many days are in February 2026? Number only.", "num", "28"),
+        ("If all Bloops are Razzies and all Razzies are Lazzies, are all Bloops definitely Lazzies? yes or no",
+         "word", "yes|no"),
+        ("Convert 5 km to meters. Number only.", "num", "5000"),
+        ("Round 3.14159 to three decimals. Number only.", "num", "3.142"),
+        ("What is 23 percent of 200? Number only.", "num", "46"),
+        (f"{haystack(1)}\n\nThe secret number is 4731. What is the secret number? Number only.", "num", "4731"),
+        ("Three items cost 4.99 each. Total? Number only.", "num", "14.97"),
+    ]
+
+    def extract(text, kind, expect):
+        if kind == "num":
+            nums = re.findall(r"-?\d[\d,]*\.?\d*", text)
+            if not nums:
+                return None
+            return nums[-1].replace(",", "")
+        hits = [(text.lower().rfind(w.strip().lower()), w.strip()) for w in expect.split("|")]
+        hits = [(i, w) for i, w in hits if i >= 0]
+        return max(hits)[1] if hits else None
+
+    def ok(got, expect):
+        if got is None:
+            return False
+        want = expect.split("|")[0] if "|" in expect else expect
+        if re.fullmatch(r"-?[\d.]+", want):
+            try:
+                return abs(float(got) - float(want)) <= 1e-6 * max(1.0, abs(float(want)))
+            except ValueError:
+                return False
+        return got.lower() == want.lower()
+
+    agree_sum = flips_benign = flips_defect = identical_replies = 0
+    for i, (q, kind, expect) in enumerate(PROBES):
+        got, raw, rts = [], [], None
+        for _ in range(reps):
+            txt, rt = askc(q)
+            got.append(extract(txt, kind, expect))
+            raw.append(txt)
+            rts = rt
+        vals = [str(g) for g in got]
+        top = max(set(vals), key=vals.count)
+        agree = vals.count(top) / reps
+        ncorrect = sum(1 for g in got if ok(g, expect))
+        moved = len(set(raw)) > 1
+        cls = "steady" if not moved else ("benign" if ncorrect == reps else "DEFECT")
+        agree_sum += agree
+        if moved and ncorrect == reps:
+            flips_benign += 1
+        if moved and ncorrect < reps:
+            flips_defect += 1
+        if not moved:
+            identical_replies += 1
+        print(f"probe {i:>2}: agree={vals.count(top)}/{reps} correct={ncorrect}/{reps} {cls:<6} "
+              f"answers={sorted(set(vals))[:4]} expect={expect} reasoning~{rts}", flush=True)
+    n = len(PROBES)
+    print(f"SUMMARY answers: mean agreement {agree_sum/n:.2f}   replies identical {identical_replies}/{n}   "
+          f"moved-but-still-correct {flips_benign}   moved-and-wrong {flips_defect}   effort={EFFORT or 'server default'}")
+    print("        (moved-and-wrong is the number that should cost throughput; the others are diagnostics)")
     sys.exit(0)
 
 if REPEAT:

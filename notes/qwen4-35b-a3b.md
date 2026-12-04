@@ -93,6 +93,7 @@ trick the EXL3 route already uses (`serve/ds41-exl3.sh` composes its dir the sam
 "The TP2 x DP2 arm, tried and killed"). The arm is not dead, but graphs+DP is: retry `EAGER=1 ENGRAM_EADP=1 TP=2 DP=2`, and the
 pre-flight now judges the per-rank pinned total rather than the shared promise |
 | G15 MoE step cost on gfx1201 | **OPEN -- we have no local number.** sincoice rewrote a gfx1201 block-FP8 [128,128] MoE core for this exact quant scheme: **63.51 ms -> 12.50 ms a step (5.08x)**; davetha's engine reports 21.1 -> 4.2 ms on a different model. Ours: `probe32.sh @16` = 830 tok/s aggregate with 3B active parameters is about **5 TFLOP/s of useful work across four cards** -- a lot of headroom, but unquantified | measure our own grouped-GEMM / fused-MoE step cost before chasing anyone else's kernels |
+| G16 answer-level stability (the verdict gate; G11 is the scalpel) | **MEASURED 2026-12-04 on the production shape** (TP4, 256k, graphs, MTP=0, `reasoning_effort=low`): 14 checkable questions x 6 greedy repeats -- **agreement 1.00, replies bit-identical 14/14, all 14 correct, `moved-and-wrong` 0**. Contrast the depth-160 history gate (4/48 answers move), so the residual is shallow at short answers and unmeasured for correctness at long ones. Added after a gate reading was over-claimed (logprob spread treated as a verdict). Trap recorded: the first version graded raw `/v1/completions` continuations and reported **6/14 wrong** on a serve that answers `14 / 27 / 28` correctly through chat -- it was extracting numbers out of the thinking span | `bench/greedy_stability.py MODE=answers` prints per-probe `agree`/`correct`/class and a `moved-and-wrong` summary; any arm (MTP, DP, graphs, KV dtype) is compared on that, not on logprob bits |
 | G5 reasoning parser | **PASSED** with the shipped `qwen3` default: chat came back with `completion_tokens_details.reasoning_tokens` populated (50 of 66) and `content` clean; 200 more requests across the G4 arms all parsed | -- |
 | G10 long prefill | **PASS to 106,094 prompt tokens** under both arms (`bench/needle_long.py` cannot run on this checkpoint at all -- see the tiktoken finding below, so the probe is `bench/depth_probe.py` with the serve's own `usage.prompt_tokens` as the ruler). Cold 106k prefill: 9.81 s eager / 8.95 s graphs = **~11-12k tok/s prefill**; the same haystack re-sent took 0.62 s -> **prefix caching works at 106k depth** on this family | -- |
 
@@ -468,6 +469,37 @@ Three things learned, all of them now in code:
 Production after the failure is the same shape as before it: TP4, 256k, graphs, MTP=0, pool **2,902,889 tokens**,
 answering 13:17:16.
 
+## Effect, not bits: the reproducibility gate gets a verdict-level sibling, and the DP2 verdict moves to throughput (2026-12-04)
+
+The user's push-back was correct and it caught me doing the thing this note warns about elsewhere: I disqualified the
+DP=2 arm partly on "probe 14 came back with **6 distinct first-token logprobs** (-2.43 … -1.23)". That is a statement
+about the numerics, not about the reply. **Reproducibility is a scalpel, not a standard.** What decides a launch is:
+does the same question get the same answer, and is that answer right. `bench/greedy_stability.py MODE=answers` is now
+the verdict-level gate: 14 checkable questions, `REPS` greedy repeats each, reporting per probe `agree`, `correct` and a
+class -- `steady` / `benign` (reply moved, still correct every time) / `DEFECT` (a repeat got it wrong) -- and in the
+summary, `moved-and-wrong`, which is the only quantity that should be paid for in throughput.
+
+**Effect-level baseline of the production shape** (TP4, 256k, graphs, MTP=0, `reasoning_effort=low`, 6 repeats of 14
+questions): **agreement 1.00, replies bit-identical 14/14, all 14 correct, nothing moved.** The residual G11 measured
+elsewhere (4/48 answers move at depth 160) is real but shallow, and **nobody has measured whether those 4 moves changed
+correctness** -- which is exactly the question the MTP=0 default should have been decided on, and still has not been.
+
+The trap that nearly wrote a false record: the first version of `MODE=answers` graded raw `/v1/completions`
+continuations, took the last number out of a reasoning span, and reported **6/14 questions wrong** on a serve that
+answers them correctly (`17-3 -> 14`, `f(9) -> 27`, `February 2026 -> 28`) through `/v1/chat/completions` with the
+reasoning split out. A gate that grades the plumbing rather than the answer is worse than no gate, so the mode now uses
+the chat path, extracts from `content` only, and prints the reasoning-token cost per probe.
+
+**DP=2 (eager, `ENGRAM_EADP=1`), measured** -- fifth window of the day, STOP 13:22:45 -> up 13:26:12 (3.5 min), no OOM:
+pre-flight printed the honest arithmetic (one table sharded across TP x DP, 4.77 GiB a rank, worst case 19.07 GiB), host
+never went below 35.4 GiB available. **The KV claim is confirmed**: each engine reports `GPU KV cache size:
+2,864,165 tokens`, so the box holds **~5.73M tokens (1.97x the TP4 pool)**, and the per-rank cost is 16.59 GiB /
+2,864,165 = **6,242 B/token** -- two ranks per engine, i.e. ~12.5 KB/token box-wide against **23,946 B/token at TP4**.
+The duplication is gone, exactly as gate G14 predicted. The verdict is throughput: single-stream decode **13-14 tok/s**
+(vs 97-102 graphs), `@16` aggregate **170-171** (vs 830-837), `@32` 339-342, TTFT at 131k **13.68 s** (vs 10.68), prefill
+~9.6-11k (vs 12.3-14.5k). Eager costs more than DP saves. DP2 is out on speed; the cross-engine logprob variation it
+shows is a reason it would also be a poor fit for byte-parity-style requirements, but it is not what decided this.
+
 ## What to call the launcher now (2026-12-04): `serve/native.sh`
 
 Everything earlier in this note says `serve/native-flashnext.sh`, and those lines stay as written -- the path still runs, as a
@@ -501,6 +533,13 @@ MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k TP=2 DP=2 bash serve/native.s
   the pinned 19.07 GiB n-gram table (shared per node by default at DP>1; `ENGRAM_THP=1` would make it 38.15 GiB and the
   pre-flight refuses it). Recipe: `MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k TP=2 DP=2 bash
   serve/native-flashnext.sh`.
+* **Re-decide MTP=0 vs MTP=1 on EFFECT, not movement.** The default was set on "13/48 answers move", which says nothing
+  about whether the moved answers are worse. Run `MODE=answers REPS=6` plus `bench/ple_history_gate.py` under `MTP=1` and
+  compare `moved-and-wrong`, not `moved`. If the moves are benign, that trade gives back ~1.5x per-stream decode and ~49 %
+  aggregate, and the default was wrong.
+* **`TP=2 DP=2` is measured and lost on throughput** (eager: 170 vs 833 aggregate at @16; single stream 13-14 vs 97-102),
+  while winning on KV (5.73M vs 2.90M tokens). Graphs+DP OOM-killed (window four). Left open: `TP=2 DP=2` **with graphs**
+  on a box with more host RAM, or with the PLE table shrunk enough that four ranks plus per-engine graph pools fit.
 * **Residual G11 at MTP=0 (4/48 history gate, 2/16 streams differ at depth 192).** With `ROUTED=1` the culprit looks like
   MoE top-k flips at near-ties. Next step is a capture at N>=16 probes asking one question: do the two routings differ in a
   single slot with equal router logits (tie-break), or do the router logits themselves move (non-repeatable reduction)?

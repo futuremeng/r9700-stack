@@ -1,5 +1,34 @@
 # Changelog
 
+## Reproducibility is a scalpel, not a standard: a verdict-level gate (new `MODE=answers`), a production baseline of 14/14, and the DP2 verdict moved to throughput (window: STOP 13:22:45 -> answering 13:39:50 = 17.1 min)
+
+The correction came from outside and it was right: I had disqualified the `DP=2` arm partly because a repeated probe
+returned **6 distinct first-token logprobs (-2.43 … -1.23)**. That is a statement about the numerics. **What decides a launch
+is whether the same question gets the same answer, and whether that answer is right.** So `bench/greedy_stability.py
+MODE=answers` is the verdict-level sibling of the logprob scalpel: 14 checkable questions, `REPS` greedy repeats each, and per
+probe `agree` / `correct` / class (`steady`, `benign` = reply moved but still correct, `DEFECT` = a repeat got it wrong),
+summarised as **`moved-and-wrong`** — the only quantity worth paying throughput for.
+
+**Baseline for the production shape** (TP4, 256k, graphs, MTP=0, `reasoning_effort=low`, 14 questions x 6 repeats):
+**agreement 1.00, replies bit-identical 14/14, 14/14 correct, `moved-and-wrong` 0.** Against that, the residual G11 (4/48
+answers move at depth 160) is shallow at short answers — and **whether those 4 moves change correctness has never been
+measured**, which is exactly what the MTP=0 default should have been decided on. New open item: re-run `MODE=answers` plus
+`bench/ple_history_gate.py` under `MTP=1` and compare `moved-and-wrong`; if the moves are benign, the default was wrong and
+~1.5x per-stream decode is handed back.
+
+A trap worth pinning, because it nearly wrote a false record: the first `MODE=answers` graded raw `/v1/completions`
+continuations and pulled the last number out of a thinking span, reporting **6/14 questions wrong** on a serve that answers
+`17-3 -> 14`, `f(9) -> 27`, `February 2026 -> 28` correctly through `/v1/chat/completions` with the reasoning split out. The
+mode now uses the chat path, extracts from `content` only, and prints the reasoning-token cost per probe.
+
+**DP=2 (eager + `ENGRAM_EADP=1`) measured: loses on speed, wins on KV.** Up in 3.5 min, no OOM (pre-flight printed the honest
+arithmetic — one table sharded across TP x DP, 4.77 GiB a rank, worst case 19.07 GiB; host never below 35.4 GiB available).
+**Gate G14's claim is confirmed**: each engine reports `GPU KV cache size: 2,864,165 tokens`, so the box holds **~5.73M tokens
+= 1.97x the TP4 pool**, at **6,242 B/token a rank** (two ranks an engine ≈ 12.5 KB/token) against **23,946 B/token at TP4** —
+the KV duplication is gone, exactly as predicted. Throughput is the verdict: single-stream decode **13-14 tok/s vs 97-102**,
+`@16` aggregate **170-171 vs 830-837**, `@32` 339-342, TTFT at 131k 13.68 s vs 10.68, prefill 9.6-11k vs 12.3-14.5k. Eager
+costs more than DP saves. Production is back on TP4/256k/graphs/MTP=0 (pool 2,902,889).
+
 ## TP2 x DP2 booted and was OOM-killed at graph capture: the pre-flight believed a flag instead of the box, and now it doesn't (window: STOP 13:04:26 -> answering 13:17:16 = 12.8 min)
 
 The G14 arm went up: `CTX=256k TP=2 DP=2` brought **two engines** to life (`ApiServer_0/1`, `EngineCore_DP0/DP1`,
