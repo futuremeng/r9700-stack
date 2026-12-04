@@ -1,6 +1,44 @@
 # Changelog
 
+## fp4 KV P2, measured on the box: **+49.1% pool** -- and two of my own predictions died in the process (window: stop 14:19:31 -> answering 14:27:36 = 8.1 min)
+
+`r9700_vllm/compat/qsa_kvf4.py` (registered in the plugin, pinned in `compat/gate.py`, `tests/test_qsa_kvf4.py` 11/11 CPU-only)
+whitelists nvfp4 on the AMD QSA backend, runs the layer constructor past the three bf16 guards, and publishes the packed page
+through `AttentionBackend.customize_spec` (`num_head_slots = 2*num_kv_heads`, `state_content_bytes = 144`, following
+`flashinfer.py:432-445`). Two things the fp8 patch did not need: skipping `FlashAttentionBackend.supports_kv_cache_dtype`'s
+flash-attn probe (which says no to nvfp4 and is irrelevant -- QSA "consumes manager pages directly and does not use FA4 paged
+attention", `amd/qsa.py:75-78`), and an import-order dance (`amd.qsa` alone deadlocks on a circular import in the model
+package). It is **unbootable for real traffic on purpose**: it raises unless `--load-format dummy`, and the launcher refuses
+`KVDTYPE=nvfp4` before taking the GPUs from production. Without `customize_spec` the core sizes an nvfp4 page at 1024 B/token
+(measured on this wheel), i.e. as if nothing were packed.
+
+Then the probe, two dummy boots at identical settings (`CTX=32k EAGER=1 TP=4 util 0.96`):
+
+```text
+fp8    attention block 1056   Available KV cache memory: 17.81 GiB   GPU KV cache size: 2,509,549 tokens
+nvfp4  attention block 1056   Available KV cache memory: 17.81 GiB   GPU KV cache size: 3,742,105 tokens
+```
+
+* **Block size 1056 for both** -- and 1056 in every boot of this family we have (production 256k, G4 graphs, both probes). The
+  448 -> 896 -> 1792 ladder in the entry below was fitted to Flash-Next's page sizes; this family's mamba page is ~536.6 KB
+  (`Padding mamba page size by 0.76% to ensure that mamba page size and attention page size are exactly equal`). Likely why the
+  format does not move the block: that decision sees the spec *before* `customize_spec` packs it, where fp8 and nvfp4 both look
+  like 512 B/token. Recorded as a reading, with a testable consequence (hook applied earlier -> nvfp4's block ~1864).
+* **Pool +49.1%**, not the predicted 1.60x and nowhere near the 1.78x the format ratio suggests: 7,620 -> 5,110 B/token/rank,
+  a saving of 2,510 while the format accounts for 2,240; the ~270 B remainder is left unexplained. The ratio is low because the
+  GDN recurrent state and the bf16 indexer caches do not shrink -- over a third of the pool at TP4. Extrapolated to 256k
+  production: **~4.33M tokens**, to be re-measured with real weights.
+* **Allocation works at the real shapes**: four ranks logged `QSA main KV cache as nvfp4 (144 B per side per head at head_dim
+  256) -- ALLOCATION ONLY`, `init engine ... took 15.86 s`. The +49.1% is the patch working, not the core.
+
+Production restored to TP4/256k/graphs/MTP=0 (pool 2,902,889, verified answering). Next: P3, the e2m1 writer in
+`models/qwen4_exp/amd/ops/qsa_prepare.py:_to_dst_dtype`, gated byte-for-byte against `r9700_vllm/utils/nvfp4.py`; real weights
+stay refused until P3+P4 exist.
+
 ## Getting fp4 KV under way (gate G18): a tested contract before any kernel, and arithmetic that predicts block size 1792
+
+*(Falsified the same day by the entry above: the block size is 1056 either way, and the pool gain is 1.491x rather than 1.60x.
+Kept as written because the prediction, not just the result, is the record.)*
 
 Instruction: *get fp4 working* — not keep explaining why it is hard. Step 1 is built, and it deliberately needs no kernel and
 no GPU window: `r9700_vllm/utils/nvfp4.py` is the NVFP4 KV layout and arithmetic as pure torch, and

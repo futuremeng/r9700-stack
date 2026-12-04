@@ -93,7 +93,7 @@ trick the EXL3 route already uses (`serve/ds41-exl3.sh` composes its dir the sam
 "The TP2 x DP2 arm, tried and killed"). The arm is not dead, but graphs+DP is: retry `EAGER=1 ENGRAM_EADP=1 TP=2 DP=2`, and the
 pre-flight now judges the per-rank pinned total rather than the shared promise |
 | G15 MoE step cost on gfx1201 | **OPEN -- we have no local number.** sincoice rewrote a gfx1201 block-FP8 [128,128] MoE core for this exact quant scheme: **63.51 ms -> 12.50 ms a step (5.08x)**; davetha's engine reports 21.1 -> 4.2 ms on a different model. Ours: `probe32.sh @16` = 830 tok/s aggregate with 3B active parameters is about **5 TFLOP/s of useful work across four cards** -- a lot of headroom, but unquantified | measure our own grouped-GEMM / fused-MoE step cost before chasing anyone else's kernels |
-| G18 NVFP4 KV on RDNA4 (the build) | **STEP 1 BUILT 2026-12-04, no GPU**: contract module `r9700_vllm/utils/nvfp4.py` (layout + e2m1/e4m3 arithmetic transcribed from the wheel) + `tests/test_nvfp4_kv.py` **19/19**, incl. an independent re-transcription of the wheel's Triton NVFP4 KV reader, literal nibble-order bytes, 576 B/layer = 3.56x under bf16, measured 4-bit error (block-amax rms 0.047 / max 0.175), the zero-block scale trap, and 4 wheel drift guards. Predictions pinned for the first boot: attention block 448 (bf16) -> 896 (fp8) -> **1792 (nvfp4)**, both observed values reproduced by the same page math; per-rank 5,986 -> ~3,746 B/token; pool 2.90M -> **~4.64M tokens (1.60x)** | P2 compat patch through `amd/qsa.py:113,190,273` + dummy boot to confirm the block size; P3 writer in `amd/ops/qsa_prepare.py:_to_dst_dtype` (e2m1 pack, `mxfp4_utils` bit trick); P4 reader `r9k_qsa_attn_f4` in `kernels/r9k_qsa.hip`; P5 the bf16/fp8/nvfp4 effect ladder (G16 + GSM8K + pool + tok/s). Unknowns recorded: `nvfp4_4over6` has no encoder in the wheel (ours raises rather than guesses), and whether a per-tensor global scale is expected is a reading, not a fact |
+| G18 NVFP4 KV on RDNA4 (the build) | **P1+P2 DONE 2026-12-04.** Contract `r9700_vllm/utils/nvfp4.py` + `tests/test_nvfp4_kv.py` (19/19); patch `r9700_vllm/compat/qsa_kvf4.py` + `tests/test_qsa_kvf4.py` (11/11, CPU-only) + a launcher guard that refuses `KVDTYPE=nvfp4` before the GPUs are taken. **Measured on the box (dummy weights, TP4/32k/eager/util 0.96): pool 2,509,549 (fp8) -> 3,742,105 (nvfp4) = +49.1%**, i.e. 7,620 -> 5,110 B/token/rank; the format accounts for 2,240 of the 2,510 observed and the remainder is left unexplained. **Both predictions falsified**: the attention block is 1056 for *both* dtypes (the 448/896/1792 page-doubling model was Flash-Next's), and the gain is 1.491x rather than 1.60x/1.78x because the GDN state and the bf16 indexer caches do not shrink. Engine init completed with the real shapes (15.86 s), all four ranks logged the patch | P3 writer in `amd/ops/qsa_prepare.py:_to_dst_dtype` (uint8 dst, per-16 amax -> e4m3, e2m1 RTNE, `evens | (odds << 4)`); P4 reader `r9k_qsa_attn_f4` in `kernels/r9k_qsa.hip`; P5 the bf16/fp8/nvfp4 effect ladder. Real weights are refused until then (`R9K_KVF4_FORCE=1` is the escape). Extrapolated production pool ~4.33M tokens -- an extrapolation, to be re-measured with real weights |
 | G17 KV precision vs the training recipe | **CLAIM VERIFIED 2026-12-04**: this checkpoint is **QAT'd for a native NVFP4 KV cache** (vLLM recipe page for this repo, updated 2026-12-04: "trained with quantization-aware training for a native NVFP4 KV cache (`--kv-cache-dtype nvfp4`), about 3.6x smaller than BF16 K/V; the QSA indexer cache uses FP8"). The pack agrees by absence: no `fp4`/`e2m1`/`nvfp4` string anywhere and **zero KV scale tensors** (Flash-Next ships `kv_calibration_report_mtp.json` + `model-kvscales.safetensors`). Our fp8 sits between bf16 and the trained-for precision | runtime check on the pinned wheel: AMD QSA accepts only `auto`/`bfloat16` -- `nvfp4`, `nvfp4_4over6`, `mxfp4` **and `fp8_e4m3` all False**; fp8 runs only via `R9K_QSA_KVF8=1`. So 4-bit KV here is kernel work (e2m1 QSA writer + reader), and quality is *pre-justified* by QAT, which reverses the prior written earlier today. Upstream's `amd` column passes no KV dtype at all, only `--monokernel` (absent in 0.32.0) and `VLLM_ROCM_USE_AITER=1` |
 | G16 answer-level stability (the verdict gate; G11 is the scalpel) | **MEASURED 2026-12-04 on the production shape** (TP4, 256k, graphs, MTP=0, `reasoning_effort=low`): 14 checkable questions x 6 greedy repeats -- **agreement 1.00, replies bit-identical 14/14, all 14 correct, `moved-and-wrong` 0**. Contrast the depth-160 history gate (4/48 answers move), so the residual is shallow at short answers and unmeasured for correctness at long ones. Added after a gate reading was over-claimed (logprob spread treated as a verdict). Trap recorded: the first version graded raw `/v1/completions` continuations and reported **6/14 wrong** on a serve that answers `14 / 27 / 28` correctly through chat -- it was extracting numbers out of the thinking span | `bench/greedy_stability.py MODE=answers` prints per-probe `agree`/`correct`/class and a `moved-and-wrong` summary; any arm (MTP, DP, graphs, KV dtype) is compared on that, not on logprob bits |
 | G5 reasoning parser | **PASSED** with the shipped `qwen3` default: chat came back with `completion_tokens_details.reasoning_tokens` populated (50 of 66) and `content` clean; 200 more requests across the G4 arms all parsed | -- |
@@ -501,16 +501,46 @@ on purpose.
   quantization is manual integer work; and `torch.float4_e2m1fn_x2` in torch 2.13.0+git733fca1 is **storage-only** -- both
   `copy_kernel` and dequantize raise `NotImplementedError` -- so torch cannot be the reference.
 
-### The predictions to falsify first (cheap, and they come out of arithmetic that already reproduces our logs)
+### The prediction that died, and what the boots actually showed
 
-The attention page must stay at least as large as the GDN/mamba page (449,828 B, measured in the fp8-KV work). Dividing that
-out by the per-token page bytes reproduces the block sizes we actually observed and predicts the next one:
+I predicted the attention block size would grow with the KV format, by taking Flash-Next's mamba page (449,828 B) as given and
+fitting the observed 448 (bf16) and 896 (fp8) with it, then extrapolating nvfp4 -> 1792. Those two "observed" numbers were
+never observed on **this** family -- curve fitting on someone else's data points.
 
-| KV dtype | B/token/page | tokens needed | block size |
-|---|---|---|---|
-| bf16 | 1024 | 439 | **448 observed** |
-| fp8 (today) | 512 | 879 | **896 observed** |
-| nvfp4 | 288 | 1562 | **1792 predicted** |
+**On this family the attention block is 1056 in every boot we have**: the 256k production serve, the G4 graphs run, and both P2
+probes, fp8 and nvfp4 alike. This family's mamba page is about **536.6 KB** (1056 x 512 B/token, and the core logs `Padding
+mamba page size by 0.76% to ensure that mamba page size and attention page size are exactly equal`), not 449,828 B.
+
+Why nvfp4 changes nothing here: the block-size decision runs on the spec **before** `customize_spec` packs the page
+(`v1/worker/utils.py:481` applies the customization later), so both formats look like 1 B x 256 dims x 2 sides = 512 B/token at
+that moment -- which is exactly why both came out 1056. That last sentence is a *reading* of the code, consistent with both
+boots, and it is worth recording as one because it is testable: if upstream moves the hook earlier, nvfp4's block would fall to
+~ceil(536,600 / 288) = 1864 and the paging granularity would change with it.
+
+**Both predictions died, and P2 measured it (2026-12-04, one 8.1-minute window: stop 14:19:31 -> production answering
+14:27:36).** Two dummy-weight boots at identical settings (`CTX=32k EAGER=1 TP=4 --gpu-memory-utilization 0.96`, one with
+`--kv-cache-dtype fp8_e4m3`, one with `nvfp4`):
+
+```text
+fp8    Setting attention block size to 1056 tokens ...   Available KV cache memory: 17.81 GiB   GPU KV cache size: 2,509,549 tokens
+nvfp4  Setting attention block size to 1056 tokens ...   Available KV cache memory: 17.81 GiB   GPU KV cache size: 3,742,105 tokens
+```
+
+* **Block size: 1056 for both.** The 448 -> 896 -> 1792 ladder was the Flash-Next family's page math and it does not
+  transfer: on this family the block comes out of the mamba-page constraint (`interface.py:1096`) independently of the KV
+  dtype. So coarser paging is *not* a cost of 4-bit KV here -- and the arithmetic that "reproduced" 448 and 896 was fitting a
+  curve to two points on a different model.
+* **Pool: +49.1% (2,509,549 -> 3,742,105 tokens), not the predicted 1.60x and nowhere near 1.78x.** Per rank that is
+  17.81 GiB / pool = **7,620 B/token (fp8) -> 5,110 B/token (nvfp4)**, a saving of 2,510 B/token, while the format itself only
+  saves 2,240 B/token (1 KV head per TP4 rank x 2 sides x 10 QSA layers x (256 - 144) B). The ~270 B/token remainder is left
+  unexplained -- plausibly pool rounding at a 1056-token block, but nobody measured it. The ratio is low because the GDN
+  recurrent state and the bf16 indexer caches do not shrink, and at TP4 they are over a third of the pool. Scaling the
+  production shape by the measured 1.491x puts the 256k pool at **~4.33M tokens** -- an extrapolation to be re-measured once
+  real weights can load.
+* **The allocation path is proven end-to-end at the real shapes**: all four ranks logged `r9700: QSA main KV cache as nvfp4
+  (144 B per side per head at head_dim 256) -- ALLOCATION ONLY`, and `init engine (profile, create kv cache, warmup model)
+  took 15.86 s`. Without `customize_spec` the allocator would have sized the pool at the un-packed 1024 B/token and it would
+  have come out the same size as fp8's: the +49.1% is the patch working, not the core having done it for us.
 
 Capacity, in our own measured units (5,986 B/token/rank today, of which 5,120 is the QSA KV and 866 is GDN state that does
 *not* shrink): nvfp4 makes the QSA part 576/1024 of what it was, so **~3,746 B/token/rank and a pool of ~4.64M tokens =
@@ -525,10 +555,16 @@ Capacity, in our own measured units (5,986 B/token/rank today, of which 5,120 is
    scale trap, and four drift guards against the installed wheel (layout helper, reader present, **AMD QSA still refuses
    nvfp4**). Bugs this caught while writing: a dequant that returned the block view instead of the flat vector, and a "guard"
    that clamped the division but still *stored* a zero scale byte.
-2. **P2 -- compat patch, then a dummy-load boot (one short window).** Mirror `compat/qsa_kvfp8.py` into an nvfp4 variant that
-   walks the three AMD guards (`amd/qsa.py:113,190,273`) with `--kv-cache-dtype nvfp4`, keeping the indexer side caches bf16.
-   Prove with `EAGER=1 --load-format dummy CTX=8k`: pool allocates, and **the block size comes out 1792 as predicted** (or the
-   page model is wrong and we learn that for 30 seconds of boot rather than after a kernel).
+2. **P2 -- done the same day (the window above).** `compat/qsa_kvf4.py` mirrors `qsa_kvfp8.py`: whitelist the dtype, run the
+   layer constructor with `cache_dtype` reporting bf16 past the three guards (`amd/qsa.py:113,190,273`, side caches stay bf16),
+   then set `kv_cache_dtype=nvfp4` / `kv_cache_torch_dtype=uint8` -- exactly what `get_kv_cache_spec()` (`amd/qsa.py:323-331`)
+   reads -- and publish the packed page through `AttentionBackend.customize_spec` (`num_head_slots = 2 * num_kv_heads`,
+   `state_content_bytes = 144`), following `flashinfer.py:432-445`. Two things the fp8 patch did not need: skipping
+   `FlashAttentionBackend.supports_kv_cache_dtype`'s flash-attn probe (`flash_attn.py:433-440`, which says no to nvfp4 and is
+   irrelevant here because QSA "consumes manager pages directly and does not use FA4 paged attention", `amd/qsa.py:75-78`), and
+   an import-order dance (`amd.qsa` alone deadlocks on a circular import inside the model package). It is **deliberately
+   unbootable for real traffic** -- it raises unless `--load-format dummy`, and `serve/native.sh` refuses `KVDTYPE=nvfp4` before
+   taking the GPUs and prints the probe command. Covered by `tests/test_qsa_kvf4.py` (11 checks, CPU-only) and measured above.
 3. **P3 -- writer.** Extend `_to_dst_dtype` for uint8 destinations: per-16 amax -> e4m3 scale, e2m1 codes with RTNE (the
    `mxfp4_utils` bit trick), pack `evens | (odds << 4)`, store data and scale regions. Gate: a Triton round-trip against
    `nvfp4.quantize`/`nvfp4.dequant` on real KV-shaped data -- byte-exact, not approximately.
@@ -667,11 +703,10 @@ MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k TP=2 DP=2 bash serve/native.s
   **measured 5.73M** at 6,242 B/token a rank. What killed it: eager decode 13-14 vs 97-102 tok/s, `@16` 170 vs 833 aggregate,
   and graphs+DP OOM-killed on this 93 GB box. Left open: `TP=2 DP=2` **with graphs** on a box with more host RAM, or with the
   pinned 19.07 GiB n-gram table shrunk enough that four ranks plus per-engine graph pools fit.
-* **fp4 KV is a build, not a decision** (gate G18). Step 1 is done and tested (`r9700_vllm/utils/nvfp4.py`,
-  `tests/test_nvfp4_kv.py`). Next in order: P2 compat patch + **dummy-load boot** (`EAGER=1 --load-format dummy CTX=8k`) to
-  confirm the predicted 1792 attention block and the pool arithmetic -- cheap, and it fails before any kernel is written; then
-  P3 the Triton writer, P4 `r9k_qsa_attn_f4`, P5 the bf16/fp8/nvfp4 effect ladder. Expect ~4.64M tokens (1.60x) and ~1.8x less
-  QSA read bandwidth; the payoff is only real if `moved-and-wrong` stays inside the fp8 baseline's noise.
+* **fp4 KV is a build, not a decision** (gate G18). P1 (contract, 19/19) and P2 (allocator + guards, 11/11, plus an on-box
+  dummy probe: **+49.1% pool, 2,509,549 -> 3,742,105 tokens**) are done. Next: **P3 the writer** (Triton, in
+  `amd/ops/qsa_prepare.py:_to_dst_dtype`), gated against `nvfp4.quantize` byte-for-byte; then P4 the reader `r9k_qsa_attn_f4`;
+  then P5 the ladder that decides whether it ships. Real weights stay refused until then.
 * **4-bit KV is now a kernel question, not a quality question** (gate G17). The model is QAT'd for NVFP4 KV, so a 4-bit cache
   is nearer its training distribution than the fp8 we run, and the ~1.8x pool over fp8 (2.90M -> ~5M tokens) is the same
   capacity class DP2 bought -- without DP's 5x decode penalty. Missing on RDNA4: an e2m1 QSA KV writer and reader (fp8 needed
