@@ -288,7 +288,10 @@ export R9K_LIB=$SO VLLM_CACHE_ROOT=${VLLM_CACHE_ROOT:-$HOME/vllm-native-cache} T
 # build). The three probes behind is_rdna_gdn_triton_kernels_available() all resolve in the installed aiter:
 # ops/triton/conv/causal_conv1d_update_single_token.py, ops/triton/gated_delta_net/, and fused_rms_gated_fp8_group_quant
 # (ops/triton/quant/fused_fp8_quant.py:396). Upstream's AMD recipe column for this exact model sets VLLM_ROCM_USE_AITER=1.
-# UNMEASURED on this box: the boot is the gate. Sub-flags default ON once the umbrella is on (LINEAR, MOE, RMSNORM).
+# UNMEASURED no longer: gate G20 booted this arm 2026-12-04 against a same-day baseline at the production shape -- 0% on
+# throughput (835-846 agg both), power (median 178 W a card both), KV pool, effect gate, and depth-curve prefill (-1..-4%).
+# Nothing visibly attached: the plugin registration line is byte-identical with the flag off. Default stays OFF; re-run when
+# RDNA4 AITER kernels exist for these paths (aiter#9015, #7558) or a pin brings the newer amd-aiter line.
 if [ "${AITER:-0}" = 1 ]; then
   export VLLM_ROCM_USE_AITER=1
   echo "r9700: AITER=1 -> VLLM_ROCM_USE_AITER=1 (gfx1201: Triton paths only, no CK build -- sub-flags LINEAR/MOE/RMSNORM default on)"

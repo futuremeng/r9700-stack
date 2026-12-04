@@ -93,6 +93,7 @@ trick the EXL3 route already uses (`serve/ds41-exl3.sh` composes its dir the sam
 "The TP2 x DP2 arm, tried and killed"). The arm is not dead, but graphs+DP is: retry `EAGER=1 ENGRAM_EADP=1 TP=2 DP=2`, and the
 pre-flight now judges the per-rank pinned total rather than the shared promise |
 | G15 MoE step cost on gfx1201 | **OPEN -- we have no local number.** sincoice rewrote a gfx1201 block-FP8 [128,128] MoE core for this exact quant scheme: **63.51 ms -> 12.50 ms a step (5.08x)**; davetha's engine reports 21.1 -> 4.2 ms on a different model. Ours: `probe32.sh @16` = 830 tok/s aggregate with 3B active parameters is about **5 TFLOP/s of useful work across four cards** -- a lot of headroom, but unquantified | measure our own grouped-GEMM / fused-MoE step cost before chasing anyone else's kernels |
+| G20 AITER on RDNA4 (`AITER=1`) | **MEASURED CLOSED 2026-12-04: 0%.** Paired same-day boots, production shape: @16 835-846 vs 835-841 agg, @32 unchanged, power median 178 W both, KV pool and graph pool unchanged, `MODE=answers` identical (14/14, moved-and-wrong 0), depth curve prefill -1..-4% / decode in noise. Nothing visible attached: registration line byte-identical (md5 `430fb68b`), AR still PYNCCL + our `r9k_ar`/`ar4`, `[aiter] import` lines present in both boots. Consistent with our plugin owning this model's hot paths -- unproven until G15 | default stays off. Re-run when RDNA4 AITER kernels land (aiter#9015, #7558) or a pin brings the newer `amd-aiter` line |
 | G19 GDN recurrent-state dtype | **OPEN, newly motivated.** We run bf16: `mamba_ssm_cache_dtype="auto"` resolves the recurrent state to the model dtype (`mamba_utils.py:104-110`; the fp32 default belongs to `kda_state_dtype`, a different calculator), and `serve/native.sh` passes no `--mamba-ssm-cache-dtype`. Radiance's dual-R9700 Qwen4 config keeps it f32 as part of a claimed 0ULP-lossless setup, naming "full-precision accumulation of recurrent states" as a requirement. 30 GDN layers accumulate state across the whole sequence -- a plausible amplifier of the G11 residual and of the MTP=1 drift | one flag: `--mamba-ssm-cache-dtype float32`. Arm: 256k graphs MTP=0, then `MODE=answers` + `ple_history_gate` + first-token logprob spread, and record the pool cost (the mamba page is ~536.6 KB today, so f32 roughly doubles that share) |
 | G18 NVFP4 KV on RDNA4 (the build) | **P1+P2 DONE 2026-12-04.** Contract `r9700_vllm/utils/nvfp4.py` + `tests/test_nvfp4_kv.py` (19/19); patch `r9700_vllm/compat/qsa_kvf4.py` + `tests/test_qsa_kvf4.py` (11/11, CPU-only) + a launcher guard that refuses `KVDTYPE=nvfp4` before the GPUs are taken. **Measured on the box (dummy weights, TP4/32k/eager/util 0.96): pool 2,509,549 (fp8) -> 3,742,105 (nvfp4) = +49.1%**, i.e. 7,620 -> 5,110 B/token/rank; the format accounts for 2,240 of the 2,510 observed and the remainder is left unexplained. **Both predictions falsified**: the attention block is 1056 for *both* dtypes (the 448/896/1792 page-doubling model was Flash-Next's), and the gain is 1.491x rather than 1.60x/1.78x because the GDN state and the bf16 indexer caches do not shrink. Engine init completed with the real shapes (15.86 s), all four ranks logged the patch | P3 writer in `amd/ops/qsa_prepare.py:_to_dst_dtype` (uint8 dst, per-16 amax -> e4m3, e2m1 RTNE, `evens | (odds << 4)`); P4 reader `r9k_qsa_attn_f4` in `kernels/r9k_qsa.hip`; P5 the bf16/fp8/nvfp4 effect ladder. Real weights are refused until then (`R9K_KVF4_FORCE=1` is the escape). Extrapolated production pool ~4.33M tokens -- an extrapolation, to be re-measured with real weights |
 | G17 KV precision vs the training recipe | **CLAIM VERIFIED 2026-12-04**: this checkpoint is **QAT'd for a native NVFP4 KV cache** (vLLM recipe page for this repo, updated 2026-12-04: "trained with quantization-aware training for a native NVFP4 KV cache (`--kv-cache-dtype nvfp4`), about 3.6x smaller than BF16 K/V; the QSA indexer cache uses FP8"). The pack agrees by absence: no `fp4`/`e2m1`/`nvfp4` string anywhere and **zero KV scale tensors** (Flash-Next ships `kv_calibration_report_mtp.json` + `model-kvscales.safetensors`). Our fp8 sits between bf16 and the trained-for precision | runtime check on the pinned wheel: AMD QSA accepts only `auto`/`bfloat16` -- `nvfp4`, `nvfp4_4over6`, `mxfp4` **and `fp8_e4m3` all False**; fp8 runs only via `R9K_QSA_KVF8=1`. So 4-bit KV here is kernel work (e2m1 QSA writer + reader), and quality is *pre-justified* by QAT, which reverses the prior written earlier today. Upstream's `amd` column passes no KV dtype at all, only `--monokernel` (absent in 0.32.0) and `VLLM_ROCM_USE_AITER=1` |
@@ -248,9 +249,10 @@ Everything below is quoted from the PR/repo text, not measured here, and each li
 * **Upstream's AITER-for-gfx1201 pace is worth following**: AMD's own CI runs GPQA on **gfx1201** both with and without
   AITER (vllm#71689, open), #71659 lists AITER QSA indexer scoring for AMD, and AITER itself has gfx1201-specific work
   landing now (ROCm/aiter#9015 config-driven decode crossover for gfx1201; #7558 fused_moe Swiglu MXFP4 shape fix; the
-  FlyDSL MoE v2 series #9209/#9204). Action: A/B `AITER=1` on the 35B -- the QSA indexer and fused_moe are exactly the
-  two paths our plugin carries in Triton, so this is the arm most likely to interact with our own kernels in both
-directions.
+  FlyDSL MoE v2 series #9209/#9204). **Done 2026-12-04 (gate G20): `AITER=1` booted paired against a same-day baseline at
+  the production shape -- 0% on throughput, power, pool and the effect gate, nothing visibly attached, and the two paths it
+  targets (QSA indexer, fused_moe) are ones our plugin carries itself.** Re-run it when RDNA4 AITER kernels are actually the
+  thing being gated, not before.
 * **vllm#66130 "[ROCm] Add a FlyDSL MXFP4 linear backend for RDNA4"** -- open, 23 commits, `Rdna4Mxfp4LinearKernel`
   for **gfx1200/gfx1201** using native FP8 WMMA, requiring released FlyDSL >= 0.4.0; its numerical suite is
   reported passing on a Radeon AI PRO R9700. Dense linears, not MoE -- so it targets the Flash-Next
@@ -618,8 +620,8 @@ because nobody has profiled the step). Every number is TP4 unless stated, 256k, 
 | CUDA graphs | **in production, measured** | 3.8x per-stream at 256k (21.4 -> 80.3 tok/s at c16); costs ~10% of the pool and ~20 GiB host RAM at capture |
 | `MTP=1` drafter | **measured, deliberately off** | **+49-51% aggregate** (830-837 -> 1,243-1,251 at c16; 52 -> 80 tok/s per stream), pool -16%, and **13/48 vs 4/48** greedy answers moved. The flag exists; the decision is now makeable on `moved-and-wrong` (G16) instead of on movement |
 | KV in nvfp4 (G18) | **measured at allocation level** | **+49.1% pool** (2,509,549 -> 3,742,105 tokens at CTX=32k dummy). Capacity, not speed: it becomes real only after the P3 writer + P4 reader, and its payoff is more concurrency/depth, not faster decode |
-| `NSEQ` 16 -> 64 | **arm does not exist yet; ceiling is ours** | Unknown. The only same-model curve we have is Radiance's: c16 977 -> c32 1,259 -> c64 1,516 -> c128 1,709 aggregate, i.e. **x1.55 to c64** while per-user falls 61 -> 23.7 tok/s. Treat "aggregate up, per-stream down, sublinear" as the expectation to test, not a claim |
-| **AITER RDNA4 Triton paths** | **arm added today (`AITER=1`), never booted** | The cheapest big-ticket unknown we have. The library and the wheel gates are both present (bullet in Decisions above), it covers GDN kernels, fp8 quant fusion, `linear`/`moe`/`rmsnorm` sub-flags and an `aiter` indexer top-k backend, and **upstream's AMD recipe for this model turns it on**. Expect anything from "no effect / fails to attach" to "a real chunk of the 1.7x kernel gap" -- which is exactly why it gets a window before anything harder |
+| `NSEQ` 16 -> 64 | **measured at the ceiling, cause not discriminated** | With `--max-num-seqs 16`, `@32` gives the *same* aggregate as `@16` (835-846 vs 835-841) while per-stream falls 52.5 -> 38.9, and single-stream is ~102 tok/s so c16 = **8.2x of 16x**. Two live readings: the batch cap binds (then `NSEQ` helps) or MoE weight bandwidth binds (then it does not). The `NSEQ=32` boot is the discriminator; Radiance's x1.55-to-c64 curve is evidence their step cost is lower, not that our batch is too small |
+| **AITER RDNA4 Triton paths** | **MEASURED CLOSED: 0%** (gate G20, 2026-12-04) | `AITER=1` booted against a same-day baseline at the production shape: throughput, power, pool, effect gate and depth curve all unchanged (prefill -1..-4%). It cost a 12.5-minute window to rule out a claim from upstream's recipe column, and it produced the c16-plateau finding instead |
 | the 1.7x gap to Radiance | **no local number exists** | Two external witnesses say our per-step cost on gfx1201 is the wall (their *unoptimized* baseline: 157.8 tok/s on 2 cards vs our ~100 on 4; sincoice's block-FP8 MoE rewrite 63.51 -> 12.50 ms). Until G15 profiles one decode step (MoE vs attention vs GDN vs AR), any prediction of what closes it is a guess dressed as a plan |
 
 `MAMBA_SSM=float32` (G19) is **not** on this table as a speed lever: it is a stability lever that should cost a little
@@ -644,6 +646,53 @@ needing re-measurement.
 **So: stay on `0.32.0+rocm723`, and spend the next windows on `AITER=1` and `NSEQ=64`** -- both are arms on the pin we
 ship. Move the pin when the thing that justifies it lands (native `qwen4_moe` merged, or an AMD recipe that requires the
 newer `amd-aiter` 0.1.28 line and a ROCm-10 python side), and then run the audit's launch protocol, not a fresh evaluation.
+
+## G20, measured: `AITER=1` buys **nothing** on this model and pin (0%), and the window produced a different finding instead (2026-12-04, stop 15:06:53 -> answering 15:19:22 = 12.5 min)
+
+Booted the production shape (`TP4 CTX=256k MTP=0 graphs`) with `AITER=1` and measured it against the **same shape re-run
+immediately after the arm was torn down** -- a paired comparison on the same day, which is the only kind worth having here
+(`~/logs/g20-aiter.log` vs `~/logs/prod-35b-256k-mtp0-e.log`).
+
+| quantity | AITER=1 | baseline (no AITER, same day) | delta |
+|---|---|---|---|
+| `probe32` @16 x300 | 824.4 / 834.9 / 845.5 agg (per-stream 51.7-52.9) | 835.1 / 839.2 / 840.9 (52.3-52.6) | **0%** (inside noise) |
+| @32 x300 | 840.7 / 846.3 / 848.3 | 835.3 / 845.1 / 837.2 | 0% |
+| @32 x1200 | 825.8 / 826.2 | 825.8 / 823.5 | 0% |
+| power, `busy==100` samples | median 178 W a card (min 153, max 191, n=268) | median 178 (min 155, max 199, n=266) | 0 |
+| KV pool | 2,903,905 tokens | 2,902,889 | +0.03% (noise) |
+| effect gate `MODE=answers` REPS=6 | agreement 1.00, replies identical 14/14, moved-and-wrong 0 | same | identical |
+| depth curve (9k/33k/65k/131k) | prefill 13,342 / 14,098 / 13,566 / 12,166; decode 108.3*/99.7/100.6/98.2 | 13,866 / 14,485 / 13,708 / 12,268; 100.9/98.6/98.5/97.2 | prefill **-1..-4%**, decode within noise (*that 108.3 row produced only 14 output tokens -- short-output decode numbers are not trustworthy) |
+
+What AITER actually attached: **nothing visible**. The `[aiter] import [module_aiter_core]` line appears in both boots (the
+library imports regardless of the flag), the all-reduce dispatch is unchanged (`PYNCCL` chosen; `AITER_CUSTOM` present in
+the potential list, not selected; our own `r9k_ar`/`r9k_ar4` installed either way), and the plugin registration line is
+**byte-identical** between the two logs (`md5 430fb68b`, `patch:glm5next_rdna4` present 5x in both). **My in-window guess
+that enabling AITER enlarges our own patch surface was wrong** -- the `glm5next on RDNA4: indexer:aiter-gate` and
+`deepseek_v41 on RDNA4: prefill-logits:aiter-triton` lines print with the flag off too. The aiter-gated seams in the wheel
+that could touch *this* model are `mamba/gdn/qwen_gdn_linear_attn.py:76`, `fused_moe/oracle/fp8.py:499` and the
+`rocm_aiter_fusion` compilation passes -- and none of them moved a number, which is consistent with our plugin owning this
+model's hot paths (`r9700::gdn_core`, our QSA/indexer kernels, our AR). **Consistent is not proven**: gate G15 (profile one
+decode step) is what would say whether those seams are even on the path.
+
+**Decision: the launcher default stays AITER off.** The arm stays in `serve/native.sh` because the reason for the null is
+plausibly "this aiter build has no gfx1201 kernels on our hot paths", not "the flag is broken" -- it becomes worth re-running
+when the RDNA4 AITER work lands (aiter#9015 decode crossover, #7558 fused_moe MXFP4) or when a pin bump brings the newer
+`amd-aiter` line. A null measured in 12.5 minutes is cheap insurance against a claim in someone else's recipe column.
+
+**The finding the window actually produced: our throughput is already at a plateau at c16 -- and this experiment does not
+discriminate why.** With `--max-num-seqs 16`, `@32` and `@16` give the *same* aggregate (835-846 vs 835-841) while per-stream
+falls 52.5 -> 38.9. Two readings, both open:
+
+* **(a) the batch cap binds** -- at c32 the engine still runs batches of at most 16, so more requests cannot raise the
+  aggregate, and `NSEQ=64` might;
+* **(b) MoE weight bandwidth binds** -- single-stream decode is ~102 tok/s, so c16 = 840 is **8.2x of a possible 16x**; with
+  256 experts/layer and 8 per token, batch 16 already touches up to 128 experts a layer and batch 32 would touch nearly all
+  256, so weight traffic grows almost linearly with batch and aggregate flattens. Under (b) `NSEQ` buys nothing either.
+
+The discriminator is the arm itself: boot with `NSEQ=32` (or 64) and see whether aggregate moves at all. Note what this does
+**not** change: Radiance's c16 -> c64 x1.55 is still evidence their engine's step cost is lower (they are not at a plateau at
+c16), which points at G15, not at our batch size. Power for this family also got recorded here for the first time: **median
+178 W a card busy** -- the ~299 W median in `notes/context-256k.md` is the *other* family, do not compare across them.
 
 ## A third same-model witness: `machddev/radiance-r9700-qwen4` (Radiance 2.4.1 tuned for 2×R9700, TP=2) -- and the one flag in its losslessness recipe we do not have (2026-12-04)
 
@@ -835,10 +884,16 @@ MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k TP=2 DP=2 bash serve/native.s
   *slope* by booting bf16 KV (`R9K_QSA_KVF8=0 KVDTYPE=`) and comparing `MODE=answers` + GSM8K to the fp8 numbers -- a window,
   not a code change; (b) match NVFP4's layout (e2m1 + a scale per 16 values) instead of guessing MXFP4, since that is what the
   checkpoint was trained on.
-* **Raise the concurrency ceiling and re-measure.** Production runs `--max-num-seqs 16` per engine; every external receipt we
-  have (Radiance c1..c128; boxwrench's agentic runs; sincoice's 632-question suite) works at 32-128, so our numbers simply do not
-  exist above c16. Next window: an `NSEQ=64` arm (config only, no code) with the probe ladder and p95 TTFT, plus the G16 effect
-  gate **under load** -- concurrency changes numerics too, and nobody has checked that either.
+* **Raise the batch ceiling, but know what it can and cannot buy.** Production runs `--max-num-seqs 16` per engine. Measured
+  2026-12-04: with that ceiling, `@32` and `@16` produce the **same aggregate** (835-846 tok/s) while per-stream falls
+  52.5 -> 38.9 -- so requests above c16 are served, they just add no throughput. Whether `NSEQ=32/64` raises the aggregate is
+  the open question with two live readings (batch cap vs MoE weight bandwidth; see the G20 section), and the boot itself is the
+  discriminator. Also still unchecked and independent of throughput: the **G16 effect gate under load** -- concurrency changes
+  numerics too, and nobody has measured answers at c32/c64.
+* **G15 is now the highest-value measurement on this family**, with three external witnesses pointing the same way (Radiance's
+  unoptimized baseline at 157.8 tok/s on 2 cards vs our ~100 on 4; sincoice's block-FP8 MoE core 63.51 -> 12.50 ms; Radiance's
+  engine not being at a plateau at c16 while ours is). What we lack is one profiled decode step split into MoE / QSA attention
+  / GDN / all-reduce, and we have the plugin seams to get it.
 * **Try `--mamba-ssm-cache-dtype float32`** (gate G19). Radiance keeps the GDN state in f32 and names it as a requirement for
   bit-exactness; our default resolves to bf16. One flag, one measurement: G16 + `ple_history_gate` + logprob spread + pool cost.
   If it closes most of G11's residual, it also reopens MTP with a much better story.

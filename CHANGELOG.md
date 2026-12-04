@@ -1,5 +1,42 @@
 # Changelog
 
+## G20, a window spent on `AITER=1`: **0%** -- paired against a same-day baseline, nothing attached, and the effect gate unchanged. The window paid for itself with a different fact instead: **we are already at the throughput plateau at c16** (stop 15:06:53 -> answering 15:19:22 = 12.5 min)
+
+Booted the production shape with `AITER=1`, then tore it down and re-ran the identical shape the same day so the comparison is
+paired rather than remembered (`~/logs/g20-aiter.log` vs `~/logs/prod-35b-256k-mtp0-e.log`):
+
+| | AITER=1 | baseline |
+|---|---|---|
+| `probe32` @16 x300 | 824.4 / 834.9 / 845.5 agg (51.7-52.9 per stream) | 835.1 / 839.2 / 840.9 (52.3-52.6) |
+| @32 x300 / @32 x1200 | 840.7-848.3 / 825.8-826.2 | 835.3-845.1 / 823.5-825.8 |
+| power (busy==100) | median 178 W a card (n=268) | median 178 (n=266) |
+| KV pool / graph pool | 2,903,905 / 1.36 GiB | 2,902,889 / 1.36 GiB |
+| `MODE=answers` REPS=6 | agreement 1.00, 14/14 identical, moved-and-wrong 0 | identical |
+| depth curve 9k-131k | prefill 13,342-12,166, decode in noise | prefill 13,866-12,268 |
+
+**Nothing visible attached.** `[aiter] import [module_aiter_core]` prints in both boots (the library imports regardless of the
+flag), the all-reduce dispatch is unchanged (`PYNCCL` chosen, `AITER_CUSTOM` in the potential list but not selected, our
+`r9k_ar`/`r9k_ar4` installed either way), and the plugin registration line is **byte-identical** between the two logs
+(`md5 430fb68b`). **A guess I made during the window was wrong and gets retracted**: I said enabling AITER would also flip our
+own RDNA4 patches on -- it does not; `patch:glm5next_rdna4` and the `indexer:aiter-gate` / `prefill-logits:aiter-triton` lines
+appear with the flag off too. The aiter seams in the wheel that could touch this model
+(`mamba/gdn/qwen_gdn_linear_attn.py:76`, `fused_moe/oracle/fp8.py:499`, the `rocm_aiter_fusion` passes) moved no number, which
+is consistent with our plugin owning this model's hot paths -- consistent, not proven; G15 is what proves it. **Launcher
+default stays off**; the arm stays for when RDNA4 AITER kernels actually exist for these paths (aiter#9015, #7558) or a pin
+brings the newer `amd-aiter`.
+
+**The finding nobody asked for, and it changes the next arm.** With `--max-num-seqs 16`, **`@32` and `@16` give the same
+aggregate** (835-846) while per-stream falls 52.5 -> 38.9; single-stream decode is ~102 tok/s, so c16 = **8.2x of a possible
+16x**. Two readings stay open and the G20 window cannot separate them: (a) the batch cap binds, so `NSEQ=32/64` could raise the
+aggregate; or (b) MoE weight bandwidth binds -- 256 experts/layer at 8/token means batch 16 already touches up to 128 experts a
+layer and batch 32 nearly all 256, so weight traffic scales with batch and aggregate flattens. The `NSEQ=32` boot is the
+discriminator. What it does **not** do is weaken the Radiance comparison: their c16 -> c64 x1.55 says their engine is *not* at a
+plateau at c16, which is a step-cost statement (G15), not a batch-size statement. Also newly on the record for this family:
+**median 178 W a card busy** (the ~299 W median in `notes/context-256k.md` is the other family -- do not cross-compare).
+
+Production is back on the known shape and verified answering (`aiter off`, `finish: stop`, pool 2,902,889); a paired baseline
+`probe32` was re-run on it afterwards, which is where the right-hand column above comes from.
+
 ## We had it wrong: **AITER and FlyDSL are installed on this box**, and the pinned wheel gates RDNA4 by name -- new arm `AITER=1`. Plus the answer on moving the vLLM pin: no, and the reason is upstream state, not our plugin
 
 **The correction.** `notes/qwen4-35b-a3b.md` has been carrying "AITER is not installed on this box
