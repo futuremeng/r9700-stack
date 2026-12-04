@@ -277,8 +277,12 @@ with tmpdir() as t:
        "--speculative-config" not in dry_launch(dst, MTP="0"))
     ck("the default boot carries NO drafter (gate G11: answer stability over ~1.5x decode, decided 2026-12-04)",
        "--speculative-config" not in dry_launch(dst))
-    ck("...and MTP=1 is a one-flag opt-in that still works (the pack ships exactly one mtp layer -- never more)",
+    ck("...and MTP=1 is a one-flag opt-in that still works (the pack ships ONE mtp layer; depth>1 re-runs that layer)",
        '"num_speculative_tokens": 1' in dry_launch(dst, MTP="1"))
+    ck("MTP=2 is legal and reaches the depth-2 config (one MTP block, run twice -- plus SPEC_EXTRA for the QSA knob)",
+       '"num_speculative_tokens": 2' in dry_launch(dst, MTP="2")
+       and '"index_share_for_mtp_iteration": false' in dry_launch(
+           dst, MTP="2", SPEC_EXTRA='"index_share_for_mtp_iteration": false'))
     ck("gate G19: the GDN recurrent-state dtype is one flag away, and the default line stays untouched",
        "--mamba-ssm-cache-dtype float32" in dry_launch(dst, MAMBA_SSM="float32")
        and "--mamba-ssm-cache-dtype" not in dry_launch(dst))
