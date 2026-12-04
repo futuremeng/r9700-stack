@@ -1,5 +1,36 @@
 # Changelog
 
+## Gate G11 gets a localization: greedy divergence starts at generated token 2 -- the first draft/verify step -- and the arms to prove it are now one env each
+
+Follow-up to the 13/48 finding, no window taken for the measurement (the two probes run against the live serve).
+
+`bench/greedy_stability.py` was reading the wrong fields -- this engine's `/v1/completions` returns
+`logprobs.token_logprobs` and a per-position `top_logprobs` **dict**, not OpenAI's `content` list -- so its first
+run reported a clean bill of health it had not measured. Fixed, plus the `routed_experts` field the engine already
+returns (null unless booted with `--enable-return-routed-experts`, which is the MoE-routing evidence G11 needs).
+With the fields right:
+
+* `max_tokens=1`: 3 of 4 probes bit-identical across 8 repeats, the fourth spread over 6-7 values, max |delta|
+  **0.43 nats** -- prefill is usually repeatable, sometimes not.
+* deeper: at depth 192, **14/16 streams differ with median first-differing token = 2**. Divergence is born at the
+  first draft/verify step, not in prefill, and it is not a length effect (the same filler at 13/61/205/781/1,549/
+  3,085/6,157 tokens is identical at every length except 3,085; 3/16 probes unstable with no relation to
+  `ptok % 64/128/256`).
+
+That fingerprint -- correct first token, divergence from the second, MTP on a hybrid model with an ACTIVE PLE
+ table -- is what **vllm#55357** reports on this architecture tree. This repo ruled that bug out for the
+Flash-Next family because `ple_layer_ids=None` there and the stride counters passed (`notes/multimodal-input.md`,
+`PROGRESS.md`); **the 35B has PLE ACTIVE, so that ruling does not carry over**. Hence the order: `MTP=0` first.
+
+Launcher envs added so an arm is a boot rather than a mid-window edit (both pinned by
+`tests/test_qwen4moe_shim.py`, which DRY-runs the launcher): `ROUTED=1` -> `--enable-return-routed-experts`,
+`ENGRAM_THP=1` -> `--engram-config {"use_thp": true}` (the wheel's knob for pinning the 19.08 GiB n-gram table in
+transparent huge pages). While pinning them, one existing fact got pinned too: `MTP=0/off/none` really does mean
+no drafter (vLLM rejects `num_speculative_tokens: 0`) and the default boot really does carry MTP=1 for this family.
+
+If `MTP=0` reads `maxlogp=0, streams differ 0/16`, this stops being a bug hunt and becomes a trade the user makes
+with their eyes open: 89.2 % draft acceptance against answer stability.
+
 ## A GitHub sweep on this family and this card: one of our own records about the pinned wheel was wrong, a new gate says the serve is not greedy-reproducible (13/48), and four upstream items are named as the throughput gap
 
 No window taken -- this was reading plus live-serve probing. Three outcomes.

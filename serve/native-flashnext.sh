@@ -561,6 +561,24 @@ fi
 [ -n "${KVDTYPE:-}" ] && ARGS+=(--kv-cache-dtype "$KVDTYPE")
 [ "$PREFIX_CACHE" = 0 ] && ARGS+=(--no-enable-prefix-caching)
 [ "${EAGER:-0}" = 1 ] && ARGS+=(--enforce-eager)
+# Gate G11 (greedy reproducibility: bench/greedy_stability.py measures first-token logprobs moving up to 0.4 nats
+# between two identical sequential requests at batch 1 with a warm prefix cache) needs an arm set, and every arm is
+# one restart. Three of the four knobs already existed and are named here so the window runs them mechanically
+# instead of rediscovering them:
+#   MTP=0            no drafter at all (see the MTP block below -- it already maps 0/off/none to no spec config)
+#   EAGER=1          graphs off: is it a replay / piecewise-capture effect?
+#   PREFIX_CACHE=0   no prefix cache: is reading a cached block numerically different from computing one?
+# The two that did not exist, and are the reason this line exists:
+#   ROUTED=1         ask the engine to return per-token expert ids, so bench/greedy_stability.py can compare the
+#                    MoE routing across identical repeats rather than inferring it from the answer. UNMEASURED cost
+#                    here -- an extra output tensor per token; treat it as a diagnostic boot, not a production flag.
+#   ENGRAM_THP=1     pin the Engram/PLE n-gram table behind transparent huge pages (wheel default is False; its own
+#                    docstring says best effort, falling back to ordinary pinned pages, with slower prefault at
+#                    startup). Aimed straight at this family's 19.08 GiB pinned table.
+[ "${ROUTED:-0}" = 1 ] && ARGS+=(--enable-return-routed-experts)
+if [ -n "${ENGRAM_THP:-}" ] && [ "$ENGRAM_THP" != 0 ]; then
+  ARGS+=(--engram-config "{\"use_thp\": true}")
+fi
 # The committed-token clamp: what it is and why this number are the knob's comment above. This flag is the one
 # whose value reaches get_max_tokens as override_max_tokens -- the min() that makes it a CLAMP rather than a
 # suggestion -- which is why it is --override-generation-config and not --generation-config here.

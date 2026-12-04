@@ -239,5 +239,21 @@ with tmpdir() as t:
     ck("no tokenizer-compat in the pack -> no --chat-template invented out of thin air",
        "--chat-template" not in dry_launch(dst))
 
+# --------------------------------------------------------------------------------------- gate G11's arm switches
+# Greedy reproducibility (13/48) is attributed by booting arms, and an arm that has to be hand-edited into the
+# launcher at 08:40 in a downtime window is an arm that gets skipped or botched.
+with tmpdir() as t:
+    src, dst = pack(t / "FP8"), t / "shim"
+    S.compose(src, dst)
+    arm = dry_launch(dst, ROUTED="1", ENGRAM_THP="1", EAGER="1")
+    ck("ROUTED=1 asks the engine for per-token expert ids (the only way to compare MoE routing across repeats)",
+       "--enable-return-routed-experts" in arm, arm[-180:] if arm else "no launch line")
+    ck("ENGRAM_THP=1 pins the 19 GiB PLE n-gram table behind transparent huge pages",
+       '--engram-config {"use_thp": true}' in arm, arm[-180:] if arm else "no launch line")
+    ck("MTP=0 means no drafter at all, not num_speculative_tokens: 0 (which vLLM rejects)",
+       "--speculative-config" not in dry_launch(dst, MTP="0"))
+    ck("and the default boot does carry a drafter (MTP=1 for this family -- the pack ships one mtp layer)",
+       "num_speculative_tokens" in dry_launch(dst))
+
 print("PASS (0 failing)" if not fail else f"FAIL ({fail} failing)")
 sys.exit(1 if fail else 0)
