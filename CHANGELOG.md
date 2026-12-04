@@ -1,5 +1,57 @@
 # Changelog
 
+## Two other boxes ran this same checkpoint on this same GPU, and their books now audit ours (new `bench/depth_curve.py`, and our KV bytes per token have an independent witness)
+
+No GPU window taken -- all of this was read or measured against the live serve.
+
+`bench/depth_curve.py` (new) steals its protocol from [boxwrench/qwen4-35b-a3b-wrench](https://github.com/boxwrench/qwen4-35b-a3b-wrench)
+(0 stars, Apache-2.0, but it carries receipts: `llama-bench-vulkan0.md`, `results/speed.md`, two agentic task runs with
+graders): streaming, filler unique per probe so the prefix cache cannot flatter it, greedy, 128 output tokens, one pass per
+depth. They ran **one** R9700, llama.cpp Vulkan (`model: qwen4 (#33626)`), Q4_K_M, `-ngl 99 -c 131072 -fa on --jinja
+--reasoning-effort low`, 26.9 GB during a 100K request. We ran it on production (4xR9700, fp8, graphs, **MTP=0**):
+
+| prompt tokens | our TTFT | our prefill | our decode | their TTFT (1 card, Q4_K_M) | their decode |
+|---|---|---|---|---|---|
+| ~0 | 0.04 s | -- | **102.1** | 0.35 s | 75.5 |
+| 9.3K | 0.67 s | 13,866 | 100.9 | 4.05 s | 73.7 |
+| 32.8K | 2.27 s | 14,485 | 98.6 | 16.74 s @37K | 73.4 |
+| 131K | **10.68 s** | 12,268 | **97.2** | **69.19 s** @122K | 63.8 |
+
+Four cards against one, fp8 against 4-bit, chat-less against `--reasoning-effort low` -- said out loud because otherwise the
+ratio is a brag. What it does say: single-stream decode holds ~100 tok/s to 131K depth (5 % over the whole window, the linear
+attention doing what it claims), prefill is 12-14.5k tok/s (~3.1-3.6k a card, ~1.5x their per-card pp), TTFT at 128K is 6.5x
+better. And the number to keep for operations is theirs: **one R9700 plus llama.cpp serves this model at 64-75 tok/s in 26.9 GB
+with a ~12 s start** -- a real single-card fallback shape if we lose a card. Also pinned: our single stream (102) against
+`probe32.sh @16` (52 a stream) is the cost of width, not a regression.
+
+Then [sincoice's blog](https://blog.i8i8.xyz/posts/daily-tests-2026-12-04-qwen4-35b-a3b-fp8-1m-tp2) (body only readable out of
+`/rss.xml`; the page is client-rendered): **2xR9700, TP=2, hand-written C++20/HIP engine, 1,050,624-token context, 24.18 GiB a
+card, 8.2 s warm start, GPU page-fault increments strictly 0**, and a **632-question** same-suite result where this 35B scores
+**540/632 = 85.44 %** against a 125B Qwen3.8-Flash-Next at 84.81 % while emitting **51.9 % fewer output tokens** and finishing
+the suite 1.53x faster -- independent support for the production swap we already made, and a template for our G9 (fixed
+question list, count correct, count output tokens, wall-clock, publish the page-fault delta).
+
+**Where their book audits ours (new gate G14).** Our own boot logs: 16.19 GiB a rank / 2,903,905 pool tokens = **5,986
+B/token/rank**. The model's theory is 10 x 2 KV heads x 256 x (K+V) x fp8 = **10,240 B/token** with no duplication; with two KV
+heads a TP4 rank can hold at most one head (5,120 B), so **we store this model's KV twice across four cards** (the ~0.9 KB over
+account is GDN state). Their side, from the other direction: 1,050,624 x 10,240 B = 10.75 GiB over two cards = 5.4 GiB a card,
+plus ~18.5 GiB a card of fp8 trunk+MTP = **23.9 against their reported 24.18 GiB a card**. Two engines, two boxes, agreeing to
+the GiB -- so the consequence gets an experiment arm instead of a comment: **`TP=2` with `--data-parallel-size 2
+--data-parallel-size-local 2`** should take the pool 2.90M -> ~5.0M tokens with two schedulers, at the cost of streaming 18.5
+rather than 9.25 GiB of experts per card per token. Unmeasured; `TP` is already an env, the DP flags are not wired yet.
+
+**New gate G13, measured on production:** per-request `chat_template_kwargs {"reasoning_effort": ...}` is honored (`low` = 3
+reasoning tokens, `high` = 11, `xhigh` = out to the cap, anything else rejected) -- but **`off` is not off**: 3/3 probes came
+back with empty `content` plus a 3/48/51-token reasoning span and `finish_reason: stop`. Front ends should send `low`, not
+`off`, until the cause (template vs `qwen3` parser) is pinned. New gate G15 records that every MoE kernel number in this
+conversation (their 63.51 -> 12.50 ms block-FP8 [128,128] core; davetha's 21.1 -> 4.2 ms) is somebody else's measurement and we
+have never measured our own step cost.
+
+Two traps eaten on the way, recorded so the next person does not: streaming `/v1/completions` returns **no usage at all**
+without `stream_options {"include_usage": true}`, so the first version of the depth curve printed zeros in every derived
+column; and filler length must be calibrated from measured `prompt_tokens` rather than counted in words -- that run's
+"131072-token" depth was actually about half that.
+
 ## Stability over throughput: MTP is off by default on this family now (13/48 -> 4/48), and the residual is the MoE top-k flipping at near-ties
 
 Fourth window of the day: STOP 11:07:09 -> answering 11:31:10 = **24.0 min**. The arm was `MTP=0`, chosen because

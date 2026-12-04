@@ -658,6 +658,7 @@ python3 bench/quality.py 100 8              # the standing gate: GSM8K + the nee
 python3 bench/sanity_stress.py              # strict 8-way sanity under load
 python3 bench/soak.py http://localhost:8080 # mixed-length soak
 python3 bench/eval.py                       # paired GSM8K; bench/humaneval.py for HumanEval
+python3 bench/depth_curve.py                # TTFT and decode rate against context depth, in a protocol another box published
 ```
 
 That is the short list in the short order. The full one, with what each run proves next to it, is step 3 of

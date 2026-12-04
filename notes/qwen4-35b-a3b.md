@@ -88,6 +88,9 @@ trick the EXL3 route already uses (`serve/ds41-exl3.sh` composes its dir the sam
 | G3 QSA head_dim | effectively already passed by production: the sibling checkpoint this box serves is `head_dim 256` and the kernel asserts 256, so the number is not new. Still to check on THIS checkpoint: the 16 Q / 2 KV split (sibling: 24 / 2) and `indexer_n_heads 4` | `R9K_QSA=stock` and keep the plugin for the rest |
 | G4 PLE piecewise-replay padding / graphs vs eager | **MEASURED 2026-12-04 at 256k: graphs win, and the PLE shape did not bite there.** Both arms booted: eager `GPU KV cache size: 2,700,483 tokens`, graphs `2,428,333` (graph pool 1.56 GiB a card, actual vs 1.79 estimated). Same `bench/probe32.sh` wave: **@16 graphs 1,243-1,251 tok/s aggregate / 80.3-81.2 a stream; @16 eager 329-330 / 21.4 -- 3.8x.** @32 with NSEQ=16 (so queued) 1,259-1,261. Graphs boot slower: load 41.6 -> 55.0 s; wall 09:35:22->09:38:28 eager vs 09:45:0x->09:49:27 graphs. Host goes 56 -> 75.5 GiB used with graphs (per-rank RSS 16.7 GiB x 4, and the PLE pinned table is mapped in every rank so RSS double-counts; the unique delta is ~19 GiB) -- the tightest this box has read, 18.3 avail. `ple_layer_ids: [2]` is ACTIVE here (unlike the sibling's `None`), i.e. exactly the shape vllm#62675 covers -- and the wheel HAS that fix, which `bench/ple_history_gate.py` confirms at runtime (no history dependence). Retrieval at 106,094 tokens came back correct under graphs; that is not proof for 1m | family default is now `CTX=256k` with graphs ON; `CTX=1m` keeps `EAGER=1` (never booted at that depth -- NOT because of a missing patch) |
 | G11 greedy reproducibility | **PARTLY FIXED by turning the drafter off; residual open.** With MTP=1: 13/48 answers move between identical sequential runs, `max_tokens=1` repeats spread first-token logprobs by up to **0.43 nats**, and at depth 192 **14/16 streams differ with median first-differing token = 2** -- the first draft/verify step. Boot **MTP=0**: `maxlogp=0.000000` at every depth, **0/16** streams differ at depth 64, **2/16** at 192, history gate **13/48 -> 4/48**. Not a length effect (identical at 13/61/205/781/1,549/6,157 tokens; only 3,085 moved; no relation to `ptok % 64/128/256`). The residual is MoE routing: with `ROUTED=1`, one probe repeated 6x returned **two distinct expert routings** (shape `(tokens, 40 layers, top-8)`) and exactly **two** first-token logprob values, while the other five probes were 1/1 on both -- **top-k flipping at near-ties** | residual: does the flip come from exact ties (unstable tie-break) or from router logits that are themselves not repeatable? Needs `ROUTED=1` capture at N>=16 probes and a look at whether the two routings differ in one slot only |
+| G13 `reasoning_effort` semantics | **MEASURED 2026-12-04 on production.** Per-request `chat_template_kwargs {"reasoning_effort": ...}` IS honored through the `tokenizer-compat/` template: `low` = 3 reasoning tokens on a one-line arithmetic ask, `high` = 11, `xhigh` runs to the output cap; anything else is rejected with "Supported efforts are xhigh, high, low and off". But **`off` is not off**: 3/3 probes with `effort=off` came back with **empty `content`** and a reasoning span of 3 / 48 / 51 tokens, `finish_reason: stop` | front ends should send `low`, not `off`, until explained. Root cause unknown: template emitting an empty answer section, or the `qwen3` reasoning parser swallowing the answer as thinking. Needs a boot without `--reasoning-parser` to separate them |
+| G14 KV bytes per token vs TP degree | **MEASURED from our own boots, and cross-checked against someone else's.** 16.19 GiB a rank / 2,903,905 pool tokens = **5,986 B/token/rank** (MTP=0 graphs; 6,690 with MTP=1). Theory for the 10 QSA layers at fp8: 10 x 2 KV heads x 256 x (K+V) = **10,240 B/token** with no duplication. Two KV heads across 4 ranks can put at most 1 head (5,120 B) on a rank, and we read 5,986 -> **KV is stored twice across the four ranks** (duplication factor 2; the ~0.9 KB remainder is GDN/recurrent state). sincoice's 2xR9700 TP=2 run lands the same arithmetic from the other side: 1,050,624 tokens x 10,240 B = 10.75 GiB over 2 cards = 5.4 GiB a card, plus ~18.5 GiB a card of fp8 trunk+MTP = **23.9 against their reported 24.18 GiB a card** | TP=2 removes the duplication. A `TP=2` + `--data-parallel-size 2 --data-parallel-size-local 2` arm (both flags exist in 0.32.0; `TP` env is already wired in the launcher) should lift the pool from 2.90M to ~5.0M tokens and give two independent schedulers, at the cost of streaming 18.5 instead of 9.25 GiB of experts per card per token. UNMEASURED -- needs a window |
+| G15 MoE step cost on gfx1201 | **OPEN -- we have no local number.** sincoice rewrote a gfx1201 block-FP8 [128,128] MoE core for this exact quant scheme: **63.51 ms -> 12.50 ms a step (5.08x)**; davetha's engine reports 21.1 -> 4.2 ms on a different model. Ours: `probe32.sh @16` = 830 tok/s aggregate with 3B active parameters is about **5 TFLOP/s of useful work across four cards** -- a lot of headroom, but unquantified | measure our own grouped-GEMM / fused-MoE step cost before chasing anyone else's kernels |
 | G5 reasoning parser | **PASSED** with the shipped `qwen3` default: chat came back with `completion_tokens_details.reasoning_tokens` populated (50 of 66) and `content` clean; 200 more requests across the G4 arms all parsed | -- |
 | G10 long prefill | **PASS to 106,094 prompt tokens** under both arms (`bench/needle_long.py` cannot run on this checkpoint at all -- see the tiktoken finding below, so the probe is `bench/depth_probe.py` with the serve's own `usage.prompt_tokens` as the ruler). Cold 106k prefill: 9.81 s eager / 8.95 s graphs = **~11-12k tok/s prefill**; the same haystack re-sent took 0.62 s -> **prefix caching works at 106k depth** on this family | -- |
 
@@ -354,6 +357,86 @@ step3p5/inkling are exempt), and Strata drives this exact checkpoint at `--spec 
 legal arms; and `MTP=2 SPEC_EXTRA='"index_share_for_mtp_iteration": false'` is now the arm that tests the
 index-sharing theory behind G11's spec-decode divergence.
 
+## Same card, same checkpoint, other engine: boxwrench/qwen4-35b-a3b-wrench (read 2026-12-04), and our own depth curve next to it
+
+One R9700, upstream llama.cpp Vulkan (`model: qwen4 (#33626)`, build 59b71652), Q4_K_M, `-ngl 99 -c 131072 -fa on
+--jinja --reasoning-effort low`, MTP sidecar and mmproj loaded, up in ~12 s, 26.9 GB VRAM during a 100K request.
+Apache-2.0, 0 stars, but it carries receipts: `llama-bench-vulkan0.md`, `results/speed.md` (a depth curve with
+`scripts/depth-curve.py`), and two agentic task runs (Blender 68 turns / 73,360 output tokens; Godot 186 turns /
+160,693 tokens, grader 7/7). They run **`--jinja` explicitly** -- the G8 lesson again on a different engine.
+
+`bench/depth_curve.py` is their protocol on our serve (streaming, filler unique per probe so the prefix cache
+cannot flatter it, greedy, 128 output tokens, one pass per depth), measured 2026-12-04 on production (4xR9700,
+FP8, graphs, **MTP=0**, raw `/v1/completions` so no reasoning split):
+
+| prompt tokens | our TTFT | our prefill | our decode | their TTFT (1xR9700, Q4_K_M) | their decode |
+|---|---|---|---|---|---|
+| ~0 | 0.04 s | -- | **102.1** | 0.35 s | 75.5 |
+| 9.3K | 0.67 s | 13,866 | 100.9 | 4.05 s | 73.7 |
+| 32.8K | 2.27 s | 14,485 | 98.6 | 16.74 s @37K | 73.4 |
+| 65.5K | 4.78 s | 13,708 | 98.5 | 37.65 s @75K | 67.9 |
+| 131K | **10.68 s** | 12,268 | 97.2 | **69.19 s** @122K | 63.8 |
+
+What that does and does not say. It is four cards against one, fp8 against 4-bit, vLLM against llama.cpp, and our
+row is chat-less so the model is not paying for a thinking span. Given all that: **single-stream decode holds
+~100 tok/s to 131K depth** (falls 5 % over the whole window -- the hybrid's linear attention doing its job),
+prefill is 12-14.5k tok/s (~3.1-3.6k a card, ~1.5x their per-card pp), and **TTFT at 128K is 6.5x better**.
+Equally important and easy to miss: our single stream is ~100 while `probe32.sh @16` gives 52 a stream -- the
+cost of width, not a regression. And the operationally useful number is theirs: **one R9700 + llama.cpp serves
+this model at 64-75 tok/s in 26.9 GB**, i.e. a real single-card fallback shape if one card is lost.
+
+Their FACTS.md is worth having in our ledger because it is model-card-derived and matches our pack:
+40 layers as 10 x (3 x GDN->MoE, 1 x QSA->MoE), **256 routed experts, 8 active + 1 shared**, expert ffn 512,
+QSA 16 Q / 2 KV heads at head 256 with an indexer budget of **512 blocks = 2048 tokens** (our pack:
+`indexer_budget: 2048`, `indexer_compress_ratio: 4` -- config-driven, read by the engine as `token_topk`, not a
+flag), n-gram table 10M entries at layer 2, **`reasoning_effort` in {off, low, high, xhigh}**, recommended
+sampling thinking temp 1.0 / top_p 0.95 / top_k 20 and non-thinking temp 0.7 / top_p 0.80 / top_k 20 with
+**presence_penalty 1.5** (the card itself expects repetition without a control -- same fingerprint as the MTP
+repetition reports), and the quant ladder Q4_K_M KL 0.1252 (87.9 % same top token) vs Q6_K 0.0479 vs Q8_0 0.0359 --
+useful when someone asks what a 4-bit experts path costs in quality on this checkpoint. Their 14.1 GB n-gram table
+is **read lazily from disk**, not pinned -- a third PLE strategy next to our pinned 19.08 GiB fp8 and Strata's
+11.5 GB IQ4_NL-in-RAM.
+
+**Measured on our serve (new, and a trap):** `chat_template_kwargs {"reasoning_effort": ...}` **is honored** --
+`low` costs 3 reasoning tokens on a one-line arithmetic ask, `high` 11, `xhigh` runs to the output cap -- and the
+template rejects anything else ("Supported efforts are xhigh, high, low and off"). But **`off` does not turn
+thinking off here**: `reasoning_effort=off` still emitted a 51-token reasoning span with empty `content`. So a
+client that asks for `off` still pays for thinking and can get an empty answer, which is the same failure mode as
+the small-`max_tokens` trap in gate G5, reached from the other direction. Worth telling whoever configures the
+front end: use `low`, not `off`, until that is explained.
+
+## The same checkpoint at 1M on TWO R9700s: sincoice's hand-written HIP engine (blog.i8i8.xyz, read 2026-12-04)
+
+<https://blog.i8i8.xyz/posts/daily-tests-2026-12-04-qwen4-35b-a3b-fp8-1m-tp2>. Post is client-rendered; the body came out of
+`/rss.xml`, which is worth knowing for the next time this site is quoted. Claims, in their words: **2x R9700 32 GB (64 GiB),
+gfx1201, ROCm 7.2.4, TP=2**, a **self-written C++20/HIP engine** (not vLLM), **1,050,624-token context at full blood**, **24.18
+GiB a card**, **8.2 s warm start**, **GPU page-fault increments strictly 0** throughout. Eval: a fixed **632-question** suite,
+same questions for both models, **540/632 = 85.44 % with 0 errors** for Qwen4-35B-A3B-FP8 against **536/632 = 84.81 %** for
+Qwen3.8-Flash-Next-125B (MATH-500 82 % +4, MMLU-Pro 80 % +1.5, C-Eval 87.5 % +1.2), with **51.9 % fewer output tokens** (173.4 K
+vs 360.7 K) and the whole suite in 628 s (**1.53x faster**). Kernel work: the block-FP8 [128,128] MoE core went 63.51 -> 12.50 ms
+a step. A BF16 dimension-inversion bug is walked through, plus 64K/256K needle tests and a reproduction tutorial.
+
+Why it matters to us, in order of how actionable it is:
+
+1. **It is an independent second opinion on the swap we already made.** We moved production from a 125B Flash-Next to this 35B
+   on capacity grounds; here is a same-suite result where the 35B *outscores* the 125B while emitting half the tokens. Not our
+   measurement, not our suite, but it makes the swap look right rather than merely necessary, and it puts a number on what to
+   build for G9: a fixed question list, count correct/0-error, count output tokens, wall-clock the suite. Their 632 questions
+   in 628 s is a shape of gate we could run overnight on this box.
+2. **Their memory budget checks out against our own boot logs**, which is why I trust the number enough to build an experiment
+   on it -- see gate G14 above. The punchline: at TP=2 this model's KV is stored without duplication, and 24.18 GiB a card buys
+   a full 1M window on two cards. Our TP4 duplicates KV 2x and gets a 2.90M-token pool on four cards. `TP=2` plus DP=2 is one
+   flag each and is the most promising unmeasured throughput/capacity arm on this family.
+3. **1M context on R9700s is not exotic** -- one more box (their pair) doing it, on the same GPU generation and the same FP8
+   pack, with graphs presumably out of the picture at that depth. Our `CTX=1m` guard stays "unmeasured", but the risk estimate
+   goes down, and their needle tests are at 64K/256K, not 1M, so nobody has yet shown a 1M *retrieval* pass on this family.
+4. **8.2 s warm start against our ~3 min.** Ours reads 56 GiB of shards, pins a 19.08 GiB PLE table, and captures CUDA-graph
+   replacements; theirs is a small engine that probably mmaps and skips graph capture entirely. Worth one measured breakdown of
+   our boot phases before anyone calls 3 minutes normal -- our own logs already carry per-phase timestamps.
+5. **"Page-fault increments strictly 0" as a release bar** is the same discipline our `test_journal_mca` / router-GEMM-OOB
+   notes keep; they publish it as an acceptance condition rather than a debug afterthought. We should do the same in the G9
+   run sheet.
+
 ## Decisions (do not re-litigate)
 
 1. 4 cards, one engine, one served name `Qwen4-35B-A3B`, no aliases (repo policy; bench reads `/v1/models`
@@ -366,15 +449,27 @@ index-sharing theory behind G11's spec-decode divergence.
 
 ## Open items
 
-* **G2 re-run** is the next thing on a window: the rename fix is in the tree, unverified on a card. If it clears,
-  the same launch should print the PLE placement line again plus real weight-load seconds, and the KV line moves
-  from a dummy's to the real one.
-* **G8** (tokenizer/processor `auto_map`): decide remote-code vs `tokenizer-compat/` before a 1m launch, because
-  the processor path is where the image-side budget argument lives.
-* G4 (graphs at 32k/256k) is still undecided **and the launcher defaults the wrong way for it**: `EAGER` is set
-  only under `CTX=1m`, so the default 32k launch carries `cudagraph_capture_sizes` with no `--enforce-eager`. If
-  G4 fails, the first default launch is the one that trips. Either set `: ${EAGER:=1}` for this family outside
-  1m, or write down here that 32k boots graphs-on on purpose.
+* **`TP=2` + `--data-parallel-size 2 --data-parallel-size-local 2` (gate G14)** is the highest-value unmeasured arm on this
+  box: TP=4 stores this model's KV twice (measured 5,986 B/token/rank against 5,120 for a single KV head), and sincoice's
+  24.18 GiB a card at TP=2 with a full 1M window is the existence proof that the weights fit. Expect the pool to go 2.90M ->
+  ~5.0M tokens and two schedulers instead of one; the risk is 18.5 GiB of expert bytes streamed per card per token instead of
+  9.25. `TP` is already an env in the launcher; the DP flags are not wired yet.
+* **Residual G11 at MTP=0 (4/48 history gate, 2/16 streams differ at depth 192).** With `ROUTED=1` the culprit looks like
+  MoE top-k flips at near-ties. Next step is a capture at N>=16 probes asking one question: do the two routings differ in a
+  single slot with equal router logits (tie-break), or do the router logits themselves move (non-repeatable reduction)?
+* **`reasoning_effort=off` returns empty content (G13).** Reproduce with `--reasoning-parser` off to see whether the template
+  or the parser owns the bug, then tell the front end what to send.
+* **G9 quality gates have no shape yet.** Their 632-question suite is a good template: fixed list, count correct, count output
+  tokens, wall-clock the lot, and publish the page-fault delta as an acceptance line. GSM8K/HumanEval alone will not catch
+  what this family does wrong.
+* **G15: no local MoE step cost.** Everything else in the kernel conversation (12.50 ms, 4.2 ms) is somebody's measurement on
+  somebody's engine.
+* **G6/G7 stay open for this family:** the `hf_quant_config.json` draft path (the shim synthesizes it, unverified against a
+  draft-only load) and vision kwargs / encoder placement.
+* **`CTX=1m` has never booted on this family.** No longer patch-blocked (`vllm#62675` is in the wheel); graphs at that depth
+  are the question, and two neighbouring boxes now run 1M-ish windows on R9700s.
+* **Boot is ~3 min and unexplained phase-by-phase** while a hand-written engine warms in 8.2 s. The logs already carry the
+  timestamps; sum them into a table once, then decide whether anything is worth fixing.
 * The 4 x 4.3 host term; MTP acceptance at MTP=1 (vllm#55357 names this
   architecture tree for the repetition-loop shape -- start correctness at MTP=0, measure acceptance at 1).
 * `R9K_TARGET_LMHEAD/R9K_DRAFT_LMHEAD` default to `mxfp4` (Flash-Next's pack shipped quantized heads; the FP8
