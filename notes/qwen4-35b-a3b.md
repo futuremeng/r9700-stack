@@ -742,6 +742,54 @@ The discriminator is the arm itself: boot with `NSEQ=32` (or 64) and see whether
 c16), which points at G15, not at our batch size. Power for this family also got recorded here for the first time: **median
 178 W a card busy** -- the ~299 W median in `notes/context-256k.md` is the *other* family, do not compare across them.
 
+## A fourth same-GPU witness (`WANAB3/r9700x2-extreme`): no concurrency data -- and our own 2026-10-04 Radiance run already has the concurrency numbers these forks do not publish (2026-12-04)
+
+Verified rather than skimmed: created 2026-12-02, pushed 2026-12-04, 4 stars, Apache-2.0, a Radiance **2.4.0** fork (branch
+`mod/r9700-extreme`), 2,374 files. Its stated target is different from machddev's: **"optimizes single-stream speculative decode
+throughput of Qwen3.8-Flash-Next IQR-V4 (113.32 GiB) on 2xR9700 TP=2"** -- i.e. our *previous* production family, which makes
+it directly comparable to our own Flash-Next receipts.
+
+**Answer to "does it have concurrency data": no.** Every measurement is at **`max-num-seqs=2`** (one section at 1), single-stream
+by construction; there is no c4/c8/c16/c32 sweep and no overload-correctness run. The "4-stream `hc==4` loads" in its notes is
+wave-level parallelism inside one all-reduce kernel, not serving concurrency. What it does publish, honestly and with deltas:
+greedy 256-tok average 286.37 -> **355.91 tok/s (+27% vs pre-mod, +24% vs stock Radiance 2.4.0)**; 16K/32K prefill
+7,988 -> **9,288 / 9,255 tok/s (+16.3/+16.5%)**; 49-token TTFT 42 ms cold, ~30 ms warm; and a *lossless* harness we should
+rate higher than the last fork's -- 5/5 bit-identical greedy SHAs, `r4d_selftest` 100%, `chain_scalar_audit` 0 new violations,
+`0 of 921,600 bf16 differ` for a rewritten attention kernel.
+It also gives away its own attribution for free, including negative results: `M=20480, n=384` reads are **already
+VRAM-bandwidth-bound** (a multi-row batching attempt was reverted), GQA-12 decode kernels taken to **0 VGPR spills / 0 private
+memory** earned **+19.7 tok/s (+8.6%)** on long-context QSA decode, AR gather batching **3.31x** (30.09 -> 9.09 us/call), and the
+decode/MTP batch upload compacted 240 KiB -> 7.75 KiB. Two of those four land exactly on kernels we carry ourselves
+(`kernels/r9k_qsa.hip`, `r9k_ar.py`/`r9k_ar4.py`).
+
+**The concurrency numbers these forks skip, we already measured ourselves -- and they are not flattering in either direction.**
+`notes/radiance-test-run.md` (2026-10-04, Radiance **1.0.4**, 2xR9700, our clients, same checklist as a stack release), Flash-Next,
+two cards, 210 W / -42 mV:
+
+| | radiance 1.0.4 | ours (v0.2.4, vLLM) |
+|---|--:|--:|
+| KV cache tokens | **489,544** | 183,202 |
+| time to healthy | **82 s** | ~8.5 min |
+| BetterBench combined decode | 72.6 | **97.3** |
+| BetterBench TTFT p50 | **141 ms** | 463 ms |
+| aggregate c1 / 2 / 4 / 8 | 48.7 / 76.0 / 106.1 / **143.2** | **87.8 / 108.8 / 116.9 / 113.8** |
+| prefill 2k / 8k / 16k / 32k | 468 / 838 / 1,251 / 1,426 | **2,149 / 3,511 / 3,834 / 3,784** |
+| 16-client 25-min soak | 72 served, 10.6 out tok/s, median 359 s | **239 served, 39 out tok/s, median 104 s** |
+| **strict sanity under overload** | **18 bad / 900 (conc 9), 21 / 960 (conc 16)**; 0/40 at conc 1 | **0 / 900, 0 / 960** |
+| GSM8K 1,319 (conc 1) | 95.83% | 95.60% |
+
+Read it exactly: Radiance 1.0.4 won startup, TTFT and KV size; we won decode at every concurrency level, prefill by ~3-4x, and
+the soak by ~3x -- and **its two failures were correctness under concurrency** (wrong numbers appearing only at conc 9/16, with
+the lossy `wht6` all-reduce wire partly, but not wholly, explaining it). Neither 2026-12 fork publishes anything that would
+close that gap: both benchmark at `max-num-seqs` 2-16 and neither runs a strict-sanity-under-load test. So if switching engines
+ever comes back to a vote, **the gate is overload correctness (strict sanity at conc 9/16 + a 25-min mixed soak), not another
+throughput number** -- and `tp-wire: exact` (which both R9700 forks do use) is the setting that reduced those failures to 1/180
+and 5/160 in our 2026 run, still not zero.
+
+That run also carries the sharpest bandwidth lesson we have on this GPU generation, and it is Radiance's own: on an 8-card try with
+`expert_tiered`, only 45% of the expert plane was resident and single-stream decode fell **152 -> 42.6 tok/s (28%)**, with
+concurrency unable to hide the host streaming (56 at eight streams against 405). Same wall our G15 is hunting.
+
 ## A third same-model witness: `machddev/radiance-r9700-qwen4` (Radiance 2.4.1 tuned for 2×R9700, TP=2) -- and the one flag in its losslessness recipe we do not have (2026-12-04)
 
 Verified rather than skimmed. The repo was **created 2026-12-04T12:02:55Z and pushed 53 s later**; it is a full import of
@@ -932,6 +980,23 @@ MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k TP=2 DP=2 bash serve/native.s
   *slope* by booting bf16 KV (`R9K_QSA_KVF8=0 KVDTYPE=`) and comparing `MODE=answers` + GSM8K to the fp8 numbers -- a window,
   not a code change; (b) match NVFP4's layout (e2m1 + a scale per 16 values) instead of guessing MXFP4, since that is what the
   checkpoint was trained on.
+* **G19 (`MAMBA_SSM=float32`) is now the best payoff-per-window arm we have**, and it has a second independent witness: both
+  R9700 Radiance forks (machddev's `tp2.yaml` and WANAB3's benchmark settings) keep `state-cache-dtype: f32` as part of a
+  *lossless* claim, while our `mamba_ssm_cache_dtype="auto"` resolves the GDN recurrent state to bf16. The payoff chain is
+  concrete: if it removes the G11 residual, MTP=1 becomes defensible again, and MTP=1 is a measured **+48% aggregate
+  (835-841 -> 1,238-1,262) and +52% per stream (52 -> 80)** at the cost of 16% of the pool. If it does not help, we have spent
+  one boot and one gate run to close a hypothesis.
+* **G15 has free target lists now.** WANAB3's own attribution (and reverts) on gfx1201: `M=20480, n=384` reads already
+  VRAM-bandwidth-bound; GQA-12 decode kernels to 0 VGPR spills = **+8.6% long-context QSA decode**; AR gather batching
+  **3.31x**; decode/MTP batch upload 240 KiB -> 7.75 KiB. Two of those four sit on kernels we own (`r9k_qsa.hip`, `r9k_ar*`).
+  G15's job is to say which of our four blocks (MoE / QSA / GDN / AR) is the wall; these are the first patches to try once it does.
+* **NSEQ=32's payoff just got smaller, which is itself worth having.** WANAB3 gets **355.9 tok/s single-stream on 2 cards**
+  (178/card) for a 113 GiB MoE at `max-num-seqs=2`; our 35B does ~102 on 4 cards (25/card). The gap is per-card step efficiency,
+  not queue depth -- so the `NSEQ` boot is worth one cheap run as a discriminator for the c16 plateau, not as a hope.
+* **If engine-switching ever comes back: the gate is overload correctness, not throughput.** Our 2026-10-04 Radiance 1.0.4 run
+  found wrong answers appearing *only* under concurrency (18/900 at conc 9, 21/960 at conc 16; 0/40 at conc 1), reduced but not
+  eliminated by `tp-wire: exact`. Neither 2026-12 fork runs such a test. Any future evaluation must run strict sanity at conc
+  9/16 plus a 25-min mixed soak before any throughput claim is even read.
 * **Raise the batch ceiling, but know what it can and cannot buy.** Production runs `--max-num-seqs 16` per engine. Measured
   2026-12-04: with that ceiling, `@32` and `@16` produce the **same aggregate** (835-846 tok/s) while per-stream falls
   52.5 -> 38.9 -- so requests above c16 are served, they just add no throughput. Whether `NSEQ=32/64` raises the aggregate is

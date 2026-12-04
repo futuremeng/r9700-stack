@@ -1,5 +1,40 @@
 # Changelog
 
+## 第四个同 GPU 见证：`WANAB3/r9700x2-extreme`（Radiance 2.4.0，Flash-Next 家族，2×R9700）——**它没有并发数据**；而并发数据我们自己 2026-10-04 就有，而且那才是「换引擎」真正的门
+
+核实过：建 2026-12-02、推 2026-12-04、4 star、Apache-2.0、Radiance 2.4.0 的 fork（分支 `mod/r9700-extreme`）、2,374 文件。目标与
+machddev 那个不同：**「优化 Qwen3.8-Flash-Next IQR-V4（113.32 GiB）在 2×R9700 TP=2 上的单流投机解码吞吐」** —— 也就是我们
+上一个生产家族，因此可与我们的 Flash-Next 收据直接对照。
+
+**「有没有并发数据」：没有。** 所有测量都在 **`max-num-seqs=2`**（一处 =1），文档明说目标是单流；没有 c4/c8/c16/c32 扫描，没有过载
+正确性测试。文中「4-stream `hc==4`」是一个 all-reduce kernel 内部的 wave 并行度，不是服务并发。它诚实给出的东西：贪心 256 tok
+平均 286.37 -> **355.91 tok/s（比 pre-mod +27%、比 stock Radiance 2.4.0 +24%）**；16K/32K prefill 7,988 -> **9,288 / 9,255
+（+16.3/+16.5%）**；49-token TTFT 冷 42 ms、热 ~30 ms；以及一个比上一个 fork 更硬的无损校验台：5/5 贪心 SHA 位一致、
+`r4d_selftest` 100%、`chain_scalar_audit` 0 新增违规、改写的注意力 kernel `0 of 921,600 bf16 differ`。它还把自己的归因（含失败）
+免费交出来：`M=20480, n=384` 已 **VRAM 带宽绑住**（多行批量尝试被 revert）；GQA-12 decode kernel 做到 **0 VGPR spill / 0 private
+memory** → 长上下文 QSA decode **+19.7 tok/s (+8.6%)**；AR gather 批量 **3.31×**（30.09 → 9.09 us/call）；decode/MTP 批量上传
+240 KiB → 7.75 KiB。四条里两条正好落在我们自己的 kernel 上（`kernels/r9k_qsa.hip`、`r9k_ar.py`/`r9k_ar4.py`）。
+
+**它们跳过的并发数据，我们 2026-10-04 就自己测过（`notes/radiance-test-run.md`，Radiance 1.0.4，2×R9700，我们的客户端、我们的发布
+检查清单），而且两面都不客气。** Flash-Next，两卡，210 W / −42 mV：radiance 赢在 KV 池 **489,544 vs 183,202**、启动 **82 s vs
+~8.5 分钟**、TTFT p50 **141 ms vs 463 ms**；我们赢在 BetterBench 合并解码 **97.3 vs 72.6**、prefill 2k/8k/16k/32k
+**2,149/3,511/3,834/3,784 vs 468/838/1,251/1,426**（3–4×）、16 客户端 25 分钟 soak **239 服务/39 out tok/s/中位 104 s vs 72/10.6/359 s**；
+GSM8K 持平（95.83 vs 95.60）。并发聚合 c1/2/4/8：它们 48.7/76.0/106.1/143.2，我们 87.8/108.8/116.9/113.8 —— 每一档我们都更高，
+但它们随并发上升更快（我们的 vLLM 在 c4–8 就平台化，与今天 G20 的 c16 平台发现同类）。
+**而它们的两个失败都是并发下的正确性：严格 sanity 在 conc 9 有 18/900 错、conc 16 有 21/960 错，conc 1 是 0/40；我们 0/900、0/960。**
+有损 `wht6` 归约线能解释一部分（换成 `tp-wire: exact` 后降到 1/180、5/160，仍不为零）。
+
+**于是把「要不要换引擎」的判据钉在这里：门是过载下的正确性，不是又一个吞吐数。** 2026-12 的两个 fork 都没跑过这种测试（都停在
+`max-num-seqs` 2–16、单流），所以它们不能证明 1.0.4 那个问题已修。任何将来评估必须先跑 conc 9/16 的严格 sanity + 25 分钟混合
+soak，再谈吞吐数字。
+
+**下一步收益随之重排（都写进 notes 开放项）**：G19（`MAMBA_SSM=float32`）成为收益/成本最好的一臂 —— 两个 fork 都把
+`state-cache-dtype: f32` 写进「无损」配方，而我们默认 bf16；若它压掉 G11 残差，MTP=1 就可重新成立，而 MTP=1 是实测 **+48% 聚合
+（835-841 → 1,238-1,262）、+52% 每流（52 → 80）**，代价 16% 池。G15 白拿到目标清单（上面那四条里两条在我们 kernel 上）。
+NSEQ=32 的收益期望变小：WANAB3 在 2 卡、`max-num-seqs=2` 就有 355.9 单流（178/卡），我们 4 卡 102（25/卡）—— 差距是每卡 step
+效率，不是队列深度，所以那次开机只值「把判别做掉、然后不再想它」。另有一条最尖锐的带宽教训也是 Radiance 自己的：8 卡
+`expert_tiered` 下专家面只有 45% 常驻时，单流解码 **152 → 42.6 tok/s（28%）**，并发救不回来（八流 56 对 405）—— 正是 G15 在找的那堵墙。
+
 ## G21, measured: speculative **depth 2 is 0% over depth 1**, and the per-position acceptance counters say why. The window also replaced the reason we hold MTP=0 with a harder true one (stop 15:31:22 -> answering 15:52:01 = 20.6 min, three arms in one window)
 
 The question was "why aren't we running MTP=2", and the honest precondition was that **depth 2 had never been booted on this
