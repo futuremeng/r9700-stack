@@ -139,5 +139,39 @@ try:
 except Exception as e:  # not just ImportError: torch can die on a missing libmpi_cxx first
     print(f"  --   wheel drift guards skipped: vllm not importable here ({type(e).__name__}: {str(e)[:70]})")
 
+# ---- the encoder rule: no longer ours to choose (upstream merged it in vllm#71659, qsa_nvfp4.py) ----
+import torch as _t
+
+big = _t.full((1, 16), 3000.0)
+_d_big, s_big = N.quantize(big)
+sc = s_big.view(_t.float8_e4m3fn).to(_t.float32)
+ck("a block too large for e4m3 clamps its scale to 448 rather than becoming NaN (upstream's ceiling)",
+   bool(_t.isfinite(sc).all()) and float(sc.max()) == 448.0, f"scale decoded to {sc.tolist()}")
+
+poison = _t.ones((1, 16))
+poison[0, 7] = _t.nan
+_d_p, s_p = N.quantize(poison)
+ck("a NaN inside a block encodes the scale as the e4m3 NaN byte 0x7F with zero codes (upstream's behaviour: visibly "
+   "garbage, not a plausible-looking block)",
+   int(s_p[0, 0]) == 0x7F and int(_d_p.max()) == 0,
+   f"scale byte {int(s_p[0, 0]):#04x}, data max {int(_d_p.max())}")
+
+
+def _upstream_codes(a, s):
+    """Upstream `_store_qat_row`'s e2m1 rounding: alternating midpoint comparisons (RNE without division)."""
+    return ((a > 0.25 * s).to(_t.int32) + (a >= 0.75 * s).to(_t.int32) + (a > 1.25 * s).to(_t.int32)
+            + (a >= 1.75 * s).to(_t.int32) + (a > 2.5 * s).to(_t.int32) + (a >= 3.5 * s).to(_t.int32)
+            + (a > 5.0 * s).to(_t.int32))
+
+
+_grid = _t.cat((_t.linspace(0.0, 8.0, 4001, dtype=_t.float32),
+                _t.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0, 7.0], dtype=_t.float32)))
+_ours = N._e2m1_codes(_grid.unsqueeze(0)) & 0x7
+_theirs = _upstream_codes(_grid.unsqueeze(0), 1.0).to(_t.uint8)
+ck("our ties-to-even e2m1 rounding is bit-identical to upstream's midpoint-comparison form "
+   "(incl. exact ties at .25/.75/1.25/1.75/2.5/3.5/5)",
+   bool((_ours == _theirs).all()),
+   f"first mismatch at {_grid[(_ours != _theirs)[0]][:5].tolist() if (_ours != _theirs).any() else ''}")
+
 print("PASS (0 failing)" if not fail else f"FAIL ({fail} failing)")
 sys.exit(1 if fail else 0)

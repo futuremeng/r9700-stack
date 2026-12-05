@@ -97,7 +97,7 @@ pre-flight now judges the per-rank pinned total rather than the shared promise |
 | G20 AITER on RDNA4 (`AITER=1`) | **MEASURED CLOSED 2026-12-04: 0%.** Paired same-day boots, production shape: @16 835-846 vs 835-841 agg, @32 unchanged, power median 178 W both, KV pool and graph pool unchanged, `MODE=answers` identical (14/14, moved-and-wrong 0), depth curve prefill -1..-4% / decode in noise. Nothing visible attached: registration line byte-identical (md5 `430fb68b`), AR still PYNCCL + our `r9k_ar`/`ar4`, `[aiter] import` lines present in both boots. Consistent with our plugin owning this model's hot paths -- unproven until G15 | default stays off. Re-run when RDNA4 AITER kernels land (aiter#9015, #7558) or a pin brings the newer `amd-aiter` line |
 | G19 GDN recurrent-state dtype | **CLOSED 2026-12-04 -- and our premise was wrong: this family already runs f32.** CPU-side probe on the pinned wheel: `Qwen4Exp*.get_mamba_state_dtype_from_config` returns `['torch.bfloat16', 'torch.float32']` with `mamba_ssm_cache_dtype="auto"`, and the same with `float32` passed -- so conv state is bf16, recurrent state **f32 by default**, and `--mamba-ssm-cache-dtype float32` is a no-op here (boots byte-identical: pool 2,902,889 and `Padding mamba page size by 0.76%`). The bf16 claim came from reading the generic `_mamba_state_dtype` calculator in the 0.34 audit, which is not the calculator this family uses. Measured anyway (three boots): MTP=0 history gate 3/48 vs 4/48, effect gate identical, @16 834-846 vs 835-841, power 181 vs 178 W; MTP=1 history gate 12/48 vs 13/48 | Nothing to change: this is **parity** with Radiance's `state-cache-dtype: f32`, not a gap. The G11/MTP drift is not a state-dtype problem -- the leading suspect stays MoE top-k near-ties (`ROUTED=1` returned two distinct routings for one probe), and G15 is the route |
 | G22 a drafter that is **not** MTP (DFlash2) | **OPEN, S0 settled on CPU 2026-12-04.** Our pin already ships the drafter (`DFlash2DraftModel` -> `qwen3_dflash2`; `v1/worker/gpu/spec_decode/dflash2/speculator.py`, Triton) and production already runs the V2 runner + that speculator framework, so the wall is one allowlist: `model_executor/models/config.py:951` raises `NotImplementedError: Qwen4Exp speculative decoding supports only its native MTP checkpoint and linear n-gram proposers`. Behind it sits target-side HyperConnection aux-state capture (vllm#66787); the blocker map is vllm#56088 and the patches are public (vllm#56295, PixelML's 3 diffs + 8 KB overlay). Published DFlash2 acceptance on this family: **2.59-2.75 accepted tokens per verify step** vs our MTP=1 **0.812** | S1 read the diffs against this wheel (no window) -> S2 dummy boot with the drafter to find the next blocker -> S3 accepted-tokens-per-verify-step at c1/c16 -> S4 throughput plus the drift gates. `tests/test_dflash2_support.py` pins S0 and fails on purpose when upstream merges the fix |
-| G18 NVFP4 KV on RDNA4 (the build) | **P1+P2 DONE 2026-12-04.** Contract `r9700_vllm/utils/nvfp4.py` + `tests/test_nvfp4_kv.py` (19/19); patch `r9700_vllm/compat/qsa_kvf4.py` + `tests/test_qsa_kvf4.py` (11/11, CPU-only) + a launcher guard that refuses `KVDTYPE=nvfp4` before the GPUs are taken. **Measured on the box (dummy weights, TP4/32k/eager/util 0.96): pool 2,509,549 (fp8) -> 3,742,105 (nvfp4) = +49.1%**, i.e. 7,620 -> 5,110 B/token/rank; the format accounts for 2,240 of the 2,510 observed and the remainder is left unexplained. **Both predictions falsified**: the attention block is 1056 for *both* dtypes (the 448/896/1792 page-doubling model was Flash-Next's), and the gain is 1.491x rather than 1.60x/1.78x because the GDN state and the bf16 indexer caches do not shrink. Engine init completed with the real shapes (15.86 s), all four ranks logged the patch | P3 writer in `amd/ops/qsa_prepare.py:_to_dst_dtype` (uint8 dst, per-16 amax -> e4m3, e2m1 RTNE, `evens | (odds << 4)`); P4 reader `r9k_qsa_attn_f4` in `kernels/r9k_qsa.hip`; P5 the bf16/fp8/nvfp4 effect ladder. Real weights are refused until then (`R9K_KVF4_FORCE=1` is the escape). Extrapolated production pool ~4.33M tokens -- an extrapolation, to be re-measured with real weights |
+| G18 NVFP4 KV on RDNA4 (the build) | **P1+P2 DONE 2026-12-04.** Contract `r9700_vllm/utils/nvfp4.py` + `tests/test_nvfp4_kv.py` (19/19); patch `r9700_vllm/compat/qsa_kvf4.py` + `tests/test_qsa_kvf4.py` (11/11, CPU-only) + a launcher guard that refuses `KVDTYPE=nvfp4` before the GPUs are taken. **Measured on the box (dummy weights, TP4/32k/eager/util 0.96): pool 2,509,549 (fp8) -> 3,742,105 (nvfp4) = +49.1%**, i.e. 7,620 -> 5,110 B/token/rank; the format accounts for 2,240 of the 2,510 observed and the remainder is left unexplained. **Both predictions falsified**: the attention block is 1056 for *both* dtypes (the 448/896/1792 page-doubling model was Flash-Next's), and the gain is 1.491x rather than 1.60x/1.78x because the GDN state and the bf16 indexer caches do not shrink. Engine init completed with the real shapes (15.86 s), all four ranks logged the patch | P3 writer in `amd/ops/qsa_prepare.py:_to_dst_dtype` (uint8 dst, per-16 amax -> e4m3, e2m1 RTNE, `evens | (odds << 4)`); P4 reader `r9k_qsa_attn_f4` in `kernels/r9k_qsa.hip`; P5 the bf16/fp8/nvfp4 effect ladder. Real weights are refused until then (`R9K_KVF4_FORCE=1` is the escape). Extrapolated production pool ~4.33M tokens -- an extrapolation, to be re-measured with real weights | **Addendum 2026-12-05 (changes the shape of the work): upstream merged a Triton NVFP4 QSA writer (`qwen4_exp/nvidia/ops/qsa_nvfp4.py`, from #71659) -- our P1 contract matched it bit-for-bit and P3 is now a port, not a design. And main's AMD QSA now carries fp8 plus **Octave** 3-4 bit KV with RDNA4 HIP kernels at 196/216/248 B per K+V token vs our 288 B at 4.5 b/value. P4 (the reader) is still ours: upstream's reader is FlashInfer PrimTS, NVIDIA-only.**
 | G17 KV precision vs the training recipe | **CLAIM VERIFIED 2026-12-04**: this checkpoint is **QAT'd for a native NVFP4 KV cache** (vLLM recipe page for this repo, updated 2026-12-04: "trained with quantization-aware training for a native NVFP4 KV cache (`--kv-cache-dtype nvfp4`), about 3.6x smaller than BF16 K/V; the QSA indexer cache uses FP8"). The pack agrees by absence: no `fp4`/`e2m1`/`nvfp4` string anywhere and **zero KV scale tensors** (Flash-Next ships `kv_calibration_report_mtp.json` + `model-kvscales.safetensors`). Our fp8 sits between bf16 and the trained-for precision | runtime check on the pinned wheel: AMD QSA accepts only `auto`/`bfloat16` -- `nvfp4`, `nvfp4_4over6`, `mxfp4` **and `fp8_e4m3` all False**; fp8 runs only via `R9K_QSA_KVF8=1`. So 4-bit KV here is kernel work (e2m1 QSA writer + reader), and quality is *pre-justified* by QAT, which reverses the prior written earlier today. Upstream's `amd` column passes no KV dtype at all, only `--monokernel` (absent in 0.32.0) and `VLLM_ROCM_USE_AITER=1` |
 | G16 answer-level stability (the verdict gate; G11 is the scalpel) | **MEASURED 2026-12-04 on the production shape** (TP4, 256k, graphs, MTP=0, `reasoning_effort=low`): 14 checkable questions x 6 greedy repeats -- **agreement 1.00, replies bit-identical 14/14, all 14 correct, `moved-and-wrong` 0**. Contrast the depth-160 history gate (4/48 answers move), so the residual is shallow at short answers and unmeasured for correctness at long ones. Added after a gate reading was over-claimed (logprob spread treated as a verdict). Trap recorded: the first version graded raw `/v1/completions` continuations and reported **6/14 wrong** on a serve that answers `14 / 27 / 28` correctly through chat -- it was extracting numbers out of the thinking span | `bench/greedy_stability.py MODE=answers` prints per-probe `agree`/`correct`/class and a `moved-and-wrong` summary; any arm (MTP, DP, graphs, KV dtype) is compared on that, not on logprob bits |
 | G5 reasoning parser | **PASSED** with the shipped `qwen3` default: chat came back with `completion_tokens_details.reasoning_tokens` populated (50 of 66) and `content` clean; 200 more requests across the G4 arms all parsed | -- |
@@ -227,6 +227,8 @@ Searched GitHub (unauthenticated API through the LAN proxy) for this model, this
 Everything below is quoted from the PR/repo text, not measured here, and each line names the action it implies.
 
 * **vllm#71659 "[Model] Add Qwen4 MoE"** -- open, 9 commits, +5,437/-836, still moving the day of writing.
+  *(Correction 2026-12-05: MERGED 2026-12-04T17:23Z, +5,437/−836 across 95 files. See the 2026-12-05 sweep section: native
+  `qwen4_moe` plus the qwen4 renderer/parser land in the next release, not in 0.34.0.)*
   Upstream is adding `Qwen4MoeForConditionalGeneration` / `model_type qwen4_moe` on top of the existing Qwen4Exp
   implementation, which is precisely what `tools/qwen4moe-shim.py` fakes. It also carries native Qwen4 chat
   rendering and **`qwen4` reasoning/tool parsers** (Python and Rust -- our G8 would become a parser name),
@@ -638,6 +640,11 @@ PRs we would be upgrading *for* are all still open** -- #71659 `[Model] Add Qwen
 native `qwen4_moe` tree that would retire our shim), #66130 FlyDSL MXFP4 linear for gfx1200/1201 (open, +2,596/-15),
 #71090 RDNA serving fixes (open, +162/-13). So an upgrade buys none of the three things we actually want.
 
+*(Correction 2026-12-05: one of the three is now upstream -- #71659 merged the day after this was written, and #66130 is still
+open. The decision does not change, but its reason does: **no release contains the merged work yet** (0.34.0, 2026-11-16, is still
+newest). Re-run this question when 0.35 is cut: at that point the shim and the `--chat-template` workaround become removable rather
+than papered over, and the ROCm-10 platform migration is the only remaining cost.)*
+
 What it would cost is already measured by `notes/upstream-0.34-audit.md`, and the answer was not our code: **18/18 plugin
 pieces attach and the import is clean**, one patch (`spec:mtp`) lost its target -- but the 0.34 wheel is `+rocm100` and
 pins `torch==2.13.0+rocm10.0.0` plus the gfx1201 SDK packages off AMD's index, while this box runs a **ROCm 7.2 python
@@ -650,6 +657,57 @@ needing re-measurement.
 **So: stay on `0.32.0+rocm723`, and spend the next windows on `AITER=1` and `NSEQ=64`** -- both are arms on the pin we
 ship. Move the pin when the thing that justifies it lands (native `qwen4_moe` merged, or an AMD recipe that requires the
 newer `amd-aiter` 0.1.28 line and a ROCm-10 python side), and then run the audit's launch protocol, not a fresh evaluation.
+
+## The 2026-12-05 sweep: what moved while we slept -- two of these change our plans
+
+* **`vllm#71659 [Model] Add Qwen4 MoE` is MERGED** (2026-12-04T17:23Z, +5,437/−836, 95 files). Native `qwen4_moe` is in main.
+  It also brought things we hand-rolled: `vllm/renderers/qwen4.py` (+169), `vllm/parser/qwen4.py`,
+  `vllm/reasoning/qwen4_engine_reasoning_parser.py`, `vllm/tool_parsers/qwen4_engine_tool_parser.py`, a Rust tiktoken renderer,
+  and `tests/models/qwen4_exp/test_qsa_amd.py` (+171). Follow-on `#71879 [Model] Qwen4: native Python tokenizer, no
+  trust-remote-code` (+2,097) is open. **Our shim's reason (the arch-name gap) and our `--chat-template` workaround (G8) now have
+  an upstream sunset date** -- but no *release* contains them yet (0.34.0 is still the newest, 2026-11-16), so the pin decision
+  stands with corrected reasoning: "no release carries it yet", not "the PR is open".
+* **A merged NVFP4 QSA store kernel exists: `vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py` (+561, from #71659).**
+  `qsa_store_nvfp4_cache` = "Write post-RoPE K or V as packed E2M1 plus one E4M3 scale per 16 values", and it is **pure Triton**:
+  `scale = clamp(amax/6, 2^-9, 448)` as e4m3, non-finite block -> scale byte `0x7F` with zero codes, page dim
+  `head_dim//2 + head_dim//16`. Our P1 contract is **validated bit-for-bit** (a parity check against upstream's
+  midpoint-comparison form, 4,011 samples plus exact ties, now lives in `tests/test_nvfp4_kv.py`), and we adopted its two deltas
+  (upper clamp 448; NaN -> 0x7F). Consequence for G18: **P3 is no longer a design task, it is a port of a merged kernel**. P4 (the
+  reader) is still ours -- upstream's reader is FlashInfer PrimTS, NVIDIA-only.
+* **Upstream main's AMD QSA now accepts fp8 natively -- and ships a 3-4 bit KV format with RDNA4 kernels: Octave.**
+  `amd/qsa.py` on main: `_QSA_CACHE_DTYPES = (auto, bfloat16, fp8, fp8_e4m3, octave_k3v4, octave_k3v3, octave_k3v3_compact)`.
+  `docs/design/rocm_octave.md`: 3-4 bits per value with **native HIP kernels on RDNA3/CDNA3/RDMA4** (WMMA on RDNA4,
+  `rocm_octave_rdna4_attn.py`), slot bytes per (token, KV head) = **196 B at 3.06 b/value, 216 B at 3.38, 248 B at 3.88**;
+  decode, **MTP verification** and short continuation chunks run the split-KV decode kernel over the packed cache, and it
+  composes with QSA (QSA's `customize_spec` delegates to the Octave backend). **This competes head-on with G18:** our NVFP4 pages
+  are 144 B per side = **288 B per K+V token/head at 4.5 b/value** -- more bits, but a *bigger* cache than Octave's 248/216/196 B,
+  and Octave's kernels already exist while ours are still to be written. None of it is in our pin (which has only `turboquant_*`
+  dtypes, and our QSA backend refuses those). Recorded decision point: before writing `r9k_qsa_attn_f4`, weigh "port a merged
+  Triton writer + write our own 4.5-bit reader" against "chase a newer wheel for a 3-3.9 bit KV that already has RDNA4 kernels".
+* **G22 (DFlash2) gained two witnesses, one on our exact card.** `harsha-gouru/qwen4-vk` (created 2026-12-04) is a standalone
+  C++17 + Vulkan 1.3 engine for **one R9700 32 GB**: 41 GLSL compute shaders using RDNA4 Wave64 subgroups and
+  `VK_KHR_cooperative_matrix` WMMA, packs the official `Qwen4-35B-A3B-FP8` safetensors into GPU-native NVFP4/FP8 weights, keeps the
+  Layer-1 Engram n-gram table mmap'd on CPU (0 GiB VRAM), and wires **both `RadixArk/Qwen4-35B-A3B-Dflash2` (the same pack we
+  probed) and the official 1-layer MTP** for "lossless speculative decoding", with a two-tier RAM/SSD KV store.
+  `mxfp0/Qwen4-35B-A3B-NVFP4-RTX-5090` runs the same drafter under SGLang. Upstream's aux-state capture (`#66787`) is still open
+  (now +435/−10) and **still nvidia-only**.
+* **ROCm/RDNA4 work active the same day, several on our hot paths:** `#61848 [ROCm][Distributed] Enable custom all-reduce on RDNA4
+  over PCIe peer-to-peer` (+386/−23, updated 12-04) -- we boot `disable_custom_all_reduce=True` and carry our own `r9k_ar`/
+  `r9k_ar4`; `#71992 [Perf][ROCm][Qwen4Exp][3/N] No Triton JIT during serving for GDN state gather/scatter`; `#64325
+  [ROCm][Perf] Defer GDN spec decode state stores in the Triton MTP kernel` (+403) -- the spec-decode/GDN state machinery sitting
+  under our G11 drift; `#66130` FlyDSL MXFP4 (open, +2,756); `#69191 [ROCm][Attention] FlyDSL FP8 extend kernel` (+1,458);
+  `#52869` AITER MoE dispatch for gfx12; and **#71689 MERGED: `[ROCm][CI] Add GPQA eval entries for gfx1151 and gfx1201
+  (R9700/Navi48)`** -- upstream CI now names our GPU.
+* **A 3-line bugfix in an area we already patch:** `#71999 [Bugfix][Qwen4Exp] Pass quant_config to the MTP lm_head`. Our pin's
+  `amd/mtp.py:409` really does build `ParallelLMHead(...)` with no `quant_config`; we are not exposed the same way because the
+  plugin substitutes its own head (boot log: `r9700: MTP draft LM head -> mxfp4 shadow (62080 x 2048 per rank)`). Anyone reopening
+  MTP or G22 should read this before blaming MTP for pool cost.
+* **New R9700-specific projects (created 2026-12-04/05, witnesses not adoptions):** `harsha-gouru/qwen4-vk`,
+  `anpao47/qwen4-35b-a3b-r9700-opt` (llama.cpp Vulkan RDNA4 kernel fusion, "4-gate certification" promotion gates,
+  `-ctk q8_0 -ctv q8_0` KV, `--spec-type draft-mtp`, Engram Q8_0 in CPU RAM), `muhammadn/amdgpu-rs` (a Rust amdgpu driver for the
+  R9700), `NeuralNotwerk/vllm_r9700_mod`. Still active: `kr4ckhe4d/local-llm-benchmarks` (★19),
+  `drwolfen/deepseek-v4.1-flash-r9700-affinity` (★7). Two of them keep the Engram/n-gram table in host RAM -- the same choice our
+  `plebudget` pre-flight exists to keep honest.
 
 ## What `Maxrio9/Qwen4-Basalt-NVFP4` is, and the four things worth taking from it (read 2026-12-04)
 
@@ -1140,6 +1198,14 @@ MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k TP=2 DP=2 bash serve/native.s
   *slope* by booting bf16 KV (`R9K_QSA_KVF8=0 KVDTYPE=`) and comparing `MODE=answers` + GSM8K to the fp8 numbers -- a window,
   not a code change; (b) match NVFP4's layout (e2m1 + a scale per 16 values) instead of guessing MXFP4, since that is what the
   checkpoint was trained on.
+* **Before writing `r9k_qsa_attn_f4` (G18 P4), choose between two KV routes with the arithmetic in hand.** Ours: NVFP4 QSA pages,
+  144 B per side = 288 B per K+V token/head at 4.5 b/value, writer now portable from upstream's merged Triton kernel, reader to be
+  written. Upstream's: **Octave** (`octave_k3v3_compact` 196 B / `octave_k3v3` 216 B / `octave_k3v4` 248 B per K+V token, 3.06-3.88
+  b/value) with HIP kernels for RDNA4 already in main and QSA integration -- but not in our pin. The trade is "write a reader for a
+  format we can run today" against "chase a release for a denser format whose kernels exist".
+* **The pin question has to be re-asked when vLLM 0.35 is cut**, because #71659 (native `qwen4_moe`, qwen4 renderer/parser,
+  AMD QSA tests) landed 2026-12-04 and retires our shim and G8 chat-template workaround at the source. Cost stays the ROCm-10
+  platform migration, priced in `notes/upstream-0.34-audit.md`.
 * **The best remaining speed lever found so far is a drafter, not a config flag (gate G22).** Our pin already ships DFlash2
   (`DFlash2DraftModel` -> `qwen3_dflash2`, `v1/worker/gpu/spec_decode/dflash2/speculator.py`, Triton) and we already run the V2
   runner plus that speculator framework; the wall is one allowlist (`NotImplementedError: Qwen4Exp speculative decoding supports

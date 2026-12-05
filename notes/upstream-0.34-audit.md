@@ -242,3 +242,22 @@ in its pre-flight -- before `STOP`, before the recipe file, before `exec` -- and
 (package fine / script gone, which is what this was) instead of saying "No such file or directory" at `exec`.
 Rehearsed on the box: hide the script, `FORCE=1 ... bash serve/native-flashnext.sh` -> exit 1 with the
 diagnostic; restore it, `DRY=1` -> the launch line prints again.
+
+---
+
+## Addendum 2026-12-05: one of the things we were waiting for has landed in main (not in any release)
+
+Checked on GitHub rather than remembered: **`vllm#71659 [Model] Add Qwen4 MoE` was merged 2026-12-04T17:23Z** (+5,437/−836, 95
+files). It brings the native `qwen4_moe` tree, the qwen4 renderer/parser/reasoning+tool parsers, a Rust tiktoken path, AMD QSA
+tests (`tests/models/qwen4_exp/test_qsa_amd.py` +171), `amd/ops/qsa.py` changes (+176/−12), and a new NVIDIA
+`ops/qsa_nvfp4.py` (+561) that stores NVFP4 QSA KV in Triton. `#71879` (native Python tokenizer, no `trust_remote_code`) is open
+on top of it.
+
+What that does to this audit's conclusion: **nothing yet, and that is the point.** The newest *release* is still v0.34.0
+(2026-11-16), so none of this is installable without a source build; and the cost side of this audit is unchanged -- the wheel line
+is `+rocm100` with `torch==2.13.0+rocm10.0.0` plus the gfx1201 SDK packages, while this box runs a ROCm 7.2 python userspace on a
+ROCm 10.1 system and a 7.1.9 KMD. Re-ask the question **when v0.35 is cut**: at that point the shim (`tools/qwen4moe-shim.py`) and
+the G8 `--chat-template` workaround become deletable rather than load-bearing, and the only remaining blocker is the platform
+migration. Also on the 0.35 checklist from the same sweep: AMD QSA on main accepts `fp8/fp8_e4m3` natively (which would retire
+`R9K_QSA_KVF8`) and ships Octave 3-4 bit KV with RDNA4 kernels (`octave_k3v3_compact` 196 B, `octave_k3v3` 216 B, `octave_k3v4`
+248 B per K+V token) -- see gate G17/G18 in `notes/qwen4-35b-a3b.md`.

@@ -49,6 +49,11 @@ AMAX_CLAMP = 1e-4
 # clamped to this before encoding, not merely guarded after (an earlier draft guarded only the division and left the
 # stored byte at 0; tests/test_nvfp4_kv.py now pins the zero-block case).
 E4M3_MIN = 2.0 ** -9
+# e4m3fn's largest finite magnitude. Upstream's merged NVFP4 QSA writer clamps the block scale into [2^-9, 448] before
+# encoding (`vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py:_store_qat_row`, merged 2026-12-04 in vllm#71659:
+# `tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0)`). Without the upper clamp a block whose amax/6 exceeds 448 converts to
+# e4m3 as NaN -- an entire 16-element block silently scaled by NaN. Cheap to match, so we match it.
+E4M3_MAX = 448.0
 
 
 def full_dim(head_size: int) -> int:
@@ -102,8 +107,13 @@ def _round_to_e4m3(scale: torch.Tensor) -> torch.Tensor:
 def quantize(x: torch.Tensor, variant: str = "nvfp4") -> tuple[torch.Tensor, torch.Tensor]:
     """[..., d] floats -> (data uint8 [..., d/2], scales uint8 [..., d/16] holding e4m3).
 
-    Only ``variant="nvfp4"`` is implemented: scale = amax / 6 (6 being e2m1's largest finite magnitude), rounded to
-    e4m3, with codes rounded to nearest / ties to even.
+    Only ``variant="nvfp4"`` is implemented: scale = amax / 6 (6 being e2m1's largest finite magnitude), clamped to
+    [2^-9, 448], rounded to e4m3, with codes rounded to nearest / ties to even.
+
+    That rule is **no longer ours to choose**: it is what upstream's merged NVFP4 QSA store kernel does
+    (`vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py`, merged 2026-12-04 in vllm#71659). Its e2m1 rounding is written as
+    alternating midpoint comparisons (``> .25s, >= .75s, > 1.25s, >= 1.75s, > 2.5s, >= 3.5s, > 5s``) and was checked
+    against `_e2m1_codes` below: they agree bit-for-bit, including which ties round up.
 
     ``nvfp4_4over6`` is named in the wheel's CacheDType list but **no encoder for it ships anywhere in this wheel**, and
     the choice is not free to guess: it changes which scale a block gets, so a guessed version would silently disagree
@@ -120,12 +130,17 @@ def quantize(x: torch.Tensor, variant: str = "nvfp4") -> tuple[torch.Tensor, tor
     xf = x.to(torch.float32)
     lead, d = xf.shape[:-1], xf.shape[-1]
     blocks = xf.reshape(*lead, d // QUANT_BLOCK, QUANT_BLOCK)
-    amax = blocks.abs().amax(dim=-1).clamp(min=AMAX_CLAMP)
+    # A non-finite block amplitude means the block carries a NaN/Inf. Upstream's writer encodes that as the e4m3 NaN byte
+    # (0x7F) with zero codes rather than letting it produce a normal scale; mirror it, so a poisoned K/V row is visibly
+    # garbage instead of a plausible-looking block.
+    finite = torch.isfinite(blocks.abs().amax(dim=-1))
+    amax = blocks.abs().amax(dim=-1).clamp(min=AMAX_CLAMP, max=E2M1_MAX * E4M3_MAX)
 
-    scale_f = (amax / E2M1_MAX).clamp(min=E4M3_MIN)
+    scale_f = (amax / E2M1_MAX).clamp(min=E4M3_MIN, max=E4M3_MAX)
     enc, dec = _round_to_e4m3(scale_f)
+    enc = torch.where(finite, enc, torch.full_like(enc, 0x7F))
 
-    q = blocks / dec.unsqueeze(-1)
+    q = torch.where(finite.unsqueeze(-1), blocks / dec.unsqueeze(-1), torch.zeros_like(blocks))
     codes = _e2m1_codes(q)
     data = pack_codes(codes.reshape(*lead, d))
     return data, enc
