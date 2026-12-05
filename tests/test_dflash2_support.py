@@ -25,6 +25,11 @@ ROOT = os.path.dirname(HERE)
 fail = 0
 
 
+def _prod_x(hdr):
+    from math import prod
+    return sum(prod(v["shape"]) for v in hdr.values())
+
+
 def ck(desc, cond, hint=""):
     global fail
     if cond:
@@ -94,6 +99,39 @@ try:
     ck("we already patch the spec-decode proposer surface for MTP (__r9k_patch__ = mtp_allowlist), so the "
        "drafter arm is the same kind of change we have made before",
        '__r9k_patch__ = "mtp_allowlist"' in mtp)
+    # ---- S1c: the pack is on disk; its tensor contract must keep matching this wheel ----
+    pack = os.path.expanduser("~/models/Qwen4-35B-A3B-Dflash2/model.safetensors")
+    side = os.path.expanduser("~/models/Qwen4-35B-A3B-Dflash2/.r9700-fetch.json")
+    if os.path.exists(pack):
+        import hashlib
+        import json as _json
+        import struct as _struct
+        from math import prod as _prod
+        with open(pack, "rb") as fh:
+            hdr = _json.loads(fh.read(_struct.unpack("<Q", fh.read(8))[0]))
+        hdr.pop("__metadata__", None)
+        ck("the weights hash to the LFS oid the sidecar recorded (provenance, not trust)",
+           os.path.exists(side) and next(
+               (r for k, r in _json.load(open(side))["files"].items() if k.endswith("safetensors")), {}
+           ).get("hub_lfs_oid") == hashlib.sha256(open(pack, "rb").read()).hexdigest(),
+           "re-fetch with ~/hf-lfs-fetch.sh or the sidecar is stale")
+        ck("fc is [2048, 10240] -- five aux states of 2048, the set the wheel asks our target to capture",
+           hdr.get("fc.weight", {}).get("shape") == [2048, 10240],
+           f"fc shape {hdr.get('fc.weight', {}).get('shape')} -- capture set and drafter no longer agree")
+        ck("the pack ships the candidate_selector and grouped-conv pieces this wheel implements (same generation)",
+           all(any(k.startswith(m) for k in hdr) for m in (
+               "candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook",
+               "candidate_selector.hidden_projection", "layers.0.attention_conv.base_kernel",
+               "layers.0.mlp_conv.kernel_projection")),
+           "the pack changed shape -- read qwen3_dflash2.py again before blaming acceptance")
+        ck("and ships no embed_tokens/lm_head: correct only while sharing this target's",
+           not any(k.startswith(("embed_tokens", "lm_head")) for k in hdr),
+           "if that changed, maybe_share_target_embed/get_target_lm_head are no longer the story")
+        ck("395,158,784 params, all bf16 -- the number the notes quote",
+           _prod_x(hdr) == 395158784 and all(v["dtype"] == "BF16" for v in hdr.values()))
+    else:
+        print("  --   pack tensor-contract checks skipped: ~/models/Qwen4-35B-A3B-Dflash2 not fetched yet")
+
     # ---- S1b: the plugin now carries the two missing halves; these are drift guards on OUR side too ----
     al = open(os.path.join(ROOT, "r9700_vllm", "spec", "dflash_allowlist.py"), encoding="utf-8").read()
     ck("the allowlist patch exists and marks itself", '__r9k_patch__ = "dflash_allowlist"' in al)
@@ -134,7 +172,8 @@ try:
        "the +1 conversion is gone: layer ids would be used literally and the drafter would be fed wrong states")
 
     # measured, not inferred: what this wheel asks the target to capture for the RadixArk pack
-    cfg = os.path.expanduser("~/models/dflash2-cfg/config.json")
+    real = os.path.expanduser("~/models/Qwen4-35B-A3B-Dflash2/config.json")
+    cfg = real if os.path.exists(real) else os.path.expanduser("~/models/dflash2-cfg/config.json")
     if os.path.exists(cfg):
         try:
             from types import SimpleNamespace

@@ -919,6 +919,37 @@ MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k MTP=0 EAGER=1 DFLASH=$HOME/mo
 Tests: `tests/test_aux_capture.py` (new: the mean, the order, the layer-0 case, every failure path, the AST fail-closed
 rule including against the wheel's real source) and 6 new checks in `tests/test_dflash2_support.py` for our own half.
 
+**S1c (2026-12-05, still no window): the drafter pack is on the box, and its contract matches this wheel tensor-for-tensor.**
+
+`~/models/Qwen4-35B-A3B-Dflash2` via `tools/hf-lfs-fetch.sh` (the generalized version of the Qwen4 fetcher, kept in
+the repo now; installed on this box as `~/hf-lfs-fetch.sh`: Hub API through
+the LAN proxy, bytes from `us.aws.cdn.hf.co` direct, sha256 against the tree API's LFS oid). 4 files, 753.7 MiB;
+`model.safetensors` sha256 `50dd263e...dc9d` **matches the Hub LFS oid**; provenance sidecar `.r9700-fetch.json` sits next
+to it. One fetcher bug fixed on the way: small non-LFS files answer `307 -> /api/resolve-cache/...` (a *relative*
+Location on the same host), which LFS-shaped redirect logic turned into garbage -- relative redirects are now rebuilt and
+fetched through the proxy, since huggingface.co:443 is not reachable from this box directly.
+
+The checkpoint (81 tensors, **395,158,784 params, all BF16**, keys top-level `layers.N....`) is the **same generation** as
+this wheel's DFlash2, which was the biggest unknown left after S1:
+
+| pack tensor | the wheel's module that consumes it |
+| --- | --- |
+| `fc.weight [2048, 10240]` | `DFlashQwen3Model.fc`, whose width `_get_dflash_fc_input_size` computes as 5 x 2048 from **the same** `get_eagle3_aux_layers_from_config` our capture reads -- so the drafter's `fc` and our capture set (20,24,28,32,36) **cannot drift apart** |
+| `candidate_selector.{predecessor,successor}_codebook [248320, 256]`, `.hidden_projection.weight [256, 2048]` | `CandidateSelector` (`selector_rank 256`, `selector_top_k 16`) -- a top-k edge scorer over the vocabulary, which is why DFlash2 is not just "a small transformer" |
+| `layers.N.attention_conv.base_kernel [2,2,2048]`, `.kernel_projection.weight [512,2048]`, the same pair under `mlp_conv` | `DFlashGroupedConv` (`conv_kernel_size 2`, `conv_group_size 16`) |
+| no `embed_tokens`, no `lm_head` (`has_embed_tokens: false`) | `maybe_share_target_embed` + `get_target_lm_head` in `dflash/utils.py` share the target's -- so this pack is only ever correct **against this target** |
+
+TP4 config probe with the real directory: passes. `aux layers this boot will demand: (20, 24, 28, 32, 36)`,
+`drafter fc in_features: 10240`. **The next blocker is therefore not the drafter's weights** -- it is this family's
+spec-decode state paths (PLE/GDN; RecoverSSM for Qwen4Exp is still open upstream, #58863) and whatever the boot reports.
+
+One thing this surfaced about how S3 must be read: the launcher defaults to `R9K_TARGET_LMHEAD=mxfp4`, i.e. the target's
+own logits come from our **mxfp4 shadow head**, while the drafter shares the *stock* `lm_head` module
+(`get_target_lm_head` grabs `language_model.lm_head`, which the shadow leaves in place). Verification then compares a
+proposal scored in bf16 against an argmax taken from an mxfp4 head. Not incorrect, but it is a systematic difference at
+exactly the comparison acceptance is measured by -- so **S3 runs an `R9K_TARGET_LMHEAD=off` arm** before any low
+acceptance number is attributed to the drafter.
+
 ## G19 closed -- and it cost us a correction: this family's GDN recurrent state is **already float32**, so `MAMBA_SSM=float32` was a no-op (2026-12-04, stop 16:01:40 -> answering 16:31:05 = 29.4 min, three boots)
 
 The premise we had recorded was wrong. It came from reading the generic calculator during the 0.34 audit

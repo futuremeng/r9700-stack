@@ -1,5 +1,24 @@
 # Changelog
 
+## G22 S1c：DFlash2 drafter **已落盘并逐张量对照过**（仍然没停机）——下一堵墙不在 drafter 权重上
+
+`tools/hf-lfs-fetch.sh`（把 Qwen4 那个抓取脚本一般化并**进仓库**；这台机器上装成 `~/hf-lfs-fetch.sh`：Hub API 走 LAN 代理、字节走 `us.aws.cdn.hf.co` 直连、sha256 对齐 tree API 的 LFS oid，并写 `.r9700-fetch.json` 溯源 sidecar）拉到 `~/models/Qwen4-35B-A3B-Dflash2`：4 个文件 753.7 MiB，`model.safetensors` 的 sha256 `50dd263e…dc9d` **与 Hub LFS oid 完全一致**。顺手修掉抓取器一个 bug：非 LFS 小文件返回 `307 -> /api/resolve-cache/...`（**相对** Location、同一主机），按 LFS 那套重定向逻辑处理就成了垃圾——现在相对重定向会重建 URL 并**经代理**取（这台机器直连 huggingface.co:443 不通）。
+
+**checkpoint 与轮子里的 DFlash2 是同一代**（81 个张量，**395,158,784 参数，全 BF16**，键名顶层 `layers.N.…`）——这是 S1 之后最大的未知：
+
+| 包里张量 | 消费它的轮子模块 |
+| --- | --- |
+| `fc.weight [2048, 10240]` | `DFlashQwen3Model.fc`，而 `_get_dflash_fc_input_size` 的 10240 = 5×2048 来自**同一个** `get_eagle3_aux_layers_from_config`——所以 **drafter 的 `fc` 宽度与我们的捕获层 (20,24,28,32,36) 不可能漂移** |
+| `candidate_selector.{predecessor,successor}_codebook [248320,256]`、`.hidden_projection.weight [256,2048]` | `CandidateSelector`（`selector_rank 256`、`selector_top_k 16`）——一个词表上的 top-k 边打分器，这就是 DFlash2 不是「小 transformer」的原因 |
+| `layers.N.attention_conv.base_kernel [2,2,2048]`、`.kernel_projection.weight [512,2048]`（`mlp_conv` 同对） | `DFlashGroupedConv`（`conv_kernel_size 2`、`conv_group_size 16`） |
+| **没有** `embed_tokens`、没有 `lm_head`（`has_embed_tokens: false`） | `dflash/utils.py` 的 `maybe_share_target_embed` + `get_target_lm_head` 共享目标的——所以这个包**只对这一个目标正确** |
+
+TP4 + 真实目录的 config 探针：通过。`aux layers this boot will demand: (20, 24, 28, 32, 36)`、`drafter fc in_features: 10240`。**下一堵墙不是 drafter 权重**，而是本族 spec-decode 的状态路径（PLE/GDN；上游 Qwen4Exp RecoverSSM `#58863` 仍 open）以及启动本身。
+
+**顺带发现一件会改变 S3 读法的事**：启动器默认 `R9K_TARGET_LMHEAD=mxfp4`，即目标自身 logits 走我们的 **mxfp4 shadow 头**，而 drafter 共享的是**原生** `lm_head`（`get_target_lm_head` 取 `language_model.lm_head`，shadow 不动它）。于是验证会比较「bf16 头打出的提议」与「mxfp4 头取的 argmax」——不是错误，但它正好落在接受率的比较点上，所以 **S3 要跑一个 `R9K_TARGET_LMHEAD=off` 臂**，再谈接受率低是不是 drafter 的问题。
+
+测试：`tests/test_dflash2_support.py` 新增 5 项（sidecar sha 对 LFS oid、`fc [2048,10240]`、candidate_selector/grouped-conv 部件齐全、无 embed/lm_head、395,158,784 全 bf16），共 29 项全 PASS。
+
 ## G22 的 S1b：**补丁写完了**（不需要停机）——allowlist 拆掉、AMD 侧 aux 捕获写出来，CPU 探针现在**越过 config 层**
 
 接上一条的判定（三块拼图），当天把两块代码写完并测了。生产没动，没有窗口。
