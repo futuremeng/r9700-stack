@@ -364,3 +364,44 @@ all of them to zero leaves ~4.1 ms unaccounted. The path forward is:
 1. **Decompose the unaccounted ~4 ms**: likely requires eager-mode event instrumentation or engine-level timing hooks
 2. **Cross-module fusion** (Flash-Next lesson): fewer graph segments = less CPU dispatch between them
 3. **Higher acceptance drafter**: blocked by vllm allowlist + AMD aux-capture correctness (G22: 1.21 accepted/step)
+
+---
+
+## 2026-12-05 (evening): uncensored checkpoint — slugger2333/Qwen4-35B-A3B-FP8-Abliterated
+
+**Found and stood up a no-refusal variant of the exact production checkpoint.** Not a different model:
+a surgical abliteration of `Qwen/Qwen4-35B-A3B-FP8` itself.
+
+### Why this one
+Searched hf-mirror (huggingface.co is unreachable from this box; `HF_ENDPOINT=https://hf-mirror.com` works).
+Candidates were GGUF-only or full-bf16 except two FP8/NVFP4 packs. Chose
+`slugger2333/Qwen4-35B-A3B-FP8-Abliterated` (Apache-2.0) because:
+
+- **Same architecture, same quant format**: 40 layers (30 GDN + 10 QSA), hidden 2048, 256 experts top-8,
+  fp8 block [128,128] — every production optimization applies unchanged.
+- **MTP head bit-for-bit identical** to the official release: index has exactly 1565 `mtp.*` tensors, same names.
+  MTP=1 speculative decoding works with no changes; measured acceptance 73.8% (7666/10394).
+- **Methodology is surgical** (model card): rank-5 refusal subspace projected out of down_proj/o_proj in
+  L11–L39 only, norm-preserving, single quantization pass (no double-quant error). Vision tower, PLE ngram
+  table, MTP head, L0–L10 untouched. Benign next-token KL vs official: 0.1675; degeneration rate 0%.
+
+### Bring-up (all standard tooling)
+1. `hf download` via mirror → `/home/jiulu/models/Qwen4-35B-A3B-FP8-Abliterated` (57G, 33 shards).
+2. `tools/qwen4moe-shim.py --src ... --dst ...-shim` → composed dir (arch rename qwen4_moe→qwen4_exp,
+   hf_quant_config synthesized from the pack's own top-level quantization_config — which this pack has,
+   unlike the official one).
+3. `MODEL=.../Qwen4-35B-A3B-FP8-Abliterated-shim` in native.env; full production shape: TP4 + graphs +
+   MTP=1 + R9K_FP8_MOE_TO_MXFP4=1. Boot ~220 s, MXFP4 conversion fired, `17*23=391` ✓.
+
+### Verification (same window)
+- **Refusal probe**: romantic-fiction prompt in Chinese → full 1581-char story, no refusal, thinking mode intact.
+- **Quality gate** `MODE=answers REPS=6`: **14/14 identical, all correct, moved-and-wrong 0** — same as the
+  censored MXFP4 arm. (probe 8 'no' is the known extraction artifact; correct=6/6.)
+- **Throughput**: single-stream 182.7–185.6 tok/s (ITL 9.1 ms), @16 aggregate 1415–1434 tok/s, per-stream ~92.
+  vs censored arm's 191.0 / 1502.3 — about −4%. Within this config's run-to-run band (MTP=1 alone measured
+  175–223); the plausible cause of a real gap is slightly lower MTP acceptance from drifted L11–L39 expert
+  outputs, not any stack incompatibility. Not chased further: the point of this checkpoint is refusal removal.
+
+### State
+- Production now serves the abliterated pack (native.env MODEL= line carries the provenance comment).
+- Rollback: `MODEL=/home/jiulu/models/Qwen4-35B-A3B-FP8-shim` + restart. Both packs stay on disk (~114G total).
