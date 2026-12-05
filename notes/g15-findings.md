@@ -266,3 +266,54 @@ concurrent serving -- the production workload -- sees a substantial improvement.
 1. GSM8K-200 style validation on the MXFP4 arm before any default adoption
 2. Investigate why production r9k MoE misses microbench BW efficiency (layout/fold effects)
 3. Consider per-expert mixed precision if quality fails at scale
+
+## G15 step-time decomposition, measured at production fidelity (2026-12-05)
+
+Method: standalone process, real code paths (`R9700Mxfp4Experts.apply`, `moe.shared.shared_expert`),
+production TP4 layout (fragment-permuted packed weights + packed e8m0 scales), timed under **CUDA graph
+replay** so launch overhead doesn't pollute the number. `bench/g15_moe_fullpath_bench.py`.
+
+The old `g15_moe_microbench.py` used TP1 shapes (inter=512); production shards inter to 128/rank
+(conversion log: w13=(256, 256, 2048)). Its numbers were not comparable.
+
+### Measured components at M=2 rows (MTP=1 verify), per card
+
+| Component | µs/layer | ×layers | ms/step | % of 9.2 ms ITL |
+|-----------|---------:|--------:|--------:|----------------:|
+| Routed experts, full apply() | 41.2 | 40 (+1 draft) | 1.65-1.72 | **18-19%** |
+| Shared expert (fused 4-launch op) | 22.4 | 40 | 0.90 | **10%** |
+| GDN recurrent core | 6.8 | 30 | 0.20 | 2% |
+| lm_head (mxfp4) | - | 1 | 0.11 | 1% |
+| Dense fp8 GEMMs (~200 calls, earlier graph-timed bench) | - | ~200 | ~1.33 | 14% |
+| **Everything else (AR ×80, QSA@short depth, norms/rope/glue, graph-segment CPU dispatch, sampler, draft head)** | | | **~4.9** | **~53%** |
+
+### The finding that reframes the problem
+
+**M=1 rows (45.0 µs) is SLOWER than M=2 rows (42.9 µs)** for the routed apply(). At single-stream sizes
+every component is launch/dispatch/tail-bound, not bandwidth-bound:
+
+- Shared expert: weight-read floor is 0.65 µs; it takes 22.4 µs -> ~97% overhead.
+- Routed apply(): floor 11.1 µs (M=2); measured 41-45 µs, and the number does not grow with rows.
+- The in-graph dispatch floor alone (~2.3 µs/node × ~6 nodes per apply) is a third of the measurement.
+
+### Consequences for the 300 tok/s target
+
+1. **MoE total is 28% of ITL, not >40-50%.** Even driving both MoE paths to their BW floors saves at
+   most ~1.2 ms/step -> ~215-220 tok/s ceiling from MoE kernel work alone. The Triton->MXFP4 switch
+   already captured the easy part of this (-0.2..-0.3 ms measured in production A/B).
+2. **Kernel micro-optimization is a dead end at single stream.** The lever is fewer launches: fusing
+   across module boundaries (router+gate_up, quant+GEMM epilogues, AR folded into the next GEMM's
+   prologue), exactly the Flash-Next lesson in notes/decode-nodes.md.
+3. **The ~4.9 ms "everything else" is now the largest single block** and includes 80 all-reduces at
+   tiny message sizes (2×2048 bf16 = 8 KB each -- pure latency), QSA at short depth, and CPU-side
+   dispatch between piecewise-graph segments. It has never been decomposed; that is the next target.
+4. Depth penalty measured today: deep-context (50-200K) ITL 11.1 ms vs 9.2 ms short-prompt -> QSA/attention
+   costs +1.9 ms at depth, but the 191 tok/s operating point is short-prompt where attention is cheap.
+
+### What would actually reach 300 tok/s (revised)
+
+- ITL must fall to ~6.0 ms at current acceptance (1.81 tokens/step). That is -3.2 ms, of which MoE
+  kernels can contribute at most ~1.2 and only with cross-module fusion.
+- The other ~2 ms must come from the "everything else" block: AR latency hiding/fusion, fewer graph
+  segments, sampler/draft-head trimming -- or from a higher-acceptance drafter (DFlash2 blocked by
+  vllm allowlist + aux-capture correctness; G22 measured only 1.21 accepted/step on our AMD capture).
