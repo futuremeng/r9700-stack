@@ -317,3 +317,50 @@ every component is launch/dispatch/tail-bound, not bandwidth-bound:
 - The other ~2 ms must come from the "everything else" block: AR latency hiding/fusion, fewer graph
   segments, sampler/draft-head trimming -- or from a higher-acceptance drafter (DFlash2 blocked by
   vllm allowlist + aux-capture correctness; G22 measured only 1.21 accepted/step on our AMD capture).
+
+## AR + QSA decomposition (2026-12-05, continuation)
+
+### All-reduce: measured from this boot's calibration log
+```
+all-reduce: 5K 19/7/10, 10K 24/8/11, 20K 39/8/10, ...
+-> one-shot <= 40 KiB (format: size rccl/one-shot/two-shot us)
+```
+Production message: [2, 2048] bf16 = 8 KB → one-shot at **~7-8 µs**.
+× 80 ARs/step = **~0.6 ms/step (6.5% of ITL)**. Not the bottleneck.
+
+### QSA nsplit experiment: R9K_QSA_SPLITS=4 vs default 16
+At decode rows=1-2 with hkv=2, `num_splits()` returns 16 → 16 attn launches + merge per layer × 10 layers = ~170 nodes.
+Forced nsplit=4 to reduce node count:
+
+| Config | Single-stream | @16 aggregate |
+|--------|-------------:|--------------:|
+| Default (nsplit=16) + MXFP4 | 191.0 tok/s | 1502.3 tok/s |
+| R9K_QSA_SPLITS=4 + MXFP4 | 192.5 tok/s (+0.8%, noise) | 1460.6 tok/s (**-2.8%**) |
+
+**Verdict: revert.** Fewer splits doesn't help single stream (QSA kernel is tiny regardless) and hurts
+concurrency (higher row counts need more parallelism to fill CUs). The ~170 extra nodes cost less than
+the parallelism they provide at batch > 1.
+
+### Revised step budget (9.2 ms ITL, short prompt, MTP=1 + MXFP4)
+
+| Component | ms/step | % | Source |
+|-----------|--------:|--:|-------|
+| Routed experts (full apply) | 1.65-1.72 | 18-19% | graph-replay microbench |
+| Shared expert (fused op) | 0.90 | 10% | graph-replay microbench |
+| Dense fp8 GEMMs (~200 calls) | ~1.33 | 14% | earlier graph-timed bench |
+| All-reduce ×80 (one-shot 8KB) | ~0.6 | 6.5% | calibration log |
+| GDN core ×30 | 0.20 | 2% | prior microbench |
+| lm_head (mxfp4) | 0.11 | 1% | prior measurement |
+| QSA ×10 (score+bitmap+attn+merge, nsplit=16) | ~0.3-0.5? | 3-5% | estimated; not isolated |
+| **Unaccounted (graph-segment CPU dispatch, norms/rope/glue, sampler, draft head, misc)** | **~3.7-4.1** | **~40-45%** | remainder |
+
+The "unaccounted" block remains the largest single component and has never been directly measured.
+It includes CPU-side work between piecewise-graph segments (71 splitting ops → multiple graph replays
+per step with Python/CPU dispatch in between), which scales with layer count but is invisible to GPU timers.
+
+### What's left for 300 tok/s
+From 191 → 300 requires ITL 9.2 → ~6.0 ms (-3.2 ms). Measured components sum to ~5.1 ms; even driving
+all of them to zero leaves ~4.1 ms unaccounted. The path forward is:
+1. **Decompose the unaccounted ~4 ms**: likely requires eager-mode event instrumentation or engine-level timing hooks
+2. **Cross-module fusion** (Flash-Next lesson): fewer graph segments = less CPU dispatch between them
+3. **Higher acceptance drafter**: blocked by vllm allowlist + AMD aux-capture correctness (G22: 1.21 accepted/step)
