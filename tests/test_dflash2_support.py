@@ -147,6 +147,10 @@ try:
     ck("the AMD-side aux capture is a plugin module (upstream's is nvidia-only)",
        "from ..utils.auxcapture import AuxCapture" in tgt and "layer entry" in tgt)
     q4 = open(os.path.join(ROOT, "r9700_vllm", "models", "qwen4_exp.py"), encoding="utf-8").read()
+    ck("the capture installs at CLASS level (measured: an instance-attr forward is bypassed by the compile wrapper, "
+       "which kills the graphs arm at model_runner.py:2050)",
+       "lcls.forward = layer_forward" in tgt and "icls.forward = model_forward" in tgt and "layer_forward.__r9k_aux__ = True" in tgt,
+       "someone moved the wrappers back to instance attributes -- eager will pass and graphs will die")
     ck("both R9k arch classes override set_aux_hidden_state_layers (the mixin dodge)",
        q4.count("def set_aux_hidden_state_layers(") == 2,
        "one of the two arch classes lost the override -- a dflash boot would die on the wheel's mixin assert")

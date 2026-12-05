@@ -59,7 +59,7 @@ ck("degenerate geometry is refused",
 
 # ---- which layers capture, in which order they come back ----
 cap = AuxCapture(hc_count=HC, hidden_size=H, num_layers=40)
-ck("an installed capture is inert until the drafter pack's layers are set",
+ck("an installed capture is inert until the drafter pack's layers are reserved",
    cap.wants(20) is False and cap.wants(0) is False)
 
 # the pack asked for these, in the pack's own order (the drafter's fc concatenates in it)
@@ -69,8 +69,9 @@ ck("the wheel's +1 capture-after ids for the RadixArk pack are what we accept",
    cap.layers == (20, 24, 28, 32, 36),
    "this is the measured conversion of [19,23,27,31,35] -- if it changes, the drafter is being fed different states")
 ck("layer 0 is not looked for at a layer boundary", cap.wants(0) is False)
-
-cap.begin()
+cap.reserve(rows=8, dtype=torch.float32, device=torch.device("cpu"))
+ck("reserve() creates one buffer per capturing layer and nothing else",
+   sorted(cap._buf) == [20, 24, 28, 32, 36] and cap._embed is None, str(sorted(cap._buf)))
 for idx in (20, 24, 28, 32, 36):
     if cap.wants(idx):
         cap.take(idx, torch.full((3, HC * H), float(idx)))
@@ -78,29 +79,19 @@ out, aux = cap.finish(torch.zeros(3, H))
 ck("states come back in the DRAFTER's order, not engine order",
    [a[0, 0].item() for a in aux] == [36.0, 20.0, 32.0, 24.0, 28.0],
    "concat order is part of the drafter's trained input; sorting it is a silent acceptance loss")
-ck("each aux state is [T, hidden_size]", all(a.shape == (3, H) for a in aux), str([tuple(a.shape) for a in aux]))
+ck("each aux state is sliced to this step's token count", all(a.shape == (3, H) for a in aux),
+   str([tuple(a.shape) for a in aux]))
 ck("finish() hands back the tuple the runner asserts on", isinstance(out, torch.Tensor) and isinstance(aux, list))
-
-# ---- failure paths that must not degrade into 'it works, just worse' ----
-cap.set_layers([20, 24])
-cap.begin()
-cap.take(20, torch.zeros(3, HC * H))                             # 24 never captures
-ck("a missed capture raises instead of shipping a shorter concat",
-   raises(RuntimeError, cap.finish, torch.zeros(3, H)),
-   "this is the drift detector for a vLLM whose layer loop moved")
-
-cap.begin()
-cap.take(20, torch.zeros(3, HC * H))
-cap.take(21, torch.zeros(3, HC * H))                             # engine layer that the pack never asked for
-ck("an unrequested capture raises at finish instead of being dropped into the concat",
-   raises(RuntimeError, cap.finish, torch.zeros(3, H)),
+cap.take(20, torch.zeros(5, HC * H))
+_, aux = cap.finish(torch.zeros(5, H))
+ck("a shorter step does not leak the previous step's tail", aux[0].shape == (5, H))
+ck("a step wider than the reservation raises instead of reallocating inside the graph",
+   raises(RuntimeError, cap.take, 20, torch.zeros(9, HC * H)),
+   "allocating in the compiled region is exactly what the graphs arm died on")
+ck("an unrequested layer raises rather than being dropped into the concat",
+   raises(RuntimeError, cap.take, 21, torch.zeros(3, HC * H)),
    "two engine layers mapping to one capture point is exactly the drift that halves acceptance quietly")
-cap.begin()
-cap.take(20, torch.zeros(3, HC * H))
-ck("the same layer capturing twice raises", raises(RuntimeError, cap.take, 20, torch.zeros(3, HC * H)))
-cap.cancel()
-ck("cancel() closes the window", cap.wants(20) is False)
-ck("finish() without begin() raises", raises(RuntimeError, cap.finish, torch.zeros(3, H)))
+ck("finish() with nothing reserved raises", raises(RuntimeError, AuxCapture(HC, H, 40).finish, torch.zeros(3, H)))
 
 ck("out-of-range layer ids are refused", raises(ValueError, cap.set_layers, [0, 41]),
    "this target has 40 layers; an id of 41 means the pack or the +1 conversion changed meaning")
@@ -108,14 +99,15 @@ ck("duplicate ids are refused", raises(ValueError, cap.set_layers, [20, 20]))
 ck("empty layer list is refused", raises(ValueError, cap.set_layers, []))
 
 cap.set_layers([0, 20])
-ck("layer 0 without the embedding output raises (it is not a layer boundary)",
-   raises(RuntimeError, cap.begin))
-cap.begin(torch.zeros(3, H))
-cap.take(20, torch.zeros(3, HC * H))
+cap.reserve(rows=8, dtype=torch.float32, device=torch.device("cpu"))
+ck("layer 0 gets its own embedding buffer", cap._embed is not None and not cap.wants(0))
+cap.take_embed(torch.full((3, H), 7.0))
+cap.take(20, torch.full((3, HC * H), 20.0))
 _, aux = cap.finish(torch.zeros(3, H))
-ck("layer 0 = the embedding output before HC expansion", aux[0].shape == (3, H) and cap.order == (0, 20))
-ck("an embedding of the wrong width is refused at begin()",
-   raises(RuntimeError, cap.begin, torch.zeros(3, HC * H)),
+ck("layer 0 = the embedding output before HC expansion, first in the drafter's order",
+   aux[0].shape == (3, H) and aux[0][0, 0].item() == 7.0 and cap.order == (0, 20))
+ck("an embedding of the wrong width is refused",
+   raises(RuntimeError, cap.take_embed, torch.zeros(3, HC * H)),
    "a multi-stream tensor passed off as the embedding would double the drafter's concat width")
 
 # ---- the record stays honest ----

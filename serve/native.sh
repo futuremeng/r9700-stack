@@ -796,6 +796,15 @@ if [ -n "$DFLASH" ]; then
     echo "  DFLASH=\$HOME/models/Qwen4-35B-A3B-Dflash2 bash serve/native.sh" >&2
     exit 2
   fi
+  # Measured on the box 2026-12-05, not stylistic: with the drafter left to its own default backend the boot dies at
+  # KV-layout negotiation -- "No KV cache layout satisfies every supported set: [['BLNHC', 'BLHNC'], ['LHBNC',
+  # 'LBHNC']]" (target QSA declares BLNHC/BLHNC in qsa_cache.py; ROCM_ATTN declares LHBNC/LBHNC). TRITON_ATTN declares
+  # no layouts (base returns None = any layout works), so the intersection becomes QSA's own pair. Overridable: pass
+  # your own attention_backend in SPEC_EXTRA.
+  case "${SPEC_EXTRA:-}" in
+    *attention_backend*) ;;
+    *) SPEC_EXTRA='"attention_backend": "TRITON_ATTN"' ;;
+  esac
   ARGS+=(--speculative-config "{\"method\": \"dflash\", \"model\": \"$DFLASH\", \"num_speculative_tokens\": $DFLASH_N${SPEC_EXTRA:+, $SPEC_EXTRA}}")
   if [ "${EAGER:-0}" != 1 ]; then
     echo "NOTE  DFLASH with graphs on: the aux capture appends to a Python dict inside the compiled region, which" >&2

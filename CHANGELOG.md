@@ -1,5 +1,18 @@
 # Changelog
 
+## G22 S2-S4 **上了机器**：DFlash2 在本族跑通，**每验证步接受 4.80 个 token**（MTP=1 是 0.812），短答案闸门 14/14 不动；graphs 臂死在我们自己的记账写法上（窗口 2026-12-05，停 02:17:09 → 恢复应答 02:52:34 = **35.4 分钟**，四次启动）
+
+**第一堵墙不是我们的代码**，是 KV 布局协商：`No KV cache layout satisfies every supported set: [['BLNHC','BLHNC'], ['LHBNC','LBHNC']]`——目标侧 QSA 声明 `BLNHC/BLHNC`（`qsa_cache.py:756`），drafter 选了 ROCM_ATTN 声明 `LHBNC/LBHNC`（`rocm_attn.py:237`），交集空即硬错。**解法是配置旋钮**：drafter 自己的 attention 后端——`--speculative-config` 里加 `"attention_backend": "TRITON_ATTN"`（TRITON_ATTN 不声明布局=任意可用，交集回到 QSA 那一对）。启动器已把它与 `DFLASH=` 一起带上。
+
+**插件路径在真实引擎对象上证明可用**（S1 遗留的启动未知）：四个 rank 都打印 `DFlash aux capture installed on Qwen4ExpModel (40 layers, hc_count=4 hidden=2048)` 与 `layers set to [20, 24, 28, 32, 36]`；dummy 臂池 1,099,077 @32k、`Application startup complete`、drafter 在起草（78 draft tok/s）。另有一条不能糊弄的 warning：`no KV cache group could be identified as the draft model's`——标注只认 `non_causal_multi_token_decode` 或 MTP 尾层回退，DFlash2 两者都没有，于是 `kv_cache_coordinator.py:129`「保守地把**所有**组都标成 eagle 组」，last-block drop 会作用到我们的 QSA 与 GDN 组（前缀缓存代价，非正确性）。后续该自己标注 drafter 组。
+
+**S3 真权重（eager, 32k）**：11.38 GiB/worker、33 s、池 1,107,558，答案正确（391、鞋厂周数 3）。`/metrics`：drafts 551、draft tokens 3,857（每步 7）、**accepted 2,647 → 每验证步 4.80 个**；逐位置接受 **97.1/95.1/86.0/79.9/61.5/36.7/24.1%**——不是 MTP=2 那种位置 1 掉到 43.5% 的悬崖。两个诚实的保留：探针是「从 1 数到 60」这种重复性文本，4.80 是乐观点；且这是 eager，**吞吐没涨**：@16x300 = 322.9/339.5/342.9，单流 ~23.3，与 MTP=1 eager 的 329-330（单流 21.4）持平——5 层 drafter × 7 槽 + 8 行验证把收益吃掉了。
+**但启动标准站在我们这边**：drafter 臂上 `MODE=answers REPS=6` = `mean agreement 1.00, 14/14 identical, moved-and-wrong 0`（MTP=1 才是历史闸门 13/48 那个）。深度闸门（160 深）对 7-token drafter **仍未跑**——这仍是开放的正确性问题。
+
+**S4 graphs @256k（生产形状）两次都死，原因都在我们这边**：`model_runner.py:2050 assert isinstance(model_output, tuple)`（发生在 `determine_available_memory → profile_run → _dummy_run`）。①捕获把 `forward` 包成**实例属性**：编译路径下轮子的 compile wrapper 在构造期绑定 forward，包装被绕过（eager 永远发现不了）→ 改为**类级**打补丁并用 `__r9k_aux__` 防重复包裹。②类级装上、层也 set 了，仍是同一断言：`PIECEWISE` 路径走 `cudagraph_manager.run_pw_graph`（编译后的 model），**dynamo 会丢掉以 Python dict 记账的返回链**。当晚就写了修法、**尚未启动**：`AuxCapture` 预留每捕获层一个 `[rows, hidden]` bf16 缓冲，层包装只做原地 `buf[:T].copy_(mean)`，`finish()` 返回 `(out, [buf[i][:T]…])`——编译区里无 Python 状态、无分配，步宽超出预留就报错而不是偷偷再分配；缓冲代价 5×rows×2048×2 B（约几十 MB/rank）。`tests/test_aux_capture.py` 按新 API 重写并全 PASS；`test_dflash2_support.py` 新增「必须在**类级**安装」的钉——因为一旦有人改回实例属性，故障形态就是「eager 过、graphs 死」。
+
+窗口未做完：graphs 臂端到端（带缓冲捕获）、7-token drafter 的深度漂移闸门、`R9K_TARGET_LMHEAD=off` 的接受率对照臂（见 S1c：目标 argmax 走 mxfp4 shadow 头而 drafter 用原生头打分）、以及标注 drafter KV 组让 last-block drop 别作用到 QSA/GDN。**生产已回到已知形状**：池 `2,899,840`，验证回答 `window closed`、`stop`。
+
 ## G22 S1c：DFlash2 drafter **已落盘并逐张量对照过**（仍然没停机）——下一堵墙不在 drafter 权重上
 
 `tools/hf-lfs-fetch.sh`（把 Qwen4 那个抓取脚本一般化并**进仓库**；这台机器上装成 `~/hf-lfs-fetch.sh`：Hub API 走 LAN 代理、字节走 `us.aws.cdn.hf.co` 直连、sha256 对齐 tree API 的 LFS oid，并写 `.r9700-fetch.json` 溯源 sidecar）拉到 `~/models/Qwen4-35B-A3B-Dflash2`：4 个文件 753.7 MiB，`model.safetensors` 的 sha256 `50dd263e…dc9d` **与 Hub LFS oid 完全一致**。顺手修掉抓取器一个 bug：非 LFS 小文件返回 `307 -> /api/resolve-cache/...`（**相对** Location、同一主机），按 LFS 那套重定向逻辑处理就成了垃圾——现在相对重定向会重建 URL 并**经代理**取（这台机器直连 huggingface.co:443 不通）。

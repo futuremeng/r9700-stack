@@ -1459,3 +1459,87 @@ environment regressed. The libs are in `~/opt/openmpi/usr/lib/x86_64-linux-gnu` 
 live serve.** Several tests want a GPU (a section of `test_conv1d_mixed_step.py` replays a real `causal_conv1d_fn` step),
 `test_gateway.py` wants a port, and a parallel sweep of all 94 files did not finish in 20 minutes while production held the
 cards. On a serving box, run the files that touch what you changed.
+
+## G22 S2-S4 on the box: DFlash2 **runs on this family and its acceptance is 4.80 tokens a verify step** -- and the graphs arm died on our own bookkeeping (window 2026-12-05, stop 02:17:09 -> answering 02:52:34 = **35.4 min**, four boots)
+
+**S2, dummy weights, eager, CTX=32k, `DFLASH=... DFLASH_N=7`.** First blocker was not ours to predict from the wheel:
+the KV-layout negotiation refuses the pair outright --
+
+```
+ValueError: No KV cache layout satisfies every supported set: [['BLNHC', 'BLHNC'], ['LHBNC', 'LBHNC']].
+```
+
+The target side is QSA (`models/qwen4_exp/common/qsa_cache.py:756` declares `BLNHC, BLHNC`); the drafter picked
+ROCM_ATTN (`v1/attention/backends/rocm_attn.py:237` declares `LHBNC, LBHNC`). Empty intersection -> hard error, and the
+lever is a config knob: the drafter's attention backend. **`"attention_backend": "TRITON_ATTN"` inside
+`--speculative-config` clears it** because `TritonAttentionBackend` declares no layouts (the base returns `None` = "any
+layout works"), so the intersection becomes QSA's own pair. The launcher now carries that as
+`SPEC_EXTRA='"attention_backend": "TRITON_ATTN"'` with `DFLASH=`.
+
+Then the plugin's own path proved out on real engine objects (this was the boot-only unknown from S1):
+
+```
+r9700: DFlash aux capture installed on Qwen4ExpModel (40 layers, hc_count=4 hidden=2048)   # x4 TP ranks
+r9700: DFlash aux capture layers set to [20, 24, 28, 32, 36] (concat order [20, 24, 28, 32, 36])
+```
+
+Boot green: KV pool 1,099,077 tokens at 32k, `Application startup complete`, drafting active (78 draft tokens/s).
+Acceptance 0 with dummy weights, which is what dummy means.
+
+A warning worth understanding, not swallowing: `Speculative decoding (method=dflash) is enabled but no KV cache group
+could be identified as the draft model's.` The annotation only fires on a `non_causal_multi_token_decode` spec marker
+(Kimi-K3 DSpark) or the trailing-layer MTP fallback, and DFlash2 gets neither. Consequence, from
+`v1/core/kv_cache_coordinator.py:129`: the coordinator **"conservatively falls back to flag all groups"**, so the EAGLE
+last-block drop applies to **our QSA and GDN groups too** -- a prefix-cache efficiency cost (one block of re-prefill per
+matched prefix), not a correctness break. Follow-up: annotate the drafter group ourselves instead of accepting the
+flag-everything fallback.
+
+**S3, real weights (target + drafter), eager, CTX=32k.** `Model loading took 11.38 GiB memory and 33.0 s` a worker, pool
+1,107,558 tokens, startup clean. Answers correct (`391`, and the shoe-weeks question `3`). The number gate G21 was
+asking for, from `/metrics` after a 16-way burst:
+
+```
+drafts 551 | draft tokens 3,857 (7 a step) | accepted 2,647
+accepted tokens per verify step = 2,647 / 551 = 4.80          (MTP=1 measured 0.812 accepted per draft)
+per position: 97.1 / 95.1 / 86.0 / 79.9 / 61.5 / 36.7 / 24.1 %
+```
+
+So the drafter architecture, not MTP depth, was the right read -- acceptance does not fall off a cliff the way MTP=2's
+position-1 43.5% did. Two honest caveats: the burst traffic ("count 1 to 60") is repetitive, so 4.80 is an optimistic
+point, not the traffic average; and it was measured in **eager**, where throughput did **not** improve --
+`@16 x300 = 322.9 / 339.5 / 342.9` aggregate, per-stream median ~23.3, i.e. level with MTP=1 eager's 329-330 (a stream
+21.4). Acceptance bought nothing at eager: 5 draft layers over 7 slots plus 8 verify rows eat the win.
+
+**The launch standard, though, moved in our favour:** `MODE=answers REPS=6` on the drafter arm --
+`mean agreement 1.00, replies identical 14/14, moved-but-still-correct 0, moved-and-wrong 0`. MTP=1 is what moved 13/48
+on the history gate; on short answers DFlash2 did not move anything. (Depth gates -- `ple_history_gate` at 160 -- were
+**not** run for this arm; that is still the open correctness question for a drafter that proposes 7 tokens a step.)
+
+**S4, graphs at CTX=256k (the production shape): died twice, and both causes were ours.**
+
+```
+v1/worker/gpu/model_runner.py:2050, in execute_model
+    assert isinstance(model_output, tuple)      # during determine_available_memory -> profile_run -> _dummy_run
+```
+
+1. first attempt: the capture wrapped `forward` as an **instance attribute**. With compilation on, the wheel's compile
+   wrapper binds a forward at construction time, so the wrapper is bypassed and the model returns a bare tensor. Eager
+   never noticed -- with no compiled call impl, `self.forward` really is the instance attribute. Fixed by patching the
+   **class** (`lcls.forward` / `icls.forward`), guarded with `__r9k_aux__` so it can't double-wrap.
+2. second attempt (class-level, installed and layers set): same assert. In the `PIECEWISE` path the runner calls
+   `cudagraph_manager.run_pw_graph(self.model, ...)`, i.e. the **compiled** model, and dynamo loses the return chain when
+   the bookkeeping is Python state (a dict of tensors) inside the compiled region.
+
+Fix written the same night, **unbooted**: `AuxCapture` now reserves one `[rows, hidden]` bf16 buffer per capturing layer
+up front (`reserve()`), the layer wrapper does an in-place `buf[:T].copy_(mean)`, and `finish()` returns
+`(out, [buf[i][:T] ...])`. No per-step Python state, no allocation in the compiled region, and a step wider than the
+reservation raises instead of silently reallocating. Buffer cost: 5 x rows x 2048 x 2 B (rows ~=
+max_num_batched_tokens + slack) ~= tens of MB a rank. `tests/test_aux_capture.py` was rewritten against that API
+(reserve/order/T-slicing/reuse across steps/over-wide step/unrequested layer/embedding width) and passes;
+`test_dflash2_support.py` now pins that the wrappers are installed at **class** level, because the failure mode if
+someone reverts that is "eager passes, graphs die".
+
+Still open after this window: the graphs arm end-to-end (with the buffer capture), the depth drift gate for a 7-token
+drafter, an `R9K_TARGET_LMHEAD=off` acceptance arm (see S1c: target argmax from the mxfp4 shadow head vs drafter
+scored with the stock head), and the drafter-KV-group annotation so the last-block drop stops applying to QSA/GDN.
+Production came back at the known shape: pool `2,899,840` tokens, verified answer `window closed`, `finish_reason: stop`.

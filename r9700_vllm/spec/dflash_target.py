@@ -82,59 +82,90 @@ def install(model, vllm_config) -> bool:
                            "gate G22's capture geometry needs re-deriving for this vLLM")
     cap = AuxCapture(hc_count, hidden_size, num_layers)
     inner._r9k_aux = cap
+    # Buffers are reserved BEFORE the drafter pack's layer ids arrive (that happens at engine setup, after the
+    # compile/capture machinery has already looked at the graph), so their size is a static number the compiler and
+    # CUDA-graph capture can see. Rows cover the widest step the scheduler can build: a prefill chunk plus one full
+    # speculative block per sequence.
+    sched = getattr(vllm_config, "scheduler_config", None)
+    par = getattr(vllm_config, "parallel_config", None)
+    rows = int(getattr(sched, "max_num_batched_tokens", 2048) or 2048)
+    nspec = int(getattr(getattr(vllm_config, "speculative_config", None), "num_speculative_tokens", 0) or 0)
+    rows += nspec * int(getattr(par, "world_size", 1) or 1) * 8          # 8 = the drafter's block, generous slack
+    cap_rows = rows
 
-    n = 0
-    for idx in range(inner.start_layer, inner.end_layer):
-        layer = inner.layers[idx]
-        orig = layer.forward
+    # Class-level, not instance-level, and that is measured rather than stylistic (2026-12-05, first graphs arm):
+    # with compilation on, the wrapper the wheel builds around the model binds a forward at construction time, so an
+    # instance attribute is bypassed and the runner dies on `assert isinstance(model_output, tuple)`
+    # (v1/worker/gpu/model_runner.py:2050) inside profile_run's dummy run. Eager never noticed, because with no
+    # compiled call impl `self.forward` really is the instance attribute. The wrappers below therefore patch the
+    # CLASS once and read per-instance state off `self`.
+    lcls = type(inner.layers[inner.start_layer]) if inner.end_layer > inner.start_layer else None
+    if lcls is not None and not getattr(lcls.forward, "__r9k_aux__", False):
+        orig_layer_forward = lcls.forward
 
-        def fwd(*a, _idx=idx, _orig=orig, _cap=cap, **k):
-            if _cap.wants(_idx):
+        @functools.wraps(orig_layer_forward)
+        def layer_forward(self, *a, **k):
+            cap = getattr(self, "_r9k_aux", None)
+            if cap is not None and cap.wants(getattr(self, "_r9k_aux_idx", -1)):
                 hs = k.get("hidden_states")
                 if hs is None:
                     hs = a[0] if a else None
                 if not isinstance(hs, torch.Tensor):
-                    raise RuntimeError(f"layer {_idx} was called without a hidden_states tensor to capture")
-                _cap.take(_idx, hs)                     # layer entry == layer idx-1's output, pre-mix, pre-PLE
-            return _orig(*a, **k)
+                    raise RuntimeError(f"layer {self._r9k_aux_idx} was called without a hidden_states tensor to capture")
+                cap.take(self._r9k_aux_idx, hs)       # layer entry == layer idx-1's output, pre-mix, pre-PLE
+            return orig_layer_forward(self, *a, **k)
 
-        layer.forward = fwd
+        layer_forward.__r9k_aux__ = True
+        lcls.forward = layer_forward
+
+    n = 0
+    for idx in range(inner.start_layer, inner.end_layer):
+        inner.layers[idx]._r9k_aux_idx = idx
+        inner.layers[idx]._r9k_aux = cap
         n += 1
 
     # layer 0 means the embedding output (before HyperConnection expansion). The model's own loop reaches it through
     # embed_input_ids, so record that tensor rather than recomputing an embedding.
-    orig_embed = inner.embed_input_ids
+    icls = type(inner)
+    if not getattr(icls.embed_input_ids, "__r9k_aux__", False):
+        orig_embed = icls.embed_input_ids
 
-    def embed_input_ids(input_ids, *a, _cap=cap, **k):
-        out = orig_embed(input_ids, *a, **k)
-        if 0 in _cap.order and _cap._buf is not None and 0 not in _cap._buf:
-            _cap._buf[0] = out
-        return out
+        @functools.wraps(orig_embed)
+        def embed_input_ids(self, input_ids, *a, **k):
+            out = orig_embed(self, input_ids, *a, **k)
+            cap = getattr(self, "_r9k_aux", None)
+            if cap is not None and 0 in cap.order:
+                cap.take_embed(out)
+            return out
 
-    inner.embed_input_ids = embed_input_ids
+        embed_input_ids.__r9k_aux__ = True
+        icls.embed_input_ids = embed_input_ids
 
-    orig_forward = inner.forward
+    if not getattr(icls.forward, "__r9k_aux__", False):
+        orig_forward = icls.forward
 
-    @functools.wraps(orig_forward)
-    def forward(*a, _cap=cap, _orig=orig_forward, **k):
-        if not a and "intermediate_tensors" in k and k["intermediate_tensors"] is not None:
-            raise NotImplementedError("r9700: aux capture does not carry PP intermediates; run PP=1")
-        embed = k.get("inputs_embeds")
-        _cap.begin(embed if isinstance(embed, torch.Tensor) else None)
-        try:
-            out = _orig(*a, **k)
-        except BaseException:
-            _cap.cancel()
-            raise
-        if isinstance(out, torch.Tensor):
-            return _cap.finish(out)                     # (hidden_states, [aux...]) -- what the runner asserts
-        _cap.cancel()
-        return out
+        @functools.wraps(orig_forward)
+        def model_forward(self, *a, **k):
+            cap = getattr(self, "_r9k_aux", None)
+            if cap is None:
+                return orig_forward(self, *a, **k)
+            if (len(a) > 2 and a[2] is not None) or k.get("intermediate_tensors") is not None:
+                raise NotImplementedError("r9700: aux capture does not carry PP intermediates; run PP=1")
+            embed = k.get("inputs_embeds")
+            if isinstance(embed, torch.Tensor):
+                cap.take_embed(embed)
+            out = orig_forward(self, *a, **k)
+            if isinstance(out, torch.Tensor):
+                return cap.finish(out)                # (hidden_states, [aux...]) -- what the runner asserts
+            return out
 
-    inner.forward = forward
-    logger.info("r9700: DFlash aux capture installed on %s (%d layers, hc_count=%s hidden=%s); waiting for the "
-                "drafter pack's layer ids -- eager arm first, see gate G22 S1 on torch.compile",
-                type(inner).__name__, n, hc_count, hidden_size)
+        model_forward.__r9k_aux__ = True
+        icls.forward = model_forward
+
+    cap._r9k_reserve_rows = cap_rows      # reserved for real once set_layers knows which layers to hold
+    logger.info("r9700: DFlash aux capture installed on %s (%d layers, hc_count=%s hidden=%s), at CLASS level "
+                "(instance attrs are bypassed by the compile wrapper -- measured); waiting for the drafter pack's "
+                "layer ids", type(inner).__name__, n, hc_count, hidden_size)
     return True
 
 
@@ -148,7 +179,16 @@ def set_aux_layers(model, layers) -> None:
             "spec/dflash_target.install() did not run for this boot (method/spec mismatch, R9K_DFLASH=0, or the "
             "arch is not the R9k class)")
     cap.set_layers(layers)
-    logger.info("r9700: DFlash aux capture layers set to %s (concat order %s)", list(cap.layers), list(cap.order))
+    if not cap._buf:
+        rows = getattr(cap, "_r9k_reserve_rows", 0)
+        dev = next(inner.parameters()).device if _has_params(inner) else torch.device("cpu")
+        cap.reserve(rows, torch.bfloat16, dev)
+    logger.info("r9700: DFlash aux capture layers set to %s (concat order %s), %d aux buffers x %d rows",
+                list(cap.layers), list(cap.order), len(cap._buf), cap._rows)
+
+
+def _has_params(mod) -> bool:
+    return next(mod.parameters(), None) is not None
 
 
 def default_aux_layers(model):

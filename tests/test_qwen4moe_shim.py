@@ -292,9 +292,17 @@ with tmpdir() as t:
     ddir.mkdir()
     (ddir / "config.json").write_text('{"architectures": ["DFlash2DraftModel"]}')
     dline = dry_launch(dst, DFLASH=str(ddir), EAGER="1")
+    dline2 = dry_launch(dst, DFLASH=str(ddir), EAGER="1",
+                        SPEC_EXTRA='"attention_backend": "ROCM_ATTN"')
     ck("DFLASH=<dir> asks for method=dflash at the drafter's own block size (8 = anchor + 7 proposals)",
        '"method": "dflash"' in dline and '"num_speculative_tokens": 7' in dline and str(ddir) in dline,
        dline[-200:] if dline else "no launch line")
+    ck("DFLASH carries the drafter's attention_backend=TRITON_ATTN without being told (measured: the layout "
+       "intersection with QSA is empty for the drafter's default backend)",
+       '"attention_backend": "TRITON_ATTN"' in dline,
+       dline[-200:] if dline else "no launch line")
+    ck("and an explicit attention_backend in SPEC_EXTRA is respected, not doubled",
+       dline2.count("attention_backend") == 1 and "ROCM_ATTN" in dline2, dline2[-200:] if dline2 else "no launch line")
     ck("DFLASH_N=5 is the cheaper arm PixelML measured fastest (more accepted per step is not the same as faster)",
        '"num_speculative_tokens": 5' in dry_launch(dst, DFLASH=str(ddir), DFLASH_N="5", EAGER="1"))
     ck("a default boot still carries no drafter of any kind", "dflash" not in dry_launch(dst))

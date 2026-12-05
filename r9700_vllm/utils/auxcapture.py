@@ -52,7 +52,11 @@ class AuxCapture:
         self.num_layers = int(num_layers)
         self.order: tuple[int, ...] = ()      # the drafter's concat order
         self._want: frozenset[int] = frozenset()
-        self._buf: dict[int, torch.Tensor] | None = None
+        self._rows = 0                        # buffer capacity in tokens
+        self._dev: torch.device | None = None
+        self._dtype: torch.dtype | None = None
+        self._buf: dict[int, torch.Tensor] = {}   # preallocated [rows, hidden] per capturing layer
+        self._embed: torch.Tensor | None = None   # aux layer 0, when asked for
 
     @property
     def layers(self) -> tuple[int, ...]:
@@ -77,44 +81,55 @@ class AuxCapture:
         self.order = order
         self._want = frozenset(i for i in order if i > 0)
 
-    def wants(self, layer_idx: int) -> bool:
-        return self._buf is not None and layer_idx in self._want
+    def reserve(self, rows: int, dtype: torch.dtype, device: torch.device) -> None:
+        """Preallocate one [rows, hidden] buffer per capturing layer.
 
-    def begin(self, embed: torch.Tensor | None = None) -> None:
-        """Open a capture window. ``embed`` is required only when the pack asks for layer 0."""
-        self._buf = {}
+        The write is an in-place ``copy_`` into one of these, not a Python dict insert. That is not a style choice:
+        the graphs arm measured on 2026-12-05 shows dynamo losing the aux return chain when the bookkeeping is plain
+        Python state inside the compiled region (model_runner.py:2050 then asserts on a bare tensor). Tensor writes
+        and static slices stay visible to the compiler and to CUDA-graph capture.
+        """
+        self._rows, self._dtype, self._dev = int(rows), dtype, device
+        self._buf = {i: torch.zeros(self._rows, self.hidden_size, dtype=dtype, device=device)
+                     for i in self._want}
         if 0 in self.order:
-            if embed is None:
-                self.cancel()
-                raise RuntimeError(
-                    "aux layer 0 was requested but the embedding output was not offered; the capture cannot "
-                    "represent the drafter's first input")
-            if embed.dim() != 2 or embed.shape[-1] != self.hidden_size:
-                self.cancel()
-                raise RuntimeError(f"embedding output {tuple(embed.shape)} is not [T, {self.hidden_size}]")
-            self._buf[0] = embed
+            self._embed = torch.zeros(self._rows, self.hidden_size, dtype=dtype, device=device)
+
+    def wants(self, layer_idx: int) -> bool:
+        return bool(self._buf) and layer_idx in self._want
 
     def take(self, layer_idx: int, hidden_states: torch.Tensor) -> None:
-        if self._buf is None:
-            raise RuntimeError(f"layer {layer_idx} offered an aux state outside a capture window")
-        if layer_idx in self._buf:
-            raise RuntimeError(f"layer {layer_idx} captured twice")
-        self._buf[layer_idx] = hc_stream_mean(hidden_states, self.hc_count, self.hidden_size)
+        """Mean the incoming multi-stream state into this layer's buffer (in place)."""
+        buf = self._buf.get(layer_idx)
+        if buf is None:
+            raise RuntimeError(
+                f"layer {layer_idx} offered an aux state but no buffer is reserved for it "
+                f"(layers={sorted(self._want)}, reserved={sorted(self._buf)}) -- re-read gate G22 S1")
+        mean = hc_stream_mean(hidden_states, self.hc_count, self.hidden_size)
+        rows = mean.shape[0]
+        if rows > buf.shape[0]:
+            raise RuntimeError(
+                f"aux buffer holds {buf.shape[0]} tokens, this step has {rows} -- raise the reservation "
+                "(max_num_batched_tokens) rather than allocating inside the compiled region")
+        buf[:rows].copy_(mean)
 
-    def cancel(self) -> None:
-        self._buf = None
+    def take_embed(self, embed: torch.Tensor) -> None:
+        """Aux layer 0 is the embedding output before HyperConnection expansion."""
+        if self._embed is None:
+            return
+        if embed.dim() != 2 or embed.shape[-1] != self.hidden_size:
+            raise RuntimeError(f"embedding output {tuple(embed.shape)} is not [T, {self.hidden_size}]")
+        rows = embed.shape[0]
+        if rows > self._embed.shape[0]:
+            raise RuntimeError(f"aux embedding buffer holds {self._embed.shape[0]} tokens, this step has {rows}")
+        self._embed[:rows].copy_(embed)
 
     def finish(self, out: torch.Tensor):
-        """Close the window and return what the engine's last-rank contract wants: (hidden_states, [aux...])."""
-        buf, self._buf = self._buf, None
-        if buf is None:
-            raise RuntimeError("aux capture finished without being begun")
-        missing = [i for i in self.order if i not in buf]
+        """Return what the engine's last-rank contract wants: (hidden_states, [aux...]) in the drafter's order."""
+        if not self._buf:
+            raise RuntimeError("aux capture finished with nothing reserved -- set_layers/reserve never ran")
+        rows = out.shape[0]
+        missing = [i for i in self.order if i == 0 and self._embed is None]
         if missing:
-            raise RuntimeError(
-                f"aux capture missed layers {missing} of {list(self.order)} -- the capture points no longer line "
-                "up with this vLLM's layer loop (re-read gate G22 S1)")
-        extra = sorted(set(buf) - set(self.order))
-        if extra:
-            raise RuntimeError(f"aux capture produced unrequested layers {extra}")
-        return out, [buf[i] for i in self.order]
+            raise RuntimeError(f"aux layer 0 was requested but no embedding buffer exists ({missing})")
+        return out, [(self._embed if i == 0 else self._buf[i])[:rows] for i in self.order]
