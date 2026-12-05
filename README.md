@@ -70,7 +70,19 @@ checkpoint, and a launch that is already running is left alone. Both paths, imag
 
 ## Four cards, the numbers worth knowing
 
-**Measured on the native box (four R9700, uncapped) on 2026-11-18: Nemotron-3.5-Super-VL-120B-A12B** (NVIDIA
+**Current production model (since 2026-12-04): Qwen4-35B-A3B-FP8** on four Radeon AI PRO R9700, TP4, 256k window,
+CUDA graphs, MTP=1 speculative decoding, libr9k MXFP4 expert conversion. Measured on the native box, uncapped:
+
+| | measured | notes |
+|---|---:|---|
+| **single-stream decode** | **~191 tok/s** | 9.2 ms ITL; +80% over pre-session baseline (106 tok/s) via MTP=1 + MXFP4 experts |
+| **@16 streams aggregate** | **~1,502 tok/s** | +17.3% from MXFP4 expert conversion alone |
+| **@32 streams aggregate** | **~1,508 tok/s** | per-stream 69.4 tok/s |
+| **quality gate** | **14/14 identical, all correct** | `MODE=answers REPS=6`, moved-and-wrong 0 |
+
+<sub>Full details: [notes/g15-findings.md](notes/g15-findings.md), [notes/qwen4-35b-a3b.md](notes/qwen4-35b-a3b.md).</sub>
+
+**Previous standing launch (2026-11-18 to 2026-12-04): Nemotron-3.5-Super-VL-120B-A12B** (NVIDIA
 NVFP4: **512 experts, 22 active per token**, 40 Mamba-2 + 40 MoE + 8 attention, vision) on four cards, TP4, MTP-4,
 18.5 GiB a card. It held the
 cards for a day as the standing launch and is now parked again - the work to get it there stands, and
@@ -89,7 +101,7 @@ Full record: [notes/nemotron-super-vl.md](notes/nemotron-super-vl.md).
 Qwen3.8-Flash-Next (MoE, 512 experts, MXFP4 experts plus fp8 dense) on four Radeon AI PRO R9700, TP4, MTP-3,
 31.9 GiB a card — the launch this fork's kernels were built for, and the one the native box served from
 2026-11-18 until 2026-12-04, when the cards moved to **Qwen4-35B-A3B** (composed FP8 pack, TP4, 256k window,
-graphs, MTP off — measured gates and the whole story in
+graphs, MTP=1 + MXFP4 experts — measured gates and the whole story in
 [notes/qwen4-35b-a3b.md](notes/qwen4-35b-a3b.md); the numbers below are Flash-Next's, kept as measured history):
 
 <sub>What this box serves today is one name at a time, read from `/v1/models` — right now `Qwen4-35B-A3B`. The
@@ -113,6 +125,26 @@ running serve reported about other people's requests, and it is the row to belie
 feel like. Full protocols, sample lists and the measurements that were tried and rejected: <a href="#speed">Speed</a>,
 <a href="notes/native-4xr9700.md">notes/native-4xr9700.md</a>,
 <a href="notes/context-256k.md">notes/context-256k.md</a>.</sub>
+
+### Our box: Qwen4-35B-A3B-FP8, four cards, uncapped (since 2026-12-04)
+
+The current production model on this box. Composed FP8 pack (`hf_quant_config.json` quant_method=fp8,
+block-wise [128,128] scales), TP4, 256k window, CUDA graphs, MTP=1 speculative decoding, and libr9k MXFP4
+expert conversion (`R9K_FP8_MOE_TO_MXFP4=1`). Measured gates and the whole story in
+[notes/qwen4-35b-a3b.md](notes/qwen4-35b-a3b.md) and [notes/g15-findings.md](notes/g15-findings.md).
+
+| | measured | notes |
+|---|---:|---|
+| **single-stream decode** | **~191 tok/s** | MTP=1 + MXFP4 experts, 9.2 ms ITL; baseline without either optimization was 106 tok/s |
+| **@16 streams aggregate** | **~1,502 tok/s** | `bench.aggregate(16, 300)`, same window as baseline 1,280 (+17.3%) |
+| **@32 streams aggregate** | **~1,508 tok/s** | per-stream 69.4 tok/s; baseline 1,294 (+16.5%) |
+| **quality gate** | **14/14 identical, all correct** | `MODE=answers REPS=6`, moved-and-wrong 0 |
+
+<sub>Two optimizations combined for the ~80% single-stream gain over the pre-session baseline (106 → 191 tok/s):
+MTP=1 speculative decoding (+74% tokens/step at same step time) and fp8-block→MXFP4 expert conversion
+(+5% single-stream, +17% concurrent). The MXFP4 path converts weights at load time via MSE-optimal requantization;
+stock Triton fp8 block MoE runs at ~15% BW efficiency on RDNA4 for decode shapes vs libr9k's ~64%. Rollback:
+delete `R9K_FP8_MOE_TO_MXFP4=1` from native.env and restart.</sub>
 
 ## What it does
 
