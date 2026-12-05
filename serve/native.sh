@@ -343,8 +343,13 @@ fi
 # twice across four cards. Another box runs the same checkpoint at TP=2 in 24.18 GiB a card with a full 1,050,624-token
 # window (1,050,624 x 10,240 B / 2 cards = 5.01 GiB a card, plus ~18.5 GiB of weights = 23.5 against their 24.18), which is
 # the existence proof that the weights fit at TP2. So TP2 x DP2 should take the KV pool from 2.90M to roughly 5.0M tokens and give two schedulers instead
-# of one, at the cost of streaming 18.5 rather than 9.25 GiB of expert weights per card per token. UNMEASURED -- no such
-# boot has happened here yet, and NSEQ/NBT at TP2 are still inherited from the sibling launcher, not measured. One trap
+# of one, at the cost of streaming 18.5 rather than 9.25 GiB of expert weights per card per token. **MEASURED and REJECTED
+# (2026-12-04, two windows).** With graphs it OOM-killed a worker at graph capture (VLLM::Worker_DP invoked the oom-killer
+# -> EngineCore_DP1 died), which is why the guard below refuses DP under graphs unless DP_GRAPHS=1; and `tools/plebudget-check.py`
+# used to judge the promised shared host bytes instead of the worst case, which was the bug that let it through. Eager +
+# ENGRAM_EADP=1 did boot: pool 2,864,165 tokens a engine (~5.73M box-wide), but @16 x300 collapsed to 168-171 aggregate
+# (10.5-10.7 a stream) and DP's first-token logprobs spread across repeats -- a 5x throughput loss for a capacity win.
+# NSEQ/NBT at TP2 are still inherited from the sibling launcher, not measured. One trap
 # to keep in mind when anyone compares the numbers: --max-num-seqs is PER ENGINE, so DP=2 with this family's NSEQ=16 is
 # 32 slots in flight across the box -- which is what `probe32.sh @32` already measures at TP4. Compare like for like.
 #

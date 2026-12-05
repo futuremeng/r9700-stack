@@ -14,8 +14,11 @@ logger = init_logger("vllm." + __name__)
 TESTED = {
     # patch name: (vLLM commits tested, upstream issue/PR that would retire it)
     "mtp_allowlist": (("dee37d891", "e97573215", "8cbd5d030", "fe4df3df0", "e4a5b5537", "0.33.0"), "vllm-project/vllm#55292 (closed unmerged 2026-10)"),
-    # Qwen4Exp's spec-method allowlist refuses method=dflash (spec/dflash_allowlist.py). Written against the pin S0/S1
-    # were measured on; it has NOT been booted yet -- the first dflash boot is gate G22 S2, which is the gate.
+    # Qwen4Exp's spec-method allowlist refuses method=dflash (spec/dflash_allowlist.py). Written against the pin
+    # S0/S1 were measured on; **BOOTED and measured 2026-12-05** (gate G22 S2 dummy, S3 real, S5 graphs at the
+    # production shape): all four ranks logged the capture install, the aux layers came out (20,24,28,32,36), and the
+    # serve answered. The patch's own fail-closed rule (the stock refusal must stay the LAST statement in
+    # verify_and_update_config) was verified against this wheel's AST, not guessed.
     "dflash_allowlist": (("0.32.0",), "vllm-project/vllm#56295 (allow dflash/dspark) + #66787 (Qwen4Exp aux capture)"),
     # the modular MoE kernel copies its workspace into the layer output on ROCm unless aiter is on (moe/fold.py)
     "moe_output_alias": (("e97573215",), "vllm: FusedMoEKernelModularImpl._fused_experts output alias on ROCm"),
@@ -31,9 +34,10 @@ TESTED = {
     # 0.33.0 is arm B of the pin comparison, 2026-11-08: the patch logged its install line, and the full native
     # protocol (probe32, ladder, GSM8K+needles, sanity_stress to 2x, soak) passed -- notes/vllm-0.33.md.
     "qsa_kvfp8": (("e4a5b5537", "0.32.0", "0.33.0"), "vllm: an fp8 main KV cache in the ROCm QSA path (the NVIDIA reader already has one)"),
-    # nvfp4 main KV cache for Qwen4Exp QSA on ROCm (compat/qsa_kvf4.py). Written against 0.32.0; **the pin records what it
-    # was written to, not a passing gate** -- the first boot is the gate G18 P2 probe (dummy load, CTX=8k, eager), which
-    # has not run yet. Retired upstream when the ROCm QSA path takes an e2m1 KV page on its own.
+    # nvfp4 main KV cache for Qwen4Exp QSA on ROCm (compat/qsa_kvf4.py). Written against 0.32.0 and **booted once**
+    # (gate G18 P2, dummy load, eager, 2026-12-04): pool 2,509,549 -> 3,742,105 (+49.1%). That boot measures
+    # ALLOCATION, not attention -- there is no e2m1 writer or reader yet (P3/P4), so the patch refuses a real
+    # checkpoint on purpose rather than serving garbage. Retired upstream when the ROCm QSA path takes an e2m1 KV page.
     "qsa_kvf4": (("0.32.0",), "vllm: nvfp4 (e2m1 + e4m3 block scales) main KV cache in the ROCm QSA path"),
     # stock's per-expert MoE placement batched into runs of adjacent slices (moe/h2dbatch.py): RoutedExperts._load_w13
     # and _load_w2 -- 147,912 pageable copies a rank, 15.0 GiB, 34.5 s of copy wall at 0.33-0.52 GB/s

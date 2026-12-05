@@ -166,12 +166,16 @@ def install(model, vllm_config) -> bool:
     rows += nspec * int(getattr(par, "world_size", 1) or 1) * 8          # 8 = the drafter's block, generous slack
     cap_rows = rows
 
-    # Class-level, not instance-level, and that is measured rather than stylistic (2026-12-05, first graphs arm):
-    # with compilation on, the wrapper the wheel builds around the model binds a forward at construction time, so an
-    # instance attribute is bypassed and the runner dies on `assert isinstance(model_output, tuple)`
-    # (v1/worker/gpu/model_runner.py:2050) inside profile_run's dummy run. Eager never noticed, because with no
-    # compiled call impl `self.forward` really is the instance attribute. The wrappers below therefore patch the
-    # CLASS once and read per-instance state off `self`.
+    # Three boots' worth of measured history sits here, and the LAST one wins (2026-12-05, gate G22):
+    # (1) an instance-attribute forward patch is bypassed under compilation, and the runner dies on
+    # `assert isinstance(model_output, tuple)` (v1/worker/gpu/model_runner.py:2050) in profile_run's dummy run;
+    # (2) so the layer wrappers went to CLASS level -- graphs still died, because compilation/wrapper.py does
+    # `compiled_ptr = self.forward` in its __init__ (which runs while the inner model is being constructed, before
+    # any hook exists), torch.compiles it, and __call__ dispatches to `self._compiled_callable`. No forward-level
+    # patch, class or instance, is in the call chain under graphs;
+    # (3) the reachable hook is type(inner).__call__, below, and that boot went green. Eager never notices any of
+    # this because with no compile wrapper `self.forward` really is the dispatch point -- so a forward patch alone
+    # would pass eager and kill graphs, which is the exact shape test_dflash2_support.py warns about.
     lcls = type(inner.layers[inner.start_layer]) if inner.end_layer > inner.start_layer else None
     if lcls is not None and not getattr(lcls.forward, "__r9k_aux__", False):
         lcls.forward = _wrap_layer_fn(lcls.forward)
