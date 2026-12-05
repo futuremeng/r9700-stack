@@ -345,7 +345,7 @@ bash serve/ds41-exl3.sh                                            # DeepSeek-V4
 bash serve/native.sh                                     # 这台机器，不用 docker：用 native.env 点名的 checkpoint
 ```
 
-OpenAI 兼容的 API 在 8080 端口应答（`PORT=`），模型名 `Qwen3.8`（DeepSeek 启动器是 `DeepSeek-V4.1`）。这台机器的原生启动**一次只应答一个名字**——今天是 `Qwen3.8`，另一个 checkpoint 持卡那天是 `SuperVL`——并且是有意不设别名：`bench/` 和 `tools/` 里的工具去问 `/v1/models`，而不是记住某一个（`bench/served_model.py`、`tests/test_served_names.py`）。`MAXLEN=131072 KVMEM=0.8` 是 DeepSeek 的 128k 配方。
+OpenAI 兼容的 API 在 8080 端口应答（`PORT=`），模型名 `Qwen3.8`（DeepSeek 启动器是 `DeepSeek-V4.1`）。这台机器的原生启动**一次只应答一个名字**——今天是 `Qwen4-35B-A3B`（自 2026-12-04），Flash-Next 包持卡那天是 `Qwen3.8`，120B 持卡那天是 `SuperVL`——并且是有意不设别名：`bench/` 和 `tools/` 里的工具去问 `/v1/models`，而不是记住某一个（`bench/served_model.py`、`tests/test_served_names.py`）。`MAXLEN=131072 KVMEM=0.8` 是 DeepSeek 的 128k 配方。
 
 在机器本地文件里设了 `GATEWAY_PORT` 的机器上，8080 归 `serve/gateway.py`：它按路径路由到引擎（`/v1/chat/completions`、`/metrics`）、CPU 的 embedding 与 rerank 服务（`/v1/embeddings`、`/v1/rerank`）和 Monitor（`/monitor`），它前置的一切只绑 loopback。穿过它的实测：小请求 +0.8 ms，引擎 ITL 不变（并发 1 时 13.0 -> 12.8 ms）——它读请求行、管道传字节，因为一个解析请求体的代理要价 2-3 ms。`tests/test_gateway.py` 守着这个承诺；数字和重启顺序在 [notes/embed-sidecar-box-test.md](notes/embed-sidecar-box-test.md)。
 
@@ -523,7 +523,7 @@ About 页面交出的客户端配置，粘到哪里都对：每个端口应答�
    ```bash
    CTX=1m bash serve/native.sh                   # 1,048,576：图像关，NSEQ=1
    ```
-   serve **一次只应答一个名字**——今天是 `Qwen3.8`，120B 持卡那天是 `SuperVL`——并且有意不设从一到另一个的别名：还在发这台机器不跑的模型名的客户端，相信自己接到的是一个它其实没接的东西，而 vLLM 的拒绝（`The model \`X\` does not exist.`，不带它服务什么的清单）是这条错觉诚实的终点。每个 bench 和工具都靠读 `/v1/models` 来问（`bench/served_model.py`），`MODEL=<name>` 是对第二个引擎做 A/B 时的覆盖；名字从不记在源文件里（`tests/test_served_names.py`）。
+   serve **一次只应答一个名字**——今天是 `Qwen4-35B-A3B`（自 2026-12-04），Flash-Next 包持卡那天是 `Qwen3.8`，120B 持卡那天是 `SuperVL`——并且有意不设从一到另一个的别名：还在发这台机器不跑的模型名的客户端，相信自己接到的是一个它其实没接的东西，而 vLLM 的拒绝（`The model \`X\` does not exist.`，不带它服务什么的清单）是这条错觉诚实的终点。每个 bench 和工具都靠读 `/v1/models` 来问（`bench/served_model.py`），`MODEL=<name>` 是对第二个引擎做 A/B 时的覆盖；名字从不记在源文件里（`tests/test_served_names.py`）。
    ```bash
    curl -s localhost:8080/v1/models | jq -r '.data[].id'   # 该问什么，直接问 serve
    ```

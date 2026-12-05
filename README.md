@@ -87,8 +87,14 @@ cards for a day as the standing launch and is now parked again - the work to get
 Full record: [notes/nemotron-super-vl.md](notes/nemotron-super-vl.md).
 
 Qwen3.8-Flash-Next (MoE, 512 experts, MXFP4 experts plus fp8 dense) on four Radeon AI PRO R9700, TP4, MTP-3,
-31.9 GiB a card — the launch this fork's kernels were built for, and the one the native box serves again since
-2026-11-18 evening:
+31.9 GiB a card — the launch this fork's kernels were built for, and the one the native box served from
+2026-11-18 until 2026-12-04, when the cards moved to **Qwen4-35B-A3B** (composed FP8 pack, TP4, 256k window,
+graphs, MTP off — measured gates and the whole story in
+[notes/qwen4-35b-a3b.md](notes/qwen4-35b-a3b.md); the numbers below are Flash-Next's, kept as measured history):
+
+<sub>What this box serves today is one name at a time, read from `/v1/models` — right now `Qwen4-35B-A3B`. The
+Flash-Next table below is that checkpoint's record on these same four cards; the Qwen4-35B record lives in its own
+note because its gates (greedy stability, depth drift, DFlash2/MTP drafters, fp8-vs-nvfp4 KV) are a different set.</sub>
 
 | | measured | where it came from |
 |---|---:|---|
@@ -494,8 +500,8 @@ bash serve/native.sh                                     # this box, no docker: 
 ```
 
 An OpenAI-compatible API answers on port 8080 (`PORT=`), model name `Qwen3.8` (`DeepSeek-V4.1` for the DeepSeek
-launcher). This box's native launch answers **one name at a time** - `Qwen3.8` today, `SuperVL` for the day the other
-checkpoint held the cards - with no aliases by decision: the tools in `bench/`
+launcher). This box's native launch answers **one name at a time** - `Qwen4-35B-A3B` today (since 2026-12-04),
+`Qwen3.8` for the day the Flash-Next pack held the cards, `SuperVL` for the day the 120B did - with no aliases by decision: the tools in `bench/`
 and `tools/` ask `/v1/models` instead of remembering one (`bench/served_model.py`, `tests/test_served_names.py`). `MAXLEN=131072 KVMEM=0.8` is DeepSeek's 128k recipe.
 
 On a box that sets `GATEWAY_PORT` in its machine-local file, 8080 belongs to `serve/gateway.py` instead: it routes
@@ -1043,7 +1049,8 @@ these numbers runs.
    ```bash
    CTX=1m bash serve/native.sh                   # 1,048,576: images off, NSEQ=1
    ```
-   The serve answers **one name at a time** — `Qwen3.8` today, `SuperVL` for the day the 120B held the cards — and
+   The serve answers **one name at a time** — `Qwen4-35B-A3B` today (since 2026-12-04), `Qwen3.8` for the day the
+   Flash-Next pack held the cards, `SuperVL` for the day the 120B did — and
    there is deliberately no alias from one to the other: a client still sending a name for a model this box does not
    run believes it is wired to something it is not, and vLLM's refusal (`The model \`X\` does
    not exist.`, with no list of what it does serve) is the honest end of that. Every bench and tool asks by reading

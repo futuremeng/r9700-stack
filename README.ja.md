@@ -360,7 +360,7 @@ bash serve/ds41-exl3.sh                                            # DeepSeek-V4
 bash serve/native.sh                                     # このマシン、docker なし：native.env の名指すチェックポイント
 ```
 
-OpenAI 互換の API はポート 8080 で応答し（`PORT=`）、モデル名は `Qwen3.8`（DeepSeek のランチャーは `DeepSeek-V4.1`）。このマシンのネイティブ起動は**一度に一つの名前にしか応答しない**——今日は `Qwen3.8`、別のチェックポイントがカードを持つ日は `SuperVL`——そして別名は意図的に置いていない：`bench/` と `tools/` の道具は一つを記憶する代わりに `/v1/models` を訪ねる（`bench/served_model.py`、`tests/test_served_names.py`）。`MAXLEN=131072 KVMEM=0.8` は DeepSeek の 128k レシピ。
+OpenAI 互換の API はポート 8080 で応答し（`PORT=`）、モデル名は `Qwen3.8`（DeepSeek のランチャーは `DeepSeek-V4.1`）。このマシンのネイティブ起動は**一度に一つの名前にしか応答しない**——今日は `Qwen4-35B-A3B`（2026-12-04 以降）、Flash-Next パックがカードを持つ日は `Qwen3.8`、120B が持つ日は `SuperVL`——そして別名は意図的に置いていない：`bench/` と `tools/` の道具は一つを記憶する代わりに `/v1/models` を訪ねる（`bench/served_model.py`、`tests/test_served_names.py`）。`MAXLEN=131072 KVMEM=0.8` は DeepSeek の 128k レシピ。
 
 機械ローカルなファイルに `GATEWAY_PORT` をセットしたマシンでは、8080 は `serve/gateway.py` のもの：パスでルーティングしてエンジン（`/v1/chat/completions`、`/metrics`）、CPU の embedding と rerank サービス（`/v1/embeddings`、`/v1/rerank`）と Monitor（`/monitor`）へ分け、その前で待つものはすべて loopback にしかバインドしない。それを貫いた実測：小さいリクエスト +0.8 ms、エンジンの ITL は不変（同時 1 で 13.0 -> 12.8 ms）——ボディを解析するプロキシは 2-3 ms を請求するので、リクエスト行を読むだけでバイトはパイプで流す。この約束は `tests/test_gateway.py` が守っている；数字と再起動の順序は [notes/embed-sidecar-box-test.md](notes/embed-sidecar-box-test.md)。
 
@@ -538,7 +538,7 @@ About ページはどこに貼っても正しいクライアント設定を差�
    ```bash
    CTX=1m bash serve/native.sh                   # 1,048,576：画像 OFF、NSEQ=1
    ```
-   serve は**一度に一つの名前にしか応答しない**——今日は `Qwen3.8`、120B がカードを持つ日は `SuperVL`——そして一つから他への別名を意図的に置かない：このマシンが走らせていないモデル名を送り続けているクライアントは、実際には繋がっていないものに繋がっていると自分を信じ、vLLM の拒否（`The model \`X\` does not exist.`、何がサーブされているかのリスト付きではない）がその錯覚の正直な終点。bench も道具も全部 `/v1/models` を読んで訪ねる（`bench/served_model.py`）、`MODEL=<name>` は二台目のエンジンで A/B するときのオーバーライド；名前はソースファイルに一度も記憶されない（`tests/test_served_names.py`）。
+   serve は**一度に一つの名前にしか応答しない**——今日は `Qwen4-35B-A3B`（2026-12-04 以降）、Flash-Next パックがカードを持つ日は `Qwen3.8`、120B が持つ日は `SuperVL`——そして一つから他への別名を意図的に置かない：このマシンが走らせていないモデル名を送り続けているクライアントは、実際には繋がっていないものに繋がっていると自分を信じ、vLLM の拒否（`The model \`X\` does not exist.`、何がサーブされているかのリスト付きではない）がその錯覚の正直な終点。bench も道具も全部 `/v1/models` を読んで訪ねる（`bench/served_model.py`）、`MODEL=<name>` は二台目のエンジンで A/B するときのオーバーライド；名前はソースファイルに一度も記憶されない（`tests/test_served_names.py`）。
    ```bash
    curl -s localhost:8080/v1/models | jq -r '.data[].id'   # 何を訪ねるか、serve に直接聞く
    ```
