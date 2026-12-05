@@ -149,8 +149,24 @@ try:
     q4 = open(os.path.join(ROOT, "r9700_vllm", "models", "qwen4_exp.py"), encoding="utf-8").read()
     ck("the capture installs at CLASS level (measured: an instance-attr forward is bypassed by the compile wrapper, "
        "which kills the graphs arm at model_runner.py:2050)",
-       "lcls.forward = layer_forward" in tgt and "icls.forward = model_forward" in tgt and "layer_forward.__r9k_aux__ = True" in tgt,
+       "lcls.forward = _wrap_layer_fn(lcls.forward)" in tgt
+       and "icls.forward = _wrap_model_fn(icls.forward)" in tgt
+       and 'cap = getattr(self, "_r9k_aux", None)' in tgt,
        "someone moved the wrappers back to instance attributes -- eager will pass and graphs will die")
+    ck("the model-level hook moves to __call__ when the model is compile-wrapped (measured: two graphs boots died "
+       "at model_runner.py:2050 before forward-level patches were reachable at all)",
+       "getattr(inner, \"_compiled_callable\", None) is not None" in tgt and "icls.__call__ = _wrap_call(icls.__call__)" in tgt,
+       "someone moved the hook back to forward-only -- eager will pass and graphs will die again")
+    w = src("compilation/wrapper.py")
+    ck("and this wheel really does capture self.forward at construction and dispatch via _compiled_callable "
+       "(the reason __call__ is the only reachable hook)",
+       "compiled_ptr: Any = self.forward" in w and "self._compiled_callable = torch.compile(" in w,
+       "the compile wrapper changed shape: re-derive where the aux return has to be attached")
+    ck("the capture writes into preallocated buffers with an in-place copy_ (the wheel's own _mtp_hidden_buffer "
+       "idiom for getting data out of a compiled forward)",
+       "buf[:rows].copy_(mean)" in open(os.path.join(ROOT, "r9700_vllm", "utils", "auxcapture.py"), encoding="utf-8").read()
+       and "_mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)" in src("models/qwen4_exp/amd/model.py"),
+       "either side changed: the compile-safe handoff pattern needs re-checking")
     ck("both R9k arch classes override set_aux_hidden_state_layers (the mixin dodge)",
        q4.count("def set_aux_hidden_state_layers(") == 2,
        "one of the two arch classes lost the override -- a dflash boot would die on the wheel's mixin assert")

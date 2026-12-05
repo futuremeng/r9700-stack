@@ -1543,3 +1543,51 @@ Still open after this window: the graphs arm end-to-end (with the buffer capture
 drafter, an `R9K_TARGET_LMHEAD=off` acceptance arm (see S1c: target argmax from the mxfp4 shadow head vs drafter
 scored with the stock head), and the drafter-KV-group annotation so the last-block drop stops applying to QSA/GDN.
 Production came back at the known shape: pool `2,899,840` tokens, verified answer `window closed`, `finish_reason: stop`.
+
+## G22 S5 -- the graphs arm is **green**, and the answer it gives is **no**: DFlash2 costs 21 % of the KV pool and ~5 % of throughput, and the depth drift comes back (window 2026-12-05, stop 02:57:33 -> production answering 03:24 = **26.5 min**, two boots)
+
+**Why the two earlier graphs boots died, settled from the wheel rather than guessed.** `vllm/compilation/wrapper.py`
+does `compiled_ptr: Any = self.forward` inside the wrapper's `__init__` -- which runs *while the inner model is being
+constructed*, before any plugin hook exists -- then `self._compiled_callable = torch.compile(compiled_ptr,
+fullgraph=True, ...)` and its `__call__` dispatches to that (and, under `VLLM_USE_BYTECODE_HOOK`, straight to the
+compiled bytecode afterwards). So **no `forward`-level patch, instance or class, is in the call chain under graphs**;
+eager never notices because with no compile wrapper `self.forward` really is the dispatch point. The reachable hook is
+`type(inner).__call__`, which every caller goes through including `cudagraph_manager.run_pw_graph`. Layer-level capture
+still runs **inside** the compiled graph -- dynamo traces the first call, which happens after `install()` -- writing
+into preallocated buffers with an in-place `copy_`, which is the same idiom the wheel itself uses to get data out of a
+compiled forward (`_mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)`). Log proof from the green boot:
+`r9700: this model is compile-wrapped; hooking __call__ (forward is captured at construction by
+compilation/wrapper.py and would never be reached)`.
+
+**Boot, at the production shape (CTX=256k, graphs, `DFLASH=... DFLASH_N=7`, drafter backend TRITON_ATTN):**
+`GPU KV cache size: 2,290,404 tokens, Maximum concurrency for 262,144 tokens per request: 8.74x` against production's
+`2,899,840 / 11.08x` -- **the drafter takes 609,436 tokens of pool, -21.0 %**. Target FULL graphs, then
+`Capturing model for DFlash2 speculator` + `Capturing dflash2 CUDA graphs (FULL)`, then `Application startup complete`,
+and `17*23 -> 391`.
+
+**Acceptance on probe traffic -- and the S3 number retired.** Over the full probe32 load (32x300 x3, 32x1200, 16x300 x3):
+`drafts 54,351 / draft tokens 380,457 / accepted 65,673` = **1.21 accepted tokens per verify step**, per position
+**58.8 / 31.5 / 15.9 / 7.9 / 3.7 / 2.1 / 1.0 %**. So the 4.80 from S3 was what "count from 1 to 60" traffic buys, not
+the average; it stays in the record only as that. For comparison: MTP=1 measured 0.812 accepted per draft, MTP=2 added
+0 % because position 1 collapsed to 43.5 %. DFlash2 genuinely drafts better -- 1.21 is still below the point where a
+5-layer drafter over 7 slots pays for itself here.
+
+**Throughput at the production shape: it gets worse.** `@16 x300 = 779.5 / 796.0 / 798.9` aggregate
+(per-stream 51.4-53.9) versus the **MTP=0 production baseline 830-841** (per-stream 51.9-52.4) -- **4-6 % slower**, and
+that is with graphs, where the drafter's cost is best amortized. `@32 x300 = 768.8-798.8` aggregate, per-stream ~36
+(no MTP=0 @32 baseline measured yet, so the c16-vs-c32 question (G15/NSEQ) still stands).
+
+**And the drift comes back.** `ple_history_gate 48 16 160` moved **12/48** answers in the control run, which the gate
+itself reports as INCONCLUSIVE -- but 12/48 is MTP=1's 13/48 signature, not MTP=0's 4/48. Short answers stay clean:
+`MODE=answers REPS=6` = `mean agreement 1.00, 14/14 identical, moved-and-wrong 0`. Read together with G19 (the state
+dtype was already float32) and G11 (the residual moves are MoE top-k flips at near-ties), the pattern is now
+**consistent: on this family any drafter re-opens depth-drift, drafter-architecture-independent.**
+
+**Verdict for G22, written where someone will find it: not a production candidate on this pin.** Acceptance improved
+(0.812 -> 1.21 accepted a step) but on gfx1201 a 5-layer drafter over 7 slots costs more than it returns: -21 % KV pool,
+-4..6 % throughput at c16, and the 12/48 depth drift. `MTP=0` stays the default. What G22 changed is the diagnosis: the
+lever is the engine's per-step cost (G15 -- MoE/QSA/AR/GDN on RDNA4), not the drafter. The capability is not being
+deleted -- `DFLASH=<dir>` is one flag, the launcher adds the drafter backend it needs, and the whole path is now booted
+and pinned by tests, so if G15 changes the step economics this arm can be re-priced in one boot.
+Not run in this window: the `R9K_TARGET_LMHEAD=off` acceptance arm (given the verdict, it only refines a number that is
+already not a win), and any MTP=0 @32 baseline.

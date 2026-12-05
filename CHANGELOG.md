@@ -1,5 +1,21 @@
 # Changelog
 
+## G22 S5：graphs 臂**跑通了**，而它给出的答案是**不**——DFlash2 吃掉 21% KV 池、吞吐还低 4-6%，深度漂移又回来了（窗口 2026-12-05，停 02:57:33 → 生产应答 03:24 = **26.5 分钟**，两次启动）
+
+**前两次 graphs 死因从轮子里读死了，不是猜的**：`vllm/compilation/wrapper.py` 在 wrapper 的 `__init__` 里就 `compiled_ptr: Any = self.forward`（那一刻**内部模型正在构造，插件钩子还不存在**），随后 `self._compiled_callable = torch.compile(compiled_ptr, fullgraph=True, ...)`，而它的 `__call__` 分发到这个（`VLLM_USE_BYTECODE_HOOK` 下之后直接走编译字节码）。所以**graphs 下任何 `forward` 级补丁——实例或类——都不在调用链上**；eager 永远发现不了，因为没有编译 wrapper 时 `self.forward` 就是分发点。可达钩子是 `type(inner).__call__`，所有调用方（含 `cudagraph_manager.run_pw_graph`）都经过它。层级捕获仍在编译图**内部**运行（dynamo 首次调用才 trace，那时 install 已完成），用原地 `copy_` 写预分配缓冲——这正是轮子自己从编译 forward 里取数据的写法（`_mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)`）。绿色启动的日志证据：`this model is compile-wrapped; hooking __call__ (forward is captured at construction by compilation/wrapper.py and would never be reached)`。
+
+**生产形状启动（CTX=256k、graphs、`DFLASH=… DFLASH_N=7`、drafter 后端 TRITON_ATTN）**：`GPU KV cache size: 2,290,404 tokens … 8.74x`，对比生产 `2,899,840 / 11.08x`——**drafter 拿走 609,436 token 池，-21.0%**。目标 FULL graph → `Capturing model for DFlash2 speculator` → `Capturing dflash2 CUDA graphs (FULL)` → `Application startup complete`，`17*23 -> 391`。
+
+**探针流量下的接受率（S3 那个数字就此退休）**：整个 probe32 负载下 `drafts 54,351 / draft tokens 380,457 / accepted 65,673` = **每验证步 1.21 个**；逐位置 **58.8/31.5/15.9/7.9/3.7/2.1/1.0%**。所以 S3 的 4.80 是「从 1 数到 60」那种流量买到的，不是均值。对照：MTP=1 是 0.812 accepted/draft，MTP=2 因位置 1 掉到 43.5% 而 0 增益。DFlash2 确实起草得更好——但 1.21 仍低于「5 层 drafter × 7 槽」在本机的回本点。
+
+**生产形状吞吐变差**：`@16 x300 = 779.5 / 796.0 / 798.9`（单流 51.4-53.9）对 **MTP=0 生产基线 830-841**（单流 51.9-52.4）——**慢 4-6%**，而且这已是 graphs（drafter 成本最好摊薄的配置）。`@32 x300 = 768.8-798.8`，单流 ~36（MTP=0 的 @32 基线仍未测，所以 c16-vs-c32 的问题照旧）。
+
+**漂移回来了**：`ple_history_gate 48 16 160` 控制组就动了 **12/48**，闸门自身报 INCONCLUSIVE——但 12/48 是 MTP=1 的 13/48 指纹，不是 MTP=0 的 4/48。短答案仍干净：`MODE=answers REPS=6` = `agreement 1.00、14/14 identical、moved-and-wrong 0`。和 G19（状态 dtype 本来就是 float32）、G11（残余抖动是 MoE top-k 近平手翻转）合起来，模式现在**自洽：本族任何 drafter 都会重开深度漂移，与 drafter 架构无关**。
+
+**G22 的判决写在会被找到的地方：在这个 pin 上不是生产候选。** 接受率涨了（0.812 → 每步 1.21），但在 gfx1201 上 5 层 drafter × 7 槽的代价高于回报：KV 池 -21%、c16 吞吐 -4..6%、外加 12/48 深度漂移。**`MTP=0` 仍是默认**。G22 改变的是诊断：杠杆在引擎每步成本（G15——RDNA4 上的 MoE/QSA/AR/GDN），不在 drafter。能力不删：`DFLASH=<dir>` 一个开关，启动器会自动带对 drafter 后端，整条路径已启动并被测试钉住——G15 若改变步进经济学，这条臂一次启动就能重新定价。本窗口未做：`R9K_TARGET_LMHEAD=off` 接受率对照臂（判决已定，只会细化一个本就不成胜果的数字）、以及 MTP=0 的 @32 基线。
+
+测试：`tests/test_dflash2_support.py` 新增 3 项——挂钩必须落在 `__call__`（ compile-wrapped 时）、轮子确实在构造期捕获 `self.forward` 并经 `_compiled_callable` 分发、以及缓冲原地 `copy_` 与轮子 `_mtp_hidden_buffer` 同一写法。全部 PASS。
+
 ## G22 S2-S4 **上了机器**：DFlash2 在本族跑通，**每验证步接受 4.80 个 token**（MTP=1 是 0.812），短答案闸门 14/14 不动；graphs 臂死在我们自己的记账写法上（窗口 2026-12-05，停 02:17:09 → 恢复应答 02:52:34 = **35.4 分钟**，四次启动）
 
 **第一堵墙不是我们的代码**，是 KV 布局协商：`No KV cache layout satisfies every supported set: [['BLNHC','BLHNC'], ['LHBNC','LBHNC']]`——目标侧 QSA 声明 `BLNHC/BLHNC`（`qsa_cache.py:756`），drafter 选了 ROCM_ATTN 声明 `LHBNC/LBHNC`（`rocm_attn.py:237`），交集空即硬错。**解法是配置旋钮**：drafter 自己的 attention 后端——`--speculative-config` 里加 `"attention_backend": "TRITON_ATTN"`（TRITON_ATTN 不声明布局=任意可用，交集回到 QSA 那一对）。启动器已把它与 `DFLASH=` 一起带上。

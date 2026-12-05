@@ -54,6 +54,79 @@ def _inner_decoder(model):
     return inner
 
 
+def _wrap_layer_fn(orig):
+    """Layer forward -> capture the incoming multi-stream state, then delegate."""
+
+    @functools.wraps(orig)
+    def layer_forward(self, *a, **k):
+        cap = getattr(self, "_r9k_aux", None)
+        if cap is not None and cap.wants(getattr(self, "_r9k_aux_idx", -1)):
+            hs = k.get("hidden_states")
+            if hs is None:
+                hs = a[0] if a else None
+            if not isinstance(hs, torch.Tensor):
+                raise RuntimeError(f"layer {self._r9k_aux_idx} was called without a hidden_states tensor to capture")
+            cap.take(self._r9k_aux_idx, hs)        # layer entry == layer idx-1's output, pre-mix, pre-PLE
+        return orig(self, *a, **k)
+
+    layer_forward.__r9k_aux__ = True
+    return layer_forward
+
+
+def _wrap_model_fn(orig):
+    """Model forward -> hand the runner the (hidden_states, [aux...]) tuple it asserts on."""
+
+    @functools.wraps(orig)
+    def model_forward(self, *a, **k):
+        cap = getattr(self, "_r9k_aux", None) if hasattr(self, "_r9k_aux") else None
+        if cap is None:
+            return orig(self, *a, **k)
+        if (len(a) > 2 and a[2] is not None) or k.get("intermediate_tensors") is not None:
+            raise NotImplementedError("r9700: aux capture does not carry PP intermediates; run PP=1")
+        embed = k.get("inputs_embeds")
+        if isinstance(embed, torch.Tensor):
+            cap.take_embed(embed)
+        out = orig(self, *a, **k)
+        if isinstance(out, tuple):
+            return out                             # already captured (instance wrapper shadowed by class one)
+        if isinstance(out, torch.Tensor):
+            return cap.finish(out)
+        return out
+
+    model_forward.__r9k_aux__ = True
+    return model_forward
+
+
+def _wrap_call(orig_call):
+    """Type-level __call__ for a compile-wrapped model: run the compiled path, then hand back the aux tuple.
+
+    The layer wrappers still run INSIDE the compiled graph (dynamo traces the first call, which happens after this
+    install), writing into preallocated buffers with an in-place copy_ -- the same idiom the wheel itself uses for
+    `_mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)` to get data out of a compiled forward. Only the return
+    plumbing has to live outside dynamo, which is exactly where __call__ is.
+    """
+
+    @functools.wraps(orig_call)
+    def __call__(self, *a, **k):
+        cap = getattr(self, "_r9k_aux", None)
+        if cap is None:
+            return orig_call(self, *a, **k)
+        if (len(a) > 2 and a[2] is not None) or k.get("intermediate_tensors") is not None:
+            raise NotImplementedError("r9700: aux capture does not carry PP intermediates; run PP=1")
+        embed = k.get("inputs_embeds")
+        if isinstance(embed, torch.Tensor):
+            cap.take_embed(embed)
+        out = orig_call(self, *a, **k)
+        if isinstance(out, tuple):
+            return out                          # the eager forward wrapper already did it
+        if isinstance(out, torch.Tensor):
+            return cap.finish(out)              # (hidden_states, [aux...]) -- what the runner asserts
+        return out
+
+    __call__.__r9k_aux__ = True
+    return __call__
+
+
 def install(model, vllm_config) -> bool:
     """Wrap the decoder layers and the model forward so aux states can be emitted when the drafter asks.
 
@@ -101,27 +174,18 @@ def install(model, vllm_config) -> bool:
     # CLASS once and read per-instance state off `self`.
     lcls = type(inner.layers[inner.start_layer]) if inner.end_layer > inner.start_layer else None
     if lcls is not None and not getattr(lcls.forward, "__r9k_aux__", False):
-        orig_layer_forward = lcls.forward
-
-        @functools.wraps(orig_layer_forward)
-        def layer_forward(self, *a, **k):
-            cap = getattr(self, "_r9k_aux", None)
-            if cap is not None and cap.wants(getattr(self, "_r9k_aux_idx", -1)):
-                hs = k.get("hidden_states")
-                if hs is None:
-                    hs = a[0] if a else None
-                if not isinstance(hs, torch.Tensor):
-                    raise RuntimeError(f"layer {self._r9k_aux_idx} was called without a hidden_states tensor to capture")
-                cap.take(self._r9k_aux_idx, hs)       # layer entry == layer idx-1's output, pre-mix, pre-PLE
-            return orig_layer_forward(self, *a, **k)
-
-        layer_forward.__r9k_aux__ = True
-        lcls.forward = layer_forward
+        lcls.forward = _wrap_layer_fn(lcls.forward)
 
     n = 0
     for idx in range(inner.start_layer, inner.end_layer):
-        inner.layers[idx]._r9k_aux_idx = idx
-        inner.layers[idx]._r9k_aux = cap
+        layer = inner.layers[idx]
+        layer._r9k_aux_idx = idx
+        layer._r9k_aux = cap
+        # Same instance-shadowing trap as the model forward below: if a per-layer compiled callable sits in the
+        # instance __dict__, a class-level patch never runs. Wrap what is actually on the instance.
+        inst = layer.__dict__.get("forward")
+        if inst is not None:
+            layer.forward = _wrap_layer_fn(inst)
         n += 1
 
     # layer 0 means the embedding output (before HyperConnection expansion). The model's own loop reaches it through
@@ -141,26 +205,26 @@ def install(model, vllm_config) -> bool:
         embed_input_ids.__r9k_aux__ = True
         icls.embed_input_ids = embed_input_ids
 
-    if not getattr(icls.forward, "__r9k_aux__", False):
-        orig_forward = icls.forward
-
-        @functools.wraps(orig_forward)
-        def model_forward(self, *a, **k):
-            cap = getattr(self, "_r9k_aux", None)
-            if cap is None:
-                return orig_forward(self, *a, **k)
-            if (len(a) > 2 and a[2] is not None) or k.get("intermediate_tensors") is not None:
-                raise NotImplementedError("r9700: aux capture does not carry PP intermediates; run PP=1")
-            embed = k.get("inputs_embeds")
-            if isinstance(embed, torch.Tensor):
-                cap.take_embed(embed)
-            out = orig_forward(self, *a, **k)
-            if isinstance(out, torch.Tensor):
-                return cap.finish(out)                # (hidden_states, [aux...]) -- what the runner asserts
-            return out
-
-        model_forward.__r9k_aux__ = True
-        icls.forward = model_forward
+    # And the same trap at the model level, which is what the graphs arm actually died on (2026-12-05, third boot):
+    # the wheel's compile wrapper puts a compiled callable in the INSTANCE __dict__ (self.forward = ...), so a
+    # class-level patch is shadowed and the runner sees a bare tensor (model_runner.py:2050). Wrapping the instance
+    # attribute keeps the wrapper OUTSIDE dynamo (it calls the compiled graph and reads the buffers the graph wrote
+    # in place), which is exactly where it belongs.
+    # The model-level hook has to sit on __call__, not forward, and the wheel tells us why (read on 2026-12-05 after
+    # two failed graphs boots): compilation/wrapper.py captures `compiled_ptr = self.forward` in the wrapper's
+    # __init__ -- which runs while the inner model is being constructed, before any plugin hook -- compiles it, and
+    # then __call__ dispatches to `self._compiled_callable` (and, with VLLM_USE_BYTECODE_HOOK, straight to the
+    # compiled bytecode after the first call). So neither an instance attribute nor a class-level `forward` patch is
+    # in the call chain under graphs. __call__ is resolved on the type, so patching it there catches every caller
+    # including cudagraph_manager.run_pw_graph. Under eager (no compile wrapper on the instance) the forward patch is
+    # still the right place.
+    if getattr(inner, "_compiled_callable", None) is not None:
+        if not getattr(icls.__call__, "__r9k_aux__", False):
+            icls.__call__ = _wrap_call(icls.__call__)
+            logger.info("r9700: this model is compile-wrapped; hooking __call__ (forward is captured at "
+                        "construction by compilation/wrapper.py and would never be reached)")
+    elif not getattr(icls.forward, "__r9k_aux__", False):
+        icls.forward = _wrap_model_fn(icls.forward)
 
     cap._r9k_reserve_rows = cap_rows      # reserved for real once set_layers knows which layers to hold
     logger.info("r9700: DFlash aux capture installed on %s (%d layers, hc_count=%s hidden=%s), at CLASS level "
