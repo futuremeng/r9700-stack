@@ -832,6 +832,53 @@ For whoever builds it: `vllm#70677` (`[Feat][AMD] dflash2: UltraQuant DFlash2 dr
 5. S4: only then compare throughput, and re-run `MODE=answers` + `ple_history_gate`; the launch decision stays what G21 said unless
    the drift gate says otherwise.
 
+**S1 done (2026-12-05, CPU only -- no window), and the wall is much lower than the PR diff suggests.**
+Read #66787's actual hunks and probed this wheel. Upstream's capture is ~50 lines in the decoder layer
+(`_hc_stream_mean`: `hidden_states.unflatten(-1, (hc_count, hidden_size)).mean(dim=-2)`, taken at the layer entry so it is
+the *previous* layer's output at native width, and **before** this layer's PLE addition) plus ~40 lines in the model, most
+of which is **PP plumbing we do not need at PP=1** (slot keys, `pack_local_aux_hidden_states`,
+`supports_aux_hidden_states_over_pp`, `spec_decode_needs_target_embed`).
+
+What this pin already has (measured, not inferred):
+
+| piece | state in `0.32.0+rocm723` |
+| --- | --- |
+| runner enables aux for our method | `v1/worker/gpu/model_runner.py:299-307` -- `use_aux_hidden_state_outputs = True` for `("eagle3","dflash","dspark","extract_hidden_states")` |
+| aux layer ids come from the drafter pack | `get_eagle3_aux_layers_from_config` reads `dflash_config.target_layer_ids` and adds **+1** (capture-after semantics). Probed with the real pack: `[19,23,27,31,35]` -> **`(20,24,28,32,36)`** |
+| speculator consumes them | `dflash/speculator.py:383-385`: `combine_hidden_states(torch.cat(aux_hidden_states, dim=-1))` -- matches the pack's `fc` of `5 x 2048 -> 2048` |
+| target declares the interface | `amd.model.Qwen4ExpForConditionalGeneration.supports_eagle3` is **already `True`** (via MRO) |
+| drafter-side quirks | already ours: `r9700_vllm/models/dflash.py` (230 lines, registered over the stock arch; fp8-drafter fused context-KV dequant, `R9K_DRAFT_W4` MXFP4 option) |
+
+What is missing -- three pieces:
+
+1. the allowlist (`model_executor/models/config.py:951`): 2 lines, same shape as our `mtp_allowlist`;
+2. `amd/model.py` decoder layer: emit the HC-stream mean at capture layers. **We do not need upstream's 4-tuple
+   surgery**: the HC-mean can be computed from the layer's *incoming* `hidden_states` argument (which *is* layer L-1's
+   output -- pre-mix, pre-PLE), so a wrapper keeps the existing 3-tuple return and the model loop stays untouched;
+3. the inner model must collect the aux list and return `(hidden_states, aux)`, and the layer set must be settable. We do
+   **not** need `EagleModelMixin` inheritance: the `isinstance(holder, EagleModelMixin)` assert lives inside the protocol's
+   *default* `set_aux_hidden_state_layers`, and we already register our own arch class
+   (`R9kQwen4ExpForConditionalGeneration`, `r9700_vllm/models/qwen4_exp.py:349`), so overriding that method on our
+   subclass bypasses the assert cleanly. Measured: `amd.model.Qwen4ExpModel.__bases__ == (Module,
+   TorchCompileWithNoGuardsWrapper)` -- no mixin today, which means booting `dflash` after only patching the allowlist
+   would die on that assert.
+
+Verdict: **carriable by the plugin**, roughly 120-180 lines plus tests, using two mechanisms already in the repo
+(per-instance installers like `_qsa.install(self)`, and class swaps like the PLE embedding hook).
+
+Two traps to keep in front of us:
+
+- **the capture source is drafter-specific.** #66787 says DFlash2 was trained on the **HC-stream mean**; PixelML's serving
+  README says the opposite for their DeepSpec DFlash -- "the learned HC contraction must never be replaced by a raw
+  HC-stream mean". Different drafter, different capture; mixing them halves acceptance *silently* -- exactly the failure
+  #66787 documents for the earlier PP relay (2.59/2.75 vs 1.92/2.04 accepted tokens).
+- **aux is not free**: 5 x 2048 x 2 B = 20 KiB per token of extra outputs every step (~168 MB transient at an
+  8,192-token batch), on top of the drafter's 5,120 B/token KV and 754 MiB of bf16 weights, and it changes what CUDA
+  graphs capture. Re-measure KV pool and graph pool in S2 -- do not assume the current `2,899,840`-token pool survives.
+
+S2 needs the drafter weights (754 MiB from HF, `RadixArk/Qwen4-35B-A3B-Dflash2`) and a boot window. Say the word for
+both before either happens.
+
 ## G19 closed -- and it cost us a correction: this family's GDN recurrent state is **already float32**, so `MAMBA_SSM=float32` was a no-op (2026-12-04, stop 16:01:40 -> answering 16:31:05 = 29.4 min, three boots)
 
 The premise we had recorded was wrong. It came from reading the generic calculator during the 0.34 audit

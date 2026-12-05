@@ -1,5 +1,31 @@
 # Changelog
 
+## G22 的 S1 做完了（纯 CPU，**没有消耗停机**）：DFlash2 的墙比我们以为的低——插件能承载，缺的只有三块
+
+读完 `#66787` 的**真实 hunk** 并对着安装轮子探针，结论从「要写一堆模型侧代码」变成「三块拼图」。（notes 里 G22 节的「S1 done」。）
+
+**上游的捕获本身很小**：解码层里 ~50 行（`_hc_stream_mean` = `hidden_states.unflatten(-1, (hc_count, hidden_size)).mean(dim=-2)`，在**层入口**取，所以它就是「上一层在原生宽度上的输出」，且**早于**本层的 PLE 加法），模型里 ~40 行——而那 40 行大部分是 **PP=1 时我们不需要的 PP 管道**（slot keys、`pack_local_aux_hidden_states`、`supports_aux_hidden_states_over_pp`、`spec_decode_needs_target_embed`）。
+
+**这个轮子已经有**（全部实测，不是推断，已进测试）：
+
+| 部件 | `0.32.0+rocm723` 的状态 |
+| --- | --- |
+| runner 为我们的 method 打开 aux | `v1/worker/gpu/model_runner.py:299-307`：`("eagle3","dflash","dspark","extract_hidden_states")` → `use_aux_hidden_state_outputs = True` |
+| aux 层来自 drafter 包 | `get_eagle3_aux_layers_from_config` 读 `dflash_config.target_layer_ids` 并 **+1**（capture-after 语义）。用真实包探针：`[19,23,27,31,35]` → **`(20,24,28,32,36)`** |
+| speculator 消费它们 | `dflash/speculator.py:383-385`：`combine_hidden_states(torch.cat(aux_hidden_states, dim=-1))`，与包里 `5 x 2048 -> 2048` 的 `fc` 对齐 |
+| 目标声明了接口 | `amd.model.Qwen4ExpForConditionalGeneration.supports_eagle3` **已经是 `True`**（MRO） |
+| drafter 侧怪癖 | **早就是我们的**：`r9700_vllm/models/dflash.py`（230 行，`ARCHS` 里覆盖 `DFlashDraftModel`/`DFlash2DraftModel`；fp8 drafter 的 fused context-KV 反量化、`R9K_DRAFT_W4`） |
+
+**缺的就三块**：(1) allowlist（`model_executor/models/config.py:951`）2 行，与我们 `mtp_allowlist` 同形；(2) `amd/model.py` 解码层在捕获层吐 HC 流均值——**不需要上游那套 4 元组改签名**：HC 均值可以从层的**入参** `hidden_states` 算（它就是 L−1 的输出，pre-mix、pre-PLE），包装器保持现有 3 元组返回，模型循环不动；(3) 内部 model 收集 aux 列表并返回 `(hidden_states, aux)`，且层集合可设置——**不需要继承 `EagleModelMixin`**：`isinstance(holder, EagleModelMixin)` 断言在协议的**默认** `set_aux_hidden_state_layers` 里，而我们本来就注册自己的 arch 类（`R9kQwen4ExpForConditionalGeneration`，`r9700_vllm/models/qwen4_exp.py:349`），在子类里覆盖该方法就干净绕开。实测 `amd.model.Qwen4ExpModel.__bases__ == (Module, TorchCompileWithNoGuardsWrapper)`：今天没有 mixin，所以**只补 allowlist 会在断言上死**——这就是 S2 dummy 启动预期看到的第一个新错。
+
+判定：**插件可承载**，约 120-180 行 + 测试，用的都是仓库里已有机制（`_qsa.install(self)` 这类实例安装器、PLE embedding 那类类替换）。
+
+**两个陷阱记在墙上**：
+- **捕获源是 drafter 专属的。** `#66787` 说 DFlash2 训练时吃的是 **HC 流均值**；PixelML 的 serving README 对它们的 DeepSpec DFlash 说反话——「learned HC contraction 绝不能被 raw HC-stream mean 取代」。混用会让接受率**静默**减半，正是 `#66787` 记录的旧 PP relay 失败模式（2.59/2.75 vs 1.92/2.04 accepted tokens）。
+- **aux 不免费**：每 token 每步多 5×2048×2 B = 20 KiB 输出（8,192-token batch 下 ~168 MB 瞬时），再加上 drafter 的 5,120 B/token KV 与 754 MiB bf16 权重，而且改变 CUDA graph 捕获内容。S2 必须重测 KV 池与 graph 池，别假设现在的 `2,899,840` token 还在。
+
+测试：`tests/test_dflash2_support.py` 新增 6 项（runner 开 aux、speculator 消费 aux、断言在默认方法里、amd 模型仍无捕获、+1 换算存在、**实测捕获层 = (20,24,28,32,36)**），全绿。S2 需要 drafter 权重（HF 754 MiB）和一个启动窗口——两件事都等用户点头再做。
+
 ## 凌晨的 GitHub 扫描：三件事改计划——#71659 **已合并**、NVFP4 QSA **写入 kernel 已合并（纯 Triton）**、以及 AMD 侧带 RDNA4 kernel 的 **Octave 3-4 bit KV**（2026-12-05）
 
 **1. `vllm#71659 [Model] Add Qwen4 MoE` MERGED（2026-12-04T17:23Z，+5,437/−836，95 文件）。** 原生 `qwen4_moe` 进 main，顺手把我们手工做的东西也带上了：`vllm/renderers/qwen4.py`(+169)、`vllm/parser/qwen4.py`、`reasoning/qwen4_engine_reasoning_parser.py`、`tool_parsers/qwen4_engine_tool_parser.py`、Rust tiktoken、`tests/models/qwen4_exp/test_qsa_amd.py`(+171)、`amd/ops/qsa.py`(+176/−12)。后续 `#71879`（原生 Python tokenizer、不用 `trust_remote_code`）在排队。**我们的 shim（arch 名缺口）和 G8 的 `--chat-template` 变通从今天起有了退役日期**——但**没有任何 release 包含它**（最新 release 仍是 0.34.0，2026-11-16），所以 pin 决定不变，但**理由变了**：不是「PR 未合并」而是「release 还没带」。已在 `notes/upstream-0.34-audit.md` 追加 Addendum：0.35 一发布就重新问一遍，那时 shim 与模板变通是**可删除**而不是必须维护，唯一成本仍是 ROCm-10 平台迁移。

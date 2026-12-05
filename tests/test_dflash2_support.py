@@ -94,6 +94,44 @@ try:
     ck("we already patch the spec-decode proposer surface for MTP (__r9k_patch__ = mtp_allowlist), so the "
        "drafter arm is the same kind of change we have made before",
        '__r9k_patch__ = "mtp_allowlist"' in mtp)
+    # ---- S1: what the wheel ALREADY carries, and how small the missing piece is ----
+    mr = src("v1/worker/gpu/model_runner.py")
+    ck("the V2 runner already turns aux outputs on for method=dflash",
+       '"eagle3",' in mr and '"dflash",' in mr and "use_aux_hidden_state_outputs = True" in mr,
+       "runner no longer switches aux on for dflash -- S1's verdict changes")
+    dsp = src("v1/worker/gpu/spec_decode/dflash/speculator.py")
+    ck("and the dflash speculator consumes them through combine_hidden_states(cat(aux))",
+       "combine_hidden_states(" in dsp and "aux_hidden_states" in dsp,
+       "the drafter's input path changed -- re-read S1 before writing the capture")
+    ck("the Eagle3 mixin assert lives in the protocol's default method (so our subclass can override it)",
+       "Model instance must inherit from EagleModelMixin" in src("model_executor/models/interfaces.py"),
+       "the assert moved: overriding set_aux_hidden_state_layers may no longer dodge it")
+    ck("amd/model.py still has no aux capture at all (upstream's is nvidia-only)",
+       "aux_hidden_state" not in src("models/qwen4_exp/amd/model.py"),
+       "AMD-side capture landed upstream -- drop the plugin port and use the wheel's own path")
+    e3 = src("v1/worker/gpu/spec_decode/eagle/eagle3_utils.py")
+    ck("aux layer ids come from the drafter pack with the +1 capture-after conversion",
+       "target_layer_ids" in e3 and "+ 1 for i in" in e3,
+       "the +1 conversion is gone: layer ids would be used literally and the drafter would be fed wrong states")
+
+    # measured, not inferred: what this wheel asks the target to capture for the RadixArk pack
+    cfg = os.path.expanduser("~/models/dflash2-cfg/config.json")
+    if os.path.exists(cfg):
+        try:
+            from types import SimpleNamespace
+            from transformers import AutoConfig
+            from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+                get_eagle3_aux_layers_from_config)
+            hc = AutoConfig.from_pretrained(os.path.dirname(cfg))
+            got = get_eagle3_aux_layers_from_config(
+                SimpleNamespace(draft_model_config=SimpleNamespace(hf_config=hc)))
+            ck("the pack's [19,23,27,31,35] become capture layers (20,24,28,32,36) in this wheel",
+               tuple(got) == (20, 24, 28, 32, 36), f"got {got!r} -- capture set changed")
+        except Exception as exc:                                    # noqa: BLE001
+            print(f"  --   aux.layer.ids probe skipped: {type(exc).__name__}: {exc}")
+    else:
+        print("  --   aux.layer.ids probe skipped: no ~/models/dflash2-cfg/config.json")
+
 except Exception as e:  # not just ImportError: torch can fail on a missing libmpi_cxx first
     print(f"  --   wheel guards skipped: vllm not importable here ({type(e).__name__}: {str(e)[:70]})")
 
