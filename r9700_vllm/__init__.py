@@ -70,6 +70,10 @@ def register() -> None:
         from .spec import dflash_allowlist
         if dflash_allowlist.patch():
             done.append("patch:dflash_allowlist")
+    if os.environ.get("R9K_FP8_MOE_TO_MXFP4", "0") == "1":
+        from .compat import fp8_moe_mxfp4
+        if fp8_moe_mxfp4.patch():
+            done.append("patch:fp8_moe_mxfp4")
     if not _disabled("qsa_kvfp8"):
         from .compat import qsa_kvfp8
         if qsa_kvfp8.patch():
