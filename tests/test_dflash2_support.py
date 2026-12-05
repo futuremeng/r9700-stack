@@ -94,6 +94,25 @@ try:
     ck("we already patch the spec-decode proposer surface for MTP (__r9k_patch__ = mtp_allowlist), so the "
        "drafter arm is the same kind of change we have made before",
        '__r9k_patch__ = "mtp_allowlist"' in mtp)
+    # ---- S1b: the plugin now carries the two missing halves; these are drift guards on OUR side too ----
+    al = open(os.path.join(ROOT, "r9700_vllm", "spec", "dflash_allowlist.py"), encoding="utf-8").read()
+    ck("the allowlist patch exists and marks itself", '__r9k_patch__ = "dflash_allowlist"' in al)
+    ck("it admits only dflash -- dspark stays out (its adaptive verification is incompatible with the GDN backends)",
+       '_ADMIT = ("dflash",)' in al)
+    init = open(os.path.join(ROOT, "r9700_vllm", "__init__.py"), encoding="utf-8").read()
+    ck('and it is registered ("patch:dflash_allowlist" shows up in the plugin summary)',
+       '"patch:dflash_allowlist"' in init)
+    gt = open(os.path.join(ROOT, "r9700_vllm", "compat", "gate.py"), encoding="utf-8").read()
+    ck("gate.py records the pin it was written against and the PRs that would retire it",
+       '"dflash_allowlist"' in gt and "#56295" in gt and "#66787" in gt)
+    tgt = open(os.path.join(ROOT, "r9700_vllm", "spec", "dflash_target.py"), encoding="utf-8").read()
+    ck("the AMD-side aux capture is a plugin module (upstream's is nvidia-only)",
+       "from ..utils.auxcapture import AuxCapture" in tgt and "layer entry" in tgt)
+    q4 = open(os.path.join(ROOT, "r9700_vllm", "models", "qwen4_exp.py"), encoding="utf-8").read()
+    ck("both R9k arch classes override set_aux_hidden_state_layers (the mixin dodge)",
+       q4.count("def set_aux_hidden_state_layers(") == 2,
+       "one of the two arch classes lost the override -- a dflash boot would die on the wheel's mixin assert")
+
     # ---- S1: what the wheel ALREADY carries, and how small the missing piece is ----
     mr = src("v1/worker/gpu/model_runner.py")
     ck("the V2 runner already turns aux outputs on for method=dflash",

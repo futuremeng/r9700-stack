@@ -760,13 +760,18 @@ fi
 # those 32 rows a step are exactly what is scarce. MTP=3 is the better choice for a single interactive stream:
 # MTP=3 bash serve/native.sh.
 MTP=${MTP:-2}
-# Gate G22 (notes/qwen4-35b-a3b.md), for whoever is tempted by these flags: the drafter that upstream receipts show actually
-# scaling on this architecture is DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, 395M bf16), and this wheel ships its loader
-# (`DFlash2DraftModel` -> `qwen3_dflash2`, Triton speculator, dispatched by the V2 runner we already use). Do not expect a flag to
-# work: `--speculative-config {"method":"dflash",...}` dies at config time with "Qwen4Exp speculative decoding supports only its
-# native MTP checkpoint and linear n-gram proposers" (model_executor/models/config.py:951), and behind that allowlist the target
-# must emit HyperConnection aux hidden states -- which upstream's fix (#66787) implements for `qwen4_exp/nvidia/model.py` only,
-# while we run `qwen4_exp/amd/model.py`. `tests/test_dflash2_support.py` pins all of this and fails when upstream lands.
+# Gate G22 (notes/qwen4-35b-a3b.md). The drafter upstream receipts show actually scaling on this architecture is
+# DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, 395M bf16, 5 GQA layers, block 8 = anchor + 7 proposals), and this wheel
+# ships its loader (`DFlash2DraftModel` -> `qwen3_dflash2`, Triton speculator, dispatched by the V2 runner we already
+# use). Stock refused it at config time -- "Qwen4Exp speculative decoding supports only its native MTP checkpoint and
+# linear n-gram proposers" (model_executor/models/config.py:951) -- and behind that allowlist the target has to emit the
+# HyperConnection aux hidden states the drafter was trained on, which upstream (#66787) implements in
+# `qwen4_exp/nvidia/model.py` only while we run `qwen4_exp/amd/model.py`. Since 2026-12-05 the plugin carries both
+# halves: `r9700_vllm/spec/dflash_allowlist.py` (admits the method; the CPU probe now clears config) and
+# `r9700_vllm/spec/dflash_target.py` (the AMD-side aux capture: the HC-stream mean at the layer entry, handed back in the
+# drafter pack's concat order). Nothing here has been BOOTED yet -- the first boot is G22 S2 -- and
+# `tests/test_dflash2_support.py` plus `tests/test_aux_capture.py` fail on purpose if upstream lands the same thing or
+# moves the wall.
 # MTP=0 (also accepted: off, none) means no drafter at all. vLLM rejects num_speculative_tokens=0, so until now
 # there was no way to ask for it -- and what it is worth switching off for is a correctness question, not a speed
 # one. Upstream carries open reports of MTP turning generation into a repetition loop on hybrid/PLE models:
@@ -776,6 +781,28 @@ MTP=${MTP:-2}
 # multimodal-input.md. Costs ~18% of aggregate decode at 32 streams; it is a diagnosis knob, not a default.
 case "${MTP,,}" in 0|off|none) MTP= ;; esac
 [ -n "$MTP" ] && ARGS+=(--speculative-config "{\"method\": \"mtp\", \"num_speculative_tokens\": $MTP${SPEC_EXTRA:+, $SPEC_EXTRA}}")
+# DFLASH=<dir> asks for the DFlash2 drafter instead of MTP (gate G22). DFLASH_N is the pack's block minus one: it ships
+# block_size 8 = 1 anchor + 7 proposals. PixelML's own measurement is that N=5 is the fastest even though N=7 accepts
+# more per step, so the default follows the pack and the cheaper arm is one flag away: DFLASH_N=5.
+DFLASH=${DFLASH:-}
+: ${DFLASH_N:=7}
+if [ -n "$DFLASH" ]; then
+  if [ -n "$MTP" ]; then
+    echo "REFUSE DFLASH=$DFLASH and MTP=$MTP: one drafter at a time -- drop the drafter with MTP=0." >&2
+    exit 2
+  fi
+  if [ ! -f "$DFLASH/config.json" ]; then
+    echo "REFUSE DFLASH=$DFLASH has no config.json; point it at a DFlash2 drafter directory:" >&2
+    echo "  DFLASH=\$HOME/models/Qwen4-35B-A3B-Dflash2 bash serve/native.sh" >&2
+    exit 2
+  fi
+  ARGS+=(--speculative-config "{\"method\": \"dflash\", \"model\": \"$DFLASH\", \"num_speculative_tokens\": $DFLASH_N${SPEC_EXTRA:+, $SPEC_EXTRA}}")
+  if [ "${EAGER:-0}" != 1 ]; then
+    echo "NOTE  DFLASH with graphs on: the aux capture appends to a Python dict inside the compiled region, which" >&2
+    echo "      dynamo may graph-break or reorder. Run the first arm EAGER=1 (gate G22 S1/S2); a graphs arm is a" >&2
+    echo "      measurement, not an assumption -- re-check the KV pool and graph pool against production's 2,899,840." >&2
+  fi
+fi
 [ -n "${ATTN:-}" ] && ARGS+=(--attention-backend "$ATTN")
 CC=()
 : ${CGSIZES:=1,2,4,8,16,24,32,40,48,64,96,128,192,256}   # graphs for prefill chunks <= 256 (serve/flashnext.sh)

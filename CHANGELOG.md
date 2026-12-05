@@ -1,5 +1,22 @@
 # Changelog
 
+## G22 的 S1b：**补丁写完了**（不需要停机）——allowlist 拆掉、AMD 侧 aux 捕获写出来，CPU 探针现在**越过 config 层**
+
+接上一条的判定（三块拼图），当天把两块代码写完并测了。生产没动，没有窗口。
+
+**新代码**：
+- `r9700_vllm/utils/auxcapture.py`——故意**不依赖 vLLM**，因为这个特性的风险不在 monkeypatch，而在「喂给 drafter 的是哪块张量、按什么顺序交回去」。`hc_stream_mean` 与上游表达式逐字一致；`AuxCapture` **保留 drafter 包自己的拼接顺序**（它的 `fc` 是按自己顺序训练的 `fc(cat(aux))`，不是引擎层序），拒绝越界/重复 id，并在某步捕获数量与请求不符时**抛错**——这就是「轮子把层循环挪了」的漂移探测器。
+- `r9700_vllm/spec/dflash_target.py`——**AMD 侧**捕获（上游 #66787 只有 nvidia 那份）。包每层 `forward`，取**入参** `hidden_states` 的流均值（它就是 L−1 的输出，pre-mix、pre-PLE），因此轮子的 3 元组层契约和模型循环**一行都不动**；把内部 model 的 forward 包成 runner 断言的 `(hidden_states, [aux...])`；**PP>1 直接拒绝**，不假装带 relay。
+- `r9700_vllm/spec/dflash_allowlist.py`——为本族 admit `method=dflash`（`dspark` 仍拒绝：它的自适应验证与 GDN 后端不兼容）。只有在 **AST 证明**那句拒绝是 `verify_and_update_config` 的最后一条语句时才吞掉；若将来 pin 在其后追加校验，补丁**改为重抛**而不是跳过校验。对我们这个轮子的真实源码做了该判定并钉成测试。
+- 两个 R9k arch 类都覆盖 `set_aux_hidden_state_layers`（绕开 `EagleModelMixin` 断言）与 `get_eagle3_default_aux_hidden_state_layers`（**抛错**：drafter 吃猜出来的默认层是静默半接受率 bug，所以包必须自带 `dflash_config.target_layer_ids`）。
+- `serve/native.sh`：新增 `DFLASH=<dir>`（`DFLASH_N` 默认 7 = 包 block 8 减一），`DFLASH`+`MTP` 同时请求拒绝、目录无 `config.json` 在拿卡**之前**拒绝、graphs 开着时给出警告。
+
+**实测（CPU，插件已加载，dummy/TP1/eager）**：过去死在 allowlist 的 config 探针现在**通过**——`Resolved architecture: DFlash2DraftModel`、draft max-model-len 1048576→8192、日志 `r9700: Qwen4Exp spec-method allowlist admits method=dflash`，并且调度器自己警告 `max_num_scheduled_tokens is set to 2048 based on the speculative decoding settings`（这条警告本身就是杠杆：chunked-prefill 批量 2048 配每序列 8 个 draft 槽很紧，而且它自己说了）。
+
+**仍未验证（只有启动能说）**：`install()` 在真实 arch 类上是否跑到；本族的 PLE/GDN 状态路径能否扛住 7-token draft 块（上游 Qwen4Exp RecoverSSM `#58863` 仍 open）；drafter 754 MiB 在 TP4 下是否干净加载；池/graph 池代价；以及唯一要紧的数字——**每验证步接受 token 数**与漂移闸门。S2 现在是一个开关：`CTX=256k MTP=0 EAGER=1 DFLASH=$HOME/models/Qwen4-35B-A3B-Dflash2 EXTRA='--load-format dummy' bash serve/native.sh`（需要 HF 下载 754 MiB，两件事都等用户点头）。
+
+**测试**：新增 `tests/test_dflash2_support` 之外另加 `tests/test_aux_capture.py`（均值表达式、拼接顺序、layer 0 语义、每条失败路径、AST fail-closed 规则含对真实轮子源码的判定），`test_dflash2_support.py` 再加 6 项盯我们自己这一半。全部 PASS；`test_qwen4moe_shim` 另钉 `DFLASH` 臂的启动形状（默认行仍不带任何 drafter）。
+
 ## G22 的 S1 做完了（纯 CPU，**没有消耗停机**）：DFlash2 的墙比我们以为的低——插件能承载，缺的只有三块
 
 读完 `#66787` 的**真实 hunk** 并对着安装轮子探针，结论从「要写一堆模型侧代码」变成「三块拼图」。（notes 里 G22 节的「S1 done」。）

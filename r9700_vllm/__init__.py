@@ -64,6 +64,12 @@ def register() -> None:
         from .spec import mtp_rocm
         if mtp_rocm.patch():
             done.append("patch:mtp_allowlist")
+    if not _disabled("dflash"):
+        # gate G22: let a Qwen4Exp boot ask for method=dflash at all (stock refuses it at config time). Paired with
+        # spec/dflash_target.py, which is the AMD-side aux capture the refusal was really protecting.
+        from .spec import dflash_allowlist
+        if dflash_allowlist.patch():
+            done.append("patch:dflash_allowlist")
     if not _disabled("qsa_kvfp8"):
         from .compat import qsa_kvfp8
         if qsa_kvfp8.patch():

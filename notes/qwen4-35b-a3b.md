@@ -879,6 +879,46 @@ Two traps to keep in front of us:
 S2 needs the drafter weights (754 MiB from HF, `RadixArk/Qwen4-35B-A3B-Dflash2`) and a boot window. Say the word for
 both before either happens.
 
+**S1b built the same day (no window): the plugin now carries both halves, and the CPU probe clears config.**
+
+- `r9700_vllm/utils/auxcapture.py` -- vLLM-free on purpose, because the risk in this feature is not the monkeypatch, it
+  is *which tensor* the drafter was trained on and *in what order* they are handed back. `hc_stream_mean` is upstream's
+  expression verbatim; `AuxCapture` keeps the pack's concat order (the drafter's `fc` was trained as `fc(cat(aux))` in
+  **its** order, not engine order), refuses out-of-range/duplicate ids, and raises if a step captures fewer or more
+  states than asked -- the drift detector for a wheel whose layer loop moved.
+- `r9700_vllm/spec/dflash_target.py` -- the AMD-side capture. Wraps each decoder layer's `forward` and takes the mean of
+  the **incoming** `hidden_states` (that is layer L-1's output, pre-mix, pre-PLE), so the wheel's 3-tuple layer contract
+  and its model loop stay untouched; wraps the inner model's forward into the `(hidden_states, [aux...])` tuple the
+  runner asserts; refuses PP>1 rather than pretending to carry the relay.
+- `r9700_vllm/spec/dflash_allowlist.py` -- admits `method=dflash` for Qwen4Exp (dspark stays out: its adaptive
+  verification is incompatible with the GDN backends). It swallows stock's refusal **only** when an AST check proves
+  that refusal is the last statement of `verify_and_update_config`; if a pin adds validation after it, the patch
+  re-raises instead of skipping checks. Pinned against this wheel's actual source.
+- Overridden on both R9k arch classes: `set_aux_hidden_state_layers` (dodges the `EagleModelMixin` assert) and
+  `get_eagle3_default_aux_hidden_state_layers` (raises -- a drafter fed guessed default layers is a silent
+  half-acceptance bug, so the pack must ship `dflash_config.target_layer_ids`).
+- `serve/native.sh`: `DFLASH=<dir>` (`DFLASH_N`, default 7 = the pack's block minus one), refusing `DFLASH`+`MTP`
+  together and a dir without `config.json` before the cards are taken, and warning when graphs are on.
+
+Measured on CPU with the plugin loaded (`load_format=dummy`, TP=1, eager): the config probe that used to die at the
+allowlist now **passes** -- `Resolved architecture: DFlash2DraftModel`, draft max-model-len overridden 1048576 -> 8192,
+`r9700: Qwen4Exp spec-method allowlist admits method=dflash`, and the scheduler warns
+`max_num_scheduled_tokens is set to 2048 based on the speculative decoding settings` (that warning is itself a lever:
+chunked-prefill batch 2048 with 8 draft slots per sequence is tight, and it says so).
+
+What is still unverified, and only a boot can say: that `install()` runs on the real arch classes, that the PLE/GDN
+state paths survive a 7-token draft block on this family (upstream's Qwen4Exp RecoverSSM, #58863, is still open), that
+the drafter's 754 MiB loads cleanly over TP4, what the pool/graph pool cost is, and -- the only numbers that matter --
+accepted tokens per verify step and the drift gates. S2 is now one flag:
+
+```bash
+MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k MTP=0 EAGER=1 DFLASH=$HOME/models/Qwen4-35B-A3B-Dflash2 \
+  EXTRA='--load-format dummy' bash serve/native.sh
+```
+
+Tests: `tests/test_aux_capture.py` (new: the mean, the order, the layer-0 case, every failure path, the AST fail-closed
+rule including against the wheel's real source) and 6 new checks in `tests/test_dflash2_support.py` for our own half.
+
 ## G19 closed -- and it cost us a correction: this family's GDN recurrent state is **already float32**, so `MAMBA_SSM=float32` was a no-op (2026-12-04, stop 16:01:40 -> answering 16:31:05 = 29.4 min, three boots)
 
 The premise we had recorded was wrong. It came from reading the generic calculator during the 0.34 audit

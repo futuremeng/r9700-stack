@@ -286,6 +286,24 @@ with tmpdir() as t:
     ck("gate G19: the GDN recurrent-state dtype is one flag away, and the default line stays untouched",
        "--mamba-ssm-cache-dtype float32" in dry_launch(dst, MAMBA_SSM="float32")
        and "--mamba-ssm-cache-dtype" not in dry_launch(dst))
+    # gate G22: the DFlash2 drafter arm. The plugin now carries both halves (allowlist + AMD-side aux capture), so the
+    # launcher can ask for it -- but no boot has run it, so what is pinned here is the SHAPE of the request, not a result.
+    ddir = t / "dflash2"
+    ddir.mkdir()
+    (ddir / "config.json").write_text('{"architectures": ["DFlash2DraftModel"]}')
+    dline = dry_launch(dst, DFLASH=str(ddir), EAGER="1")
+    ck("DFLASH=<dir> asks for method=dflash at the drafter's own block size (8 = anchor + 7 proposals)",
+       '"method": "dflash"' in dline and '"num_speculative_tokens": 7' in dline and str(ddir) in dline,
+       dline[-200:] if dline else "no launch line")
+    ck("DFLASH_N=5 is the cheaper arm PixelML measured fastest (more accepted per step is not the same as faster)",
+       '"num_speculative_tokens": 5' in dry_launch(dst, DFLASH=str(ddir), DFLASH_N="5", EAGER="1"))
+    ck("a default boot still carries no drafter of any kind", "dflash" not in dry_launch(dst))
+    ck("DFLASH and MTP together is refused rather than last-one-wins",
+       "REFUSE" in dry_launch_all(dst, DFLASH=str(ddir), MTP="1"))
+    ck("DFLASH at a directory with no config.json is refused before the cards are taken",
+       "REFUSE" in dry_launch_all(dst, DFLASH=str(t / "nothing-here")))
+    ck("DFLASH with graphs on says the first arm should be eager (the aux capture is Python state inside the compiled region)",
+       "EAGER=1" in dry_launch_all(dst, DFLASH=str(ddir)))
     ck("AITER=1 says out loud that it turned the wheel's gfx12 AITER paths on (we had wrongly logged aiter as absent)",
        "VLLM_ROCM_USE_AITER=1" in dry_launch_all(dst, AITER="1")
        and "VLLM_ROCM_USE_AITER=1" not in dry_launch_all(dst))

@@ -14,6 +14,9 @@ logger = init_logger("vllm." + __name__)
 TESTED = {
     # patch name: (vLLM commits tested, upstream issue/PR that would retire it)
     "mtp_allowlist": (("dee37d891", "e97573215", "8cbd5d030", "fe4df3df0", "e4a5b5537", "0.33.0"), "vllm-project/vllm#55292 (closed unmerged 2026-10)"),
+    # Qwen4Exp's spec-method allowlist refuses method=dflash (spec/dflash_allowlist.py). Written against the pin S0/S1
+    # were measured on; it has NOT been booted yet -- the first dflash boot is gate G22 S2, which is the gate.
+    "dflash_allowlist": (("0.32.0",), "vllm-project/vllm#56295 (allow dflash/dspark) + #66787 (Qwen4Exp aux capture)"),
     # the modular MoE kernel copies its workspace into the layer output on ROCm unless aiter is on (moe/fold.py)
     "moe_output_alias": (("e97573215",), "vllm: FusedMoEKernelModularImpl._fused_experts output alias on ROCm"),
     # the runner adds the shared expert after the experts return; ours folds it into the top-k sum (moe/fold.py)

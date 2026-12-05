@@ -48,6 +48,7 @@ from ..moe import shared as _shared
 from ..moe import route as _route
 from ..moe import fold as _fold
 from ..comm import pipe as _pipe
+from ..spec import dflash_target as _dflash_target
 from ..compat import memsnap as _memsnap
 
 logger = init_logger("vllm." + __name__)
@@ -364,6 +365,15 @@ class R9kQwen4ExpForConditionalGeneration(Qwen4ExpForConditionalGeneration):
         from .gdn import onepage_specs_from_config
         return onepage_specs_from_config(Qwen4ExpForConditionalGeneration, vllm_config)
 
+    # DFlash2 drafter (gate G22): the wheel's default set_aux_hidden_state_layers asserts the inner model inherits
+    # EagleModelMixin -- which this wheel's AMD Qwen4ExpModel does not, and upstream's aux capture (#66787) only
+    # exists in the nvidia model. Overriding it here is how the plugin carries the AMD-side capture (spec/dflash_target.py).
+    def set_aux_hidden_state_layers(self, layers):
+        _dflash_target.set_aux_layers(self, layers)
+
+    def get_eagle3_default_aux_hidden_state_layers(self):
+        return _dflash_target.default_aux_layers(self)
+
 
     def __init__(self, *, vllm_config, prefix: str = "model") -> None:
         with construction_scope():
@@ -378,6 +388,7 @@ class R9kQwen4ExpForConditionalGeneration(Qwen4ExpForConditionalGeneration):
         _fold.install(self)
         _pipe.install(self)
         _memsnap.install(self)
+        _dflash_target.install(self, vllm_config)      # gate G22: inert unless the boot drafts with method=dflash
 
     def load_weights(self, weights):
         loaded = _load_target(self, super().load_weights, weights)
@@ -410,6 +421,13 @@ class R9kQwen4ExpForCausalLM(Qwen4ExpForCausalLM):
         from .gdn import onepage_specs_from_config
         return onepage_specs_from_config(Qwen4ExpForCausalLM, vllm_config)
 
+    # DFlash2 drafter (gate G22) -- see the same pair on R9kQwen4ExpForConditionalGeneration
+    def set_aux_hidden_state_layers(self, layers):
+        _dflash_target.set_aux_layers(self, layers)
+
+    def get_eagle3_default_aux_hidden_state_layers(self):
+        return _dflash_target.default_aux_layers(self)
+
 
     def __init__(self, *, vllm_config, prefix: str = "") -> None:
         with construction_scope():
@@ -424,6 +442,7 @@ class R9kQwen4ExpForCausalLM(Qwen4ExpForCausalLM):
         _fold.install(self)
         _pipe.install(self)
         _memsnap.install(self)
+        _dflash_target.install(self, vllm_config)      # gate G22: inert unless the boot drafts with method=dflash
 
     def load_weights(self, weights):
         loaded = _load_target(self, super().load_weights, weights)
