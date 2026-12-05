@@ -45,7 +45,7 @@ re-draw cannot drift from them — including which box each bar was measured on.
 it lands at 14 px; the tag's own hand-drawn <code>docs/r9700-stack-v0.4.3.svg</code> carries the same claims at
 11 px on a 1200-unit canvas, which measures out at 9.0 px in that column — clicked-to-read, so the generated page
 is what this README carries. The picture links to <code>docs/r9700-stack-page.png</code>, the same drawing at
-2000 × 3912, for zooming. Every bar names its machine: <code>210 W gate</code> is **upstream's** gate box (210 W a
+2000 × 4228, for zooming. Every bar names its machine: <code>210 W gate</code> is **upstream's** gate box (210 W a
 card, -42 mV, 32k), kept here as the comparison column; <code>210 W gate, -500 MHz</code> is that box's
 **eight-card** runs, which sit at the clock offset its 120 V feed forces on top of the cap; <code>the native box,
 uncapped</code> is this box's four R9700 at ~299 W a card in practice — our measurements, and the ones the tables

@@ -46,6 +46,12 @@ BADGES = [("stock vLLM 0.33 / 0.32", 1), ("stock ROCm 10", 1), ("no fork", 0),
 
 # model, the one line under it, what it brings, how many cards, and the note under the card count
 MODELS = [
+    ("Qwen4-35B-A3B-FP8", "MoE, 256 experts, GDN+QSA hybrid", [
+        "fp8-block in, MXFP4 experts at load",
+        "MTP=1 speculative decoding",
+        "30 GDN + 10 QSA layers, 256k ctx",
+        "+17% aggregate from expert conversion"], 4,
+     "current production since 2026-12-04"),
     ("Nemotron-3.5-Super-VL", "120B MoE, 512 experts, vision", [
         "NVFP4 modelopt_mixed in, MXFP4 at load",
         "40 Mamba-2 + 40 MoE + 8 attention",
@@ -85,6 +91,8 @@ GATE, UNCAP = "210 W gate", "the native box, uncapped"        # upstream's gate 
 GATE8 = "210 W gate, -500 MHz"
 BARMAX, BARLEN = 250.0, 300
 BARS = [
+    ("Qwen4-35B-A3B-FP8", "TP4", 191,
+     "MTP=1 + MXFP4 experts; 9.2 ms ITL", UNCAP),
     ("Nemotron-3.5-Super-VL", "TP4", 94,
      "94-112 across launches; stock: 27 eager, 73 graphs", UNCAP),
     ("Qwen3.8-Flash-Next", "TP4", 186.7, "14.3 ms a step; upstream's gate: 221-225", UNCAP),
@@ -96,6 +104,8 @@ BARS = [
 # the column beside the bars: what the same four cards do in aggregate, and what the context costs.
 # One gate label for the whole column, in its header -- every row in it is the uncapped native box.
 FACTS = [
+    ("1,502 tok/s", "Qwen4-35B-A3B @16 aggregate (MXFP4 experts + MTP=1); baseline Triton fp8: 1,280 (+17.3%)"),
+    ("191 tok/s", "Qwen4-35B-A3B single-stream decode; MoE is 28% of ITL, launch-bound not BW-bound"),
     ("712-752 tok/s", "Super VL launch: aggregate decode, 16 in flight, 300-token waves (440-460 at 8 streams; "
      "262-272 on vLLM's own MoE emulation)"),
     ("600,068 tokens", "the longest prompt read cold on that launch with the needle found - 713 s to the first "
