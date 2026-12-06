@@ -405,3 +405,46 @@ Candidates were GGUF-only or full-bf16 except two FP8/NVFP4 packs. Chose
 ### State
 - Production now serves the abliterated pack (native.env MODEL= line carries the provenance comment).
 - Rollback: `MODEL=/home/jiulu/models/Qwen4-35B-A3B-FP8-shim` + restart. Both packs stay on disk (~114G total).
+
+---
+
+## 2026-12-05 (night): Basalt gfx1201 cross-review — CTA-stride channel-camping audit of kernels/
+
+Basalt (losingle/basalt fork, docs/rocm-gfx1201.md) reports a GDDR6 channel-camping cliff on RDNA4:
+`attn_wmma units=64` gave consecutive CTAs an exact 2.000 MiB stride over a LINEAR KV layout; at 512K the
+KV-scan slope collapsed. Fix: odd-units alignment -> flat 1,214-1,229 GB/s (≈95% of the 1,288.2 GB/s
+dual-card pin roofline at measured mclk) across 64K-960K. Their per-card roofline (644 GB/s) matches our
+own calibrated effective-BW ceiling (571-640 GB/s) — same hardware, same physics.
+
+**Audit question: do any of OUR kernels carry the same signature (consecutive CTAs at exact power-of-2
+stride over a linear span)?** Kernel-by-kernel:
+
+| kernel | access pattern | verdict |
+|---|---|---|
+| `r9k_qsa_score_kernel` | every CTA in a column split reads the SAME K columns (broadcast); blockIdx.y splits columns into contiguous 16 KiB steps | immune — one memory stream, L2 absorbs |
+| `sparse_mla_kernel` | gather through top-k `indices[]` into the paged pool; addresses data-dependent and scattered | immune — no fixed stride exists |
+| `r9k_attn_prefill_kernel` | page-table gather (`bt[0]*kv_stride0`) + tiles broadcast over shared KV blocks | immune |
+| `r9k_ple_gather_int6_kernel` | random row gather from a 38.7 GiB HOST-pinned table, latency-bound by design | N/A (host side) |
+| GDN / AR kernels | fixed-size recurrent state / small messages | N/A |
+| dense fp8 GEMM (`r9k_gemm_fp8.hip`) | power-of-2 tile slabs but each CTA reads its slab CONTIGUOUSLY; measured efficiency is shape-consistent, and M=1 slower than M=2 proves overhead-bound | not camping |
+
+**The one place our layout carries Basalt's signature**: MoE expert weights. Production TP4 layout gives
+per-expert strides of exactly 256 KiB (w13) / 128 KiB (w2), and the router gate is exactly 1 MiB — all
+powers of two. But unlike Basalt's KV scan these reads are CONTEXT-INDEPENDENT: any aliasing would be a
+constant efficiency loss, not a length-dependent cliff. The measured routed-expert cost (41.2 µs/layer ≈
+3 MiB → ~76 GB/s) is already attributed to launch/occupancy bounds (the M=1-slower-than-M=2 inversion),
+and production runs vLLM's MARLIN kernel, whose packing we cannot re-stride without forking it. Padding
+expert strides to odd multiples is NOT justified by current evidence.
+
+**Empirical cross-check already in hand**: the depth curve (50K→250K end-to-end, 101→110 tok/s) is flat —
+no cliff inside the production window. Basalt's pre-fix cliff sat at 512K, beyond it.
+
+**Standing prerequisite if CTX=1m is ever enabled**: run a qsa_score KV-scan bandwidth probe at 512K/960K
+before trusting long-context decode on this stack. Our paged/gather layout makes the mechanism unlikely to
+transfer, but the probe is cheap and Basalt measured their cliff exactly there.
+
+**Not transferable**: their DFlash 2 works because Basalt owns the whole draft path in a custom engine —
+the vLLM-pin blockers (allowlist, HyperConnection aux capture, G22's 1.21 accepted/step) are untouched by
+anything in this repo. Their splits=16 CU-saturation direction agrees with our QSA nsplit=4 rejection:
+RDNA4 small-batch attention wants MORE CTAs, not fewer. Their TP2 PCIe-P2P AllReduce (6.0 µs @ 9 KiB)
+cross-validates our r9k one-shot calibration (~7-8 µs @ 8 KB).
