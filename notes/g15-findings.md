@@ -468,3 +468,58 @@ NSEQ x 4 = 64 rows vs 32 at k=2, past the graph-capture sweet spot for this shap
 
 Production runs MTP=2 (native.env carries the sweep as provenance). Single-stream crossed the 200 tok/s
 threshold that opened this gate; the @16 cost (-2..-3%) is the stated trade. Rollback: MTP=1 + restart.
+
+## G15 (cont.): the "unaccounted ~4 ms" is GPU glue-kernel dispatch, not CPU overhead (2026-12-05)
+
+Question: measured kernels sum to ~5.1 ms of a 9.2-10.2 ms step. Where is the rest? Five probes, all
+negative results first -- each closes a plausible suspect:
+
+1. **Segment-boundary CPU dispatch: NOT it.** `bench/g15_segment_overhead.py`: one captured segment's
+   GPU work is 3.99 us; bare `graph.replay()` floors at 6.09 us; +staging copy_ 10.26 us. With ~40-60
+   piecewise segments that is 0.24-0.62 ms total. Splitting-op count confirmed from the serve log
+   (gdn_core, qsa_with_output, unified_kv_cache_update, ...).
+2. **MTP draft cost: NOT it.** k=0 probe boot (`speculative_config=None`): 104.1/104.7 tok/s ->
+   t(0)=9.58 ms. Derived from the k-sweep: t(1)~9.39, t(2)=10.21. The first draft pass is free within
+   boot noise; only k=2 adds ~0.8 ms. Draft explains <=1.2 ms of the gap. (The MTP layer is a full
+   replica: 256 experts top-8 + shared expert + QSA indexer + HC mixers, shares lm_head.)
+3. **CPU-side engine serialization: NOT it.** `--async-scheduling` is already ON for this deployment
+   (mtp in the spec-decode allowlist does not disable it; no "async scheduling disabled" warning in
+   either log), and gpu_busy_percent during sustained decode reads **98% mean on all 4 cards**
+   (/sys/class/drm/card*/device/gpu_busy_percent, 1 Hz x 25 s under a generate loop). The GPU
+   timeline is essentially full -- there is no ~4 ms of idle waiting for CPU.
+4. **Observability dead ends (for the record):** /metrics exposes only iteration_tokens_total and
+   request_decode_time_seconds; enable_logging_iteration_details logs total elapsed only;
+   cudagraph_metrics records padding/mode only. None decomposes a step.
+
+So the gap is real GPU work that no microbenchmark covered: **hundreds of small glue kernels, each
+paying the graph-node dispatch floor**. Measured fresh today (`bench/g15_node_scaling.py`, event-timed
+median per replay): slope **2.1-2.4 us/node, stable from 50 to 800 nodes** (matches the earlier
+2.37 us calibration and notes/decode-nodes.md's 2.9-3.1 us).
+
+Where the glue is -- counted from source, not guessed:
+- **HyperConnection (the big one).** Qwen4 runs `vllm/models/qwen4_exp/amd/hyperconnection.py`
+  GatedResidual: TWO modules per layer (attn_hc + mlp_hc), each combine_and_mix() is a 5-op chain
+  (hc_combine_norm + down_block_inject GEMM + hc_silu + up GEMM + hc_gate_mix) -> ~10 launches/layer
+  x 40 layers = **~400 HC nodes/step**. Our r9700_vllm/hc.py fused kernels DO bind these op names but
+  deliberately fall back to stock Triton below R9K_HC_MIN_ROWS=256 / _GATE=1024 rows -- decode (1-3
+  rows, verify batch <=64) is always on the stock path at ~3.4 us/launch. HC alone: **~0.9-1.4 ms**.
+- Router gate GEMM + top-8 per layer (~3 nodes x 40), norms/rope glue, QSA indexer prep (qk_proj +
+  2 layernorms + score + top-k per QSA layer): a few hundred more nodes -> **~1-2 ms**.
+- Segment boundaries: 0.24-0.62 ms (probe 1). Sampler/output processing: remainder.
+
+Revised budget (k=0, 9.58 ms): measured big kernels ~5.1 + glue dispatch/work ~2.5-3.5 + boundaries
+~0.4 ≈ closes. The step is GPU-bound on **node count**, not bandwidth or CPU.
+
+**Attack vector, ranked:**
+1. **Fuse the HC combine_and_mix chain into one kernel at decode widths** (M<=64 rows): 5 ops -> 1,
+   ~400 -> ~80 nodes, saves ~0.7-0.9 ms (~8% of step). Per-op replacement is NOT the win -- our
+   existing r9k_hc kernels are 0.5-2 us SLOWER per op at decode widths (LDS reduction per workgroup);
+   the win is collapsing the chain (the two skinny GEMMs are matvec-shaped at M<=3 and fuse with the
+   elementwise ops). This is exactly Basalt's pattern (fused conv_gemm_pack, ctrl_all_wmma, 78-node
+   draft graph) -- fewer nodes, not faster nodes.
+2. Router fusion (gate GEMM + top-k in one launch, Radiance-style): ~0.1-0.2 ms.
+3. `enable_qk_norm_rope_fusion` / `fuse_qk_norm_rope_kvcache` compile passes are OFF -- cheap to test,
+   applicability to Qwen4's custom ops unverified.
+
+Corollary: "reduce graph SEGMENT count" (cross-module fusion of piecewise splits) is demoted -- probe 1
+measured the boundary cost at <=0.6 ms. The lever is kernels-per-segment, not segments.
