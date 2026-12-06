@@ -1629,3 +1629,41 @@ RadixArk/Qwen4-35B-A3B-Dflash2 (~790 MB) is a PUBLIC DFlash2 drafter for this ch
 reopened on vLLM (aux-capture correctness + KV-pool cost were the blockers, not drafter quality), that is the
 weights to reach for. Their 66 tok/s decode figure is one 16 GB card WITH paging; our production is 203-205
 tok/s single-stream on 4x R9700 fully resident -- different resource envelope, no comparison intended.
+
+### Phase-aware sampling A/B on our stack: MEASURED, REJECTED (2026-12-06)
+
+bench/phase_temp_ab.py -- AIME 2024 (N=30, integer answers), three arms on identical client-rendered
+prompts (checkpoint's chat_template.jinja via completions API, so the two-pass arm is a token-exact
+continuation landing on the prefix cache; per-problem seed for pairing). Arms: flat T=1.0/top_p 0.95/
+top_k 20 (= the checkpoint generation_config = what production serves clients that pass no temperature),
+flat T=0.7, and phase = two-pass 0.9 (stop at think-end) -> 0.6 continuation, budgets split 12288/4096
+so every arm's total cap is 16384. Two independent runs (engine non-determinism under concurrency+MTP
+means same-seed generations still differ run to run -- the stall sets move):
+
+| run | flat1.0 | flat0.7 | phase 0.9/0.6 |
+|-----|--------:|--------:|--------------:|
+| 1   | 26/30   | 25/30   | 23/30         |
+| 2   | **28/30** | 26/30 | 26/30 (acc-on-answered 88%) |
+
+The mechanistically stable finding is not the totals but the ERROR TYPE: **flat T=1.0 produced ZERO
+confidently-wrong answers in either run -- every loss was a cap stall** (run2: wrong={63,81}, both
+stalled). The phase arm produced 2-3 genuine answer errors per run (#71/#89 in run1; #62/#64/#89 in
+run2, all clean \boxed extractions, finish=stop): T=0.9 thinking sometimes derails the chain on this
+checkpoint and the cool 0.6 continuation just makes the wrong answer look clean. SmallTide's stall-escape
+benefit did not transfer: pass1 stalls (5) ~= flat arms' stalls (4-5), and their GPQA@16K regime had more
+stalls to rescue than our AIME@16K does.
+
+Secondary findings worth keeping: (a) the prefix-cache continuation machinery itself works beautifully --
+pass2 warm wall avg 5.8 s, and it RESCUED 4 of phase's own 5 thinking-stalled problems in run 2 (continuing
+from truncated thinking + the appended tag still reached correct answers); if a phase-aware recipe ever pays
+off elsewhere, the plumbing is proven and cheap. (b) Run 2's flat T=1.0 at 93.3% equals SmallTide's best
+published AIME number (93.33%, their phase-aware arm) -- our production default already matches it with no
+temperature trickery. (c) Scorer bug found and fixed en route: run 1 extracted by pattern PRIORITY and read
+a mid-reasoning hypothesis ("answer is 252") over the final \boxed{204}; extract_answer is now POSITION-based
+(last match in text wins). Do not reintroduce priority ordering.
+
+Decision: **no gateway two-pass plumbing, no engine patch, production sampling defaults unchanged.** The
+binding constraint at a 16K cap is stalls, and the lever for those is budget (max_tokens), not temperature
+phase -- consistent with SmallTide's own GPQA arm jumping 80.3%->87.9% when only the cap moved 16K->65K.
+Clients that want fewer truncated long-thinking answers should ask for a larger max_tokens (our
+--override-generation-config already permits up to 65536).
