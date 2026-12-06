@@ -448,3 +448,23 @@ the vLLM-pin blockers (allowlist, HyperConnection aux capture, G22's 1.21 accept
 anything in this repo. Their splits=16 CU-saturation direction agrees with our QSA nsplit=4 rejection:
 RDNA4 small-batch attention wants MORE CTAs, not fewer. Their TP2 PCIe-P2P AllReduce (6.0 µs @ 9 KiB)
 cross-validates our r9k one-shot calibration (~7-8 µs @ 8 KB).
+
+### MTP k-sweep on Qwen4-35B-A3B (2026-12-05, after the Basalt cross-review)
+
+k>1 had never been tested on this checkpoint (G11 compared k=0 vs 1; G22 was DFlash2). The Flash-Next
+family's "MTP=4 is the knee" (serve/native.sh:71) did NOT transfer -- measured same-day, abliterated pack,
+TP4 + graphs + MXFP4 experts, single-stream x2 then @16:
+
+| k | tok/step | pos0 | pos1 | pos2 | single-stream | @16 agg | verdict |
+|--:|---------:|-----:|-----:|-----:|--------------:|--------:|---------|
+| 1 | 1.74 | 73.8% | -- | -- | 185 | 1415-1434 | baseline |
+| **2** | **2.09** | 73.9% | 35.1% | -- | **203-205 (+10%)** | 1385 (-2..-3%) | **ADOPTED (knee)** |
+| 3 | 1.04 | 67.6% | 28.4% | 8.2% | 184-187 (flat) | 1137 (**-20%**) | rejected |
+
+Why k=3 loses: the single MTP layer's recursive drafts decay fast (marginal acceptance pos1->pos2 = 29%),
+so pos2 is nearly pure waste, while draft cost grows linearly in k and verify width grows with it --
+~+1 ms/step. At c=16 that overhead is paid by every stream: -20% aggregate. The decode batch at k=3 is
+NSEQ x 4 = 64 rows vs 32 at k=2, past the graph-capture sweet spot for this shape.
+
+Production runs MTP=2 (native.env carries the sweep as provenance). Single-stream crossed the 200 tok/s
+threshold that opened this gate; the @16 cost (-2..-3%) is the stated trade. Rollback: MTP=1 + restart.
