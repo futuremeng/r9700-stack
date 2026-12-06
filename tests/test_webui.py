@@ -2743,9 +2743,29 @@ def _cfg_of(cmd):
 
 
 def _meta_of(cmd):
-    """The same trick on the recipe side: the fixture's prefix_cache belongs to the hand-written _PROD_CMD above,
-    and a real launcher line that agrees with the engine on the cache must not be reported for disagreeing on it."""
-    return {**_META, "prefix_cache": "0" if "--no-enable-prefix-caching" in cmd else "1"}
+    """The same trick on the recipe side: every knob the fixture shares with a REAL launcher line is re-derived
+    from that line, so the only thing left to differ in a compare() of one is the knob under test. The fixture's
+    values belong to the hand-written _PROD_CMD above -- nseq 32 / mtp 2 was this box's shape when they were
+    written, and the day NSEQ went to 16 and MTP to 1 the hardcoded copy made every real-line compare report two
+    deviations no operator could act on (the ck below failed for exactly that reason, on knobs it never meant to
+    touch). A flag the line does not carry keeps the fixture's value: those cks test absence-vs-recorded states."""
+    args, _ = rc.parse_args(cmd)
+    m = dict(_META)
+    m["prefix_cache"] = "0" if "--no-enable-prefix-caching" in cmd else "1"
+    for metakey, key in (("maxlen", "max_model_len"), ("nseq", "max_num_seqs"),
+                         ("nbt", "max_num_batched_tokens"), ("kvdtype", "kv_cache_dtype")):
+        flag = rc.TRUTH[key][0]
+        if flag in args:
+            m[metakey] = str(args[flag])
+    sc = args.get("--speculative-config")
+    if sc:
+        try:
+            n = json.loads(sc).get("num_speculative_tokens")
+            if n is not None:
+                m["mtp"] = str(n)
+        except ValueError:
+            pass
+    return m
 
 
 _PCMD = rc.production_args()

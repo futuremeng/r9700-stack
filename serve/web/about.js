@@ -82,6 +82,14 @@ function render() {
     ["Stack", s.stack?.plugin ? `r9700_vllm ${s.stack.plugin}`
       + (s.stack.commit ? ` · ${s.stack.commit}${s.stack.dirty ? " (dirty)" : ""}` : "") : null],
     ["Max context", num(c.max_model_len ?? models[0]?.max_model_len) ? `${fmt(c.max_model_len ?? models[0].max_model_len)} tokens` : null],
+    // The output clamp is not an engine label -- vLLM publishes no max_new_tokens on /v1/models or /metrics -- so
+    // the recipe (--meta, written by serve/native.sh) is the honest source for what a request may COMMIT. 0 means
+    // the launcher passed no flag: stock behaviour, a request that sends nothing is granted the rest of the window.
+    ["Max output", isnum(meta.max_new_tokens)
+      ? (Number(meta.max_new_tokens) > 0
+        ? `${fmt(meta.max_new_tokens)} tokens per request`
+        : "none — a request may commit the rest of the window")
+      : null],
     ["Parallelism", c.tensor_parallel_size ? `TP ${c.tensor_parallel_size}`
       + (c.pipeline_parallel_size && c.pipeline_parallel_size !== "1" ? ` · PP ${c.pipeline_parallel_size}` : "")
       + (c.data_parallel_size && c.data_parallel_size !== "1" ? ` · DP ${c.data_parallel_size}` : "") : null],

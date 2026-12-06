@@ -39,7 +39,8 @@
       <span class="card-title">Model and engine</span>
       <dl class="facts" id="facts-engine"></dl>
       <p class="small note">Read from the serve itself: <code>GET /v1/models</code> and the labels on its own
-        <code>/metrics</code> series. A field is a dash where this vLLM build does not publish it.</p>
+        <code>/metrics</code> series, except <em>Max output</em>, which no engine label publishes — it comes from the
+        launch recipe below (<code>--meta</code>), where the clamp lives. A field is a dash where neither has it.</p>
     </section>
 
     <section class="card c-launch" id="launch-card" hidden>
