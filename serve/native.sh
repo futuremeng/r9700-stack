@@ -687,7 +687,21 @@ if [ "$MM" = 1 ]; then
     # and passing Qwen's kwargs aborts the launch with a TypeError. MM_MAX_PIX therefore has nothing to set here.
     ARGS+=(--mm-processor-kwargs "{}")
   else
-    ARGS+=(--mm-processor-kwargs "{\"size\": {\"longest_edge\": ${MM_MAX_PIX}, \"shortest_edge\": ${MM_MIN_PIX}}}")
+    # videos_kwargs is scoped SEPARATELY from the unscoped `size` above: vLLM reads images through `images_kwargs`
+    # (falling back to the unscoped/global size) and video through `videos_kwargs` ONLY
+    # (vllm/model_executor/models/qwen3_vl.py::get_max_video_tokens -> merged_mm_kwargs.get("videos_kwargs")),
+    # so without this key a video frame is capped by video_preprocessor_config.json's own longest_edge = 25,165,824 px
+    # -- 6x the image cap -- and the encoder-cache budget (max(NBT, max tokens per item across ACTIVE tower
+    # modalities), vllm/multimodal/encoder_budget.py) is sized off that. Semantics of the video longest_edge: it
+    # set to MM_MAX_PIX itself: the REQUEST path (_get_vision_info, modality=video) resizes each frame with
+    # max_pixels = longest_edge taken as SPATIAL, so this prices a frame exactly like an image (<= MM_MAX_PIX/1024
+    # tokens). NOTE the budget path reads the same number differently -- get_max_video_tokens divides it by
+    # temporal_patch_size (=2), "video_max_pixels contains the temporal compression factor" -- so under that reading
+    # the reserved per-item estimate is half the request-path worst case; harmless here because the encoder budget is
+    # max(NBT, per-item) and NBT=8192 dominates either way. shortest_edge stays at the checkpoint's own 4,096: the
+    # image floor (MM_MIN_PIX) is a measured OCR cliff for STILL pictures; upscaling every video frame to 1M px would
+    # multiply token cost for nothing.
+    ARGS+=(--mm-processor-kwargs "{\"size\": {\"longest_edge\": ${MM_MAX_PIX}, \"shortest_edge\": ${MM_MIN_PIX}}, \"videos_kwargs\": {\"size\": {\"longest_edge\": ${MM_MAX_PIX}, \"shortest_edge\": 4096}}}")
   fi
   [ "${MM_EMBEDS}" = 1 ] && ARGS+=(--enable-mm-embeds)
   ARGS+=(--mm-encoder-tp-mode "${MM_TP_MODE}")

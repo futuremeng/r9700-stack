@@ -705,3 +705,63 @@ MM_TP_MODE=weights python3 setup.py --yes --launch native-flashnext.sh --webui s
 `R9K_CJK_FONT`): a box with no CJK font draws tofu and the probe measures nothing. `bench/mm_encoder.py` is the
 out-of-engine tower runner (`transformers.models.qwen3_vl`, the checkpoint's 333 BF16 tensors, CPU) and needs
 `LD_LIBRARY_PATH=/home/jiulu/opt/openmpi/usr/lib/x86_64-linux-gnu` to import torch at all.
+
+---
+
+## Video ON, and how far the window goes with MM active (2026-12-06, Qwen4-35B-A3B abliterated)
+
+The ask was images AND video on one launch, plus whether 512K/1M survives with MM active. Both answered by boot,
+not by inference; every number below is from this box, this wheel, this checkpoint.
+
+### What "video on" actually costs at boot (the mechanism, then the measurement)
+
+The encoder-cache budget is `max(NBT, max tokens-per-item across ACTIVE tower modalities)`
+(vllm/multimodal/encoder_budget.py::compute_mm_encoder_budget), and a modality joins only when its
+`--limit-mm-per-prompt` count > 0. Qwen3-VL prices a video as ONE temporal unit at the `videos_kwargs` size cap
+(qwen3_vl.py::get_max_video_tokens divides longest_edge by temporal_patch_size=2) -- it does NOT scale frames with
+the window, which is why the sibling checkpoint's "1m + MM kills a worker at init" (a budget of 1,046,529 tokens in
+its log) did not reproduce here: nothing in this path tracks max_model_len. The trap that WOULD bite: without a
+scoped `videos_kwargs` key, video prices off video_preprocessor_config.json's own longest_edge = 25,165,824 px --
+6x the image cap. native.sh now passes `videos_kwargs.size.longest_edge = MM_MAX_PIX` (a frame priced exactly like
+an image; shortest_edge stays at the checkpoint's 4,096 -- the 1M-px image floor is a measured OCR cliff for STILL
+pictures and upscaling every frame would multiply cost for nothing).
+
+Measured (boot A, CTX=256k + MM_VIDEO=1): init survives, log still says **"Encoder cache ... budget of 8192 tokens"**
+(NBT dominates -- video changed the budget by ZERO), profiling picks IMAGE dummies ("profiled with 2 image items"),
+KV pool 3,006,651 tokens vs 3,060,681 images-only (-1.8%, within boot-to-boot spread). Functional probe
+(bench/mm_video_probe.py): an 8-frame cv2-synthesized mp4 with a drawn code reads back exactly ("VIDEO-7391"),
++924 prompt tokens over the text control, 1.2 s wall end to end. No ffmpeg/decord/torchvision needed: vLLM's
+opencv video backend uses the cv2 already in the venv (5.0.0).
+
+Community practice cross-check (vllm-project/recipes Qwen3-VL.md / Qwen2.5-VL.md): `--mm-encoder-tp-mode data`
+(we already run it -- and it is what makes OCR correct here, CER 32.3% -> 0.0%), per-prompt modality caps (we run
+image=4 video=1), "video consumes more memory reserved for long embeddings" (true when the size cap is unscoped;
+bounded above), `--skip-mm-profiling` escape hatch (NOT needed here -- budget stays at NBT), and
+`--mm-processor-cache-gb 0` / `--mm-processor-cache-type shm` for repeated-input workloads (untested here).
+YaRN rope-scaling is how the recipes reach 1M on a 262K-native checkpoint; this one declares 1,048,576 natively.
+
+### Window with MM active: 512K and 1M both boot, both serve (MAXLEN= overrides the CTX profile)
+
+| window | boots | KV pool | concurrency @ full window | deep probe |
+|---|--:|--:|--:|---|
+| 256k (prod) | yes | 3,006,651 | 11.47x | -- |
+| 512k (`MAXLEN=524288`) | ~215 s | 3,098,159 | 5.91x | prompt 519,971: TTFT **72.9 s** (prefill 7,132 tok/s), decode **264 tok/s** |
+| 1m (`MAXLEN=1048576`, graphs ON) | ~250 s | 3,134,147 | 2.99x | prompt 1,040,153: TTFT **233 s** (prefill 4,464 tok/s) |
+
+Decode health at depth, the Basalt-audit standing prerequisite (qsa_score scan probe before deep context):
+bench/depth_decode_probe.py sends one fixed-filler prompt twice; run 2 hits the prefix cache, so a two-point fit
+of wall vs MAXOUT separates the fixed cache-hit rebuild from marginal decode. At 750,050 tokens: **~2.8 s fixed +
+~160 tok/s marginal** -- graceful decay from 264 @ 520K, NO cliff. The prerequisite is closed by these numbers;
+what remains unmeasured is >1M-adjacent decode rate itself (the 1.04M probe's streaming column said 2,213 tok/s,
+which is impossible -- MTP=2 caps at ~3 tokens/~9.5 ms ~= 319 -- depth_curve.py's streaming timing bunches chunks
+at extreme depth; trust depth_decode_probe.py, not that column).
+
+Production stays CTX=256k + MM_VIDEO=1 (native.env): the window profiles trade concurrency for depth
+(11.47x -> 5.91x -> 2.99x) and nothing in the ask required >256K. Opening one is a launcher line, not a code
+change: `MAXLEN=524288 bash serve/native.sh` (or 1048576; at 1m consider EAGER=1 NSEQ=1 as the CTX=1m profile
+does -- untested with graphs ON here, and the sibling measured 713 s TTFT at 600K in that shape vs our 233 s at
+1.04M with graphs). Rollback for video: MM_VIDEO=0 + restart.
+
+Note the seam this does NOT need: bench/mm_encoder.py already runs the tower out-of-engine on CPU (transformers,
+the checkpoint's 333 BF16 tensors) and MM_EMBEDS=1 accepts its output -- that remains the path for "vision
+computed elsewhere", but with video in-engine at +0% budget cost there is no reason to reach for it here.
