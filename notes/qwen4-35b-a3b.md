@@ -1591,3 +1591,41 @@ deleted -- `DFLASH=<dir>` is one flag, the launcher adds the drafter backend it 
 and pinned by tests, so if G15 changes the step economics this arm can be re-priced in one boot.
 Not run in this window: the `R9K_TARGET_LMHEAD=off` acceptance arm (given the verdict, it only refines a number that is
 already not a win), and any MTP=0 @32 baseline.
+
+## External engine review: SmallTide (raspy135), 2026-12-06 -- phase-aware sampling is the transferable idea
+
+Read at the user's pointer after a forum post claimed GPQA/AIME wins from "temperature 0.9 inside , 0.6 for
+the answer". Verified against the repo (HEAD as of today), not the post:
+
+**What it is**: a Rust custom engine (crates: backend-cpu/cuda/hip, cli) for 16 GB+ consumer cards -- gfx1201
+explicitly lists "Radeon AI PRO R9700" among supported parts. Native-weight repack (no GGUF): ~21 GB safetensors
+(dense FP8 + vision) + 14.7 GB `.stide` expert pack (NVFP4), PLE table read zero-copy from NVMe at 0 GiB VRAM.
+Adaptive residency = TideLM 3-tier paging with threshold rescue: missing experts are loaded inline when their
+routing share clears a moving gate (~80% budget spend per zone); below-gate misses are SKIPPED and renormalized --
+their own LIMITATIONS.md: ~96% next-token agreement with the full model, NOT reproducible run to run (residency
+follows traffic), rescue ~0.7 ms/expert, no-rescue decodes ~1.5x faster. Single-user shaped: concurrent requests
+share batched rounds and lose speculative decoding; an image encode pauses every other request 0.3-0.8 s; no video.
+
+**The benchmark claims, read skeptically**: "87.88% GPQA beats official BF16 86.90%" is +2 questions of 198
+(~1 sigma -- noise); AIME 93.33 vs 90.00 is +1 question of 30 (noise; their doc's honest claim there is "NVFP4
+degrades nothing", both precisions stalling on the same two problems). The part with substance is their INTERNAL
+fixed-budget A/B: flat T=0.7 -> phase-aware 0.9/0.6 cut length stalls 33 -> 26 and all 7 newly-completed GPQA
+questions were correct (+3.53 pp at N=198, still ~1 sigma but mechanistically coherent: hot thinking escapes
+repetition attractors, cool answer keeps output clean).
+
+**How they implement it** (qwen4_server.rs, verified): per emitted token, THINK_START sets in_think=true,
+THINK_END clears it; each decode step picks `step_temp = if in_think {thinking_temperature} else {temperature}`.
+Trivial because they own the sampler. vLLM has NO native equivalent (grep: no thinking_temperature/phase-aware
+anywhere in the pinned wheel; SamplingParams are fixed at request start). Port options, cheapest first:
+  (b) gateway two-pass -- request 1 with stop=[""] at T=0.9 for the thinking span, request 2 continues from the
+      cached prefix at T=0.6 for the answer; incremental prefill is just the thinking tokens (~0.3-1 s against a
+      60 s+ long-thinking generation). Zero engine risk.
+  (a) engine patch -- per-step dynamic temperature in the sampler path: deep surgery on a pinned wheel, and it
+      only pays if our traffic actually stalls/loops (the 2026-11-16 degeneration incident is the precedent that
+      makes this worth MEASURING first, not building first).
+Not relevant to us: expert paging (we are VRAM-rich; it costs speed AND reproducibility -- both things we sold),
+their vision path (far behind: no video, encoder pauses the server). One artifact worth remembering:
+RadixArk/Qwen4-35B-A3B-Dflash2 (~790 MB) is a PUBLIC DFlash2 drafter for this checkpoint -- if G22 is ever
+reopened on vLLM (aux-capture correctness + KV-pool cost were the blockers, not drafter quality), that is the
+weights to reach for. Their 66 tok/s decode figure is one 16 GB card WITH paging; our production is 203-205
+tok/s single-stream on 4x R9700 fully resident -- different resource envelope, no comparison intended.
