@@ -19,7 +19,7 @@ one budget and it has to be readable next to the launchers that spend it.
 
 | Layer | What | Resident | Cores (taskset) | Form | Default at launch |
 |---|---|---:|---|---|---|
-| L0 — running | Qwen3-Embedding-0.6B (`embed.sh` TASK=embed, :8090), Qwen3-Reranker (`TASK=rerank`, :8092) | ~1.5 GiB | 16–31 / 32–47 (embed.sh defaults) | llama-server, mmap, daemon | **yes** — `serve/sidecars.sh`, run by setup.py after `/health` |
+| L0 — running | Qwen3-Embedding-0.6B (`embed.sh` TASK=embed, :8090), Qwen3-Reranker (`TASK=rerank`, :8092) | ~1.5 GiB | 16–31 / 32–47 (embed.sh defaults) | llama-server, mmap, daemon | **yes** — `serve/sidecars.sh`, from every launch path via [serve/lib/after-up.sh](lib/after-up.sh) after `/health`; `SIDECARS=off` declines |
 | L1 — shipped | diarize (pyannote segmentation-3.0 + CAM++) — align parked, see the runtime table | 0 resident; ~60 MB touched per file | 48–63 (percept.sh default) | CLI-shaped (sherpa-onnx offline), no daemon | its **page** yes (:8094); the layer itself runs per file, on demand |
 | L2 — shipped, on demand | asr (three profiles: SenseVoice-Small int8 237 MB, FireRedASR2-CTC 776 MB, FireRedASR2-AED 1235 MB), tts (Matcha zh-baker 75 MB + vocos vocoder 54 MB, + punctuation 76 MB) | 0 resident; ~0.7 GB touched while a file is in flight | 64–79 (percept.sh) | CLI-shaped, per file, mmap only | **no — deliberately**: nothing here should hold memory between recordings, and `STATUS` reports whether it *could* run |
 | L3 — the rest | ~13 GiB left as the load shock absorber (page cache / SVM margin) | — | 8–15, 64–191 mostly idle | no model; this is what the cold start spends | — |
@@ -42,12 +42,51 @@ offline and fall out of every range silently (host/offline-core.cpus). `serve/si
 that can see all three ranges at once, so it is where a collision gets caught — before three processes are
 started on the same sixteen cores.
 
-Ordering rule, in both directions: **up** — engine first, L0/L1 after it reaches serving, which is why
-`setup.py` calls `serve/sidecars.sh` once it sees `/health` (every GPU launcher ends in `exec vllm serve`, so
-no launcher can start what comes after itself; `--no-sidecars` declines). **down** — `./stop.sh` already stops
-monitors → door → sidecars (embed, rerank, percept) → engine, and the percept tasks are enumerated from
-serve/percept.sh the same way embed's are read out of serve/embed.sh. `STOP=1 bash serve/sidecars.sh` is the
-group alone, through those same launchers' own `STOP=1`.
+Ordering rule, in both directions: **up** — engine first, L0/L1 after it reaches serving, which is why the
+launch paths bring the group up once they see `/health` (every GPU launcher ends in `exec vllm serve`, so no
+launcher can start what comes after itself — hence an observer, not a launcher; see below). **down** —
+`./stop.sh` already stops monitors → door → sidecars (embed, rerank, percept) → engine, and the percept tasks
+are enumerated from serve/percept.sh the same way embed's are read out of serve/embed.sh. `STOP=1 bash
+serve/sidecars.sh` is the group alone, through those same launchers' own `STOP=1`.
+
+## Who brings the group up, and who did not
+
+The up half had one owner and four silent gaps. `serve/sidecars.sh` implements the rule, but until 2026-12-07
+the only caller in the repo was `setup.py`'s step e — so a hand launch came up with the engine and the Monitor
+page and no embed/rerank/perception, while `stop.sh`'s half of the same rule was always fine. The up direction
+had nobody; the down direction always did.
+
+It cannot be an ordered call from a launcher, because `serve/native.sh` ends in `exec vllm serve`: what it
+starts cannot come after itself. So the decision lives in one observer, [lib/after-up.sh](lib/after-up.sh), and
+this table is what it implements:
+
+| entry point | engine | Monitor/About pages | the group | how |
+|---|---|---|---|---|
+| `./setup.sh` / `setup.py` | yes | yes | **yes** | its own step e after `/health`; `--no-sidecars` declines |
+| `serve/native.sh` (production; `native-flashnext.sh` is a shim for it) | yes | `WEBUI=same` in-process, else `webui.sh` | **yes** | a detached waiter polling `/health` before the `exec` |
+| `serve/serve.sh` (docker 27B/Flash-Next; `27b.sh` is a recipe over it) | yes | `WEBUI=1` | **yes** | the same hook on its last line, container already up |
+| `bench/relaunch.sh` | yes | per `WEBUI` | **yes**, foreground | its caller waits for a complete instance, not a loaded one |
+| `bash serve/sidecars.sh` | — | — | by hand | the authority on *what* comes up, whichever path asked |
+
+Skips are printed rather than silent, because a launch must not inherit a failure from a group nobody asked
+for: `SIDECARS=off` / `NOSIDECARS=1` names the by-hand command and exits 0; `DRY=1` / `METAONLY=1` start
+nothing, because a preview that occupies a port makes the next real launch find it taken; two waiters for one
+label meet an atomic `mkdir` lock instead of the same sixteen cores, and a lock older than `AFTER_UP_STALE`
+(900 s) is taken over, because a box that hard-reset mid-launch has no other way out. Output goes to
+`$HOME/logs/sidecars-<label>.log`.
+
+**And the other direction, for anything measured beside a launch.** The group spends core ranges 16–47 and
+pinned RAM right beside the engine, so "the sidecars were up" is part of the conditions a tok/s number was
+taken under — the same reasoning that makes `probe32.sh` gate its power sampling on `gpu_busy_percent` instead
+of sampling around the wave. `bench/quant_ab.sh` therefore runs `serve/sidecars.sh STATUS` **before** it takes
+a single number, files the result with the arm as `sidecars-status.txt`, and records `residents` / `processes`
+/ `names` / `requested` in that arm's `index.json`. The counting is [lib/sidecar-count.awk](lib/sidecar-count.awk),
+one program shared by the receipt and `STATUS`, so neither can invent a second meaning for "up". A zero-resident
+receipt prints which comparisons survive and which do not; `SIDECARS=off` writes a file too, because running
+without the group is a condition worth recording and not a gap.
+
+`tests/test_sidecars.py` holds this table: checks 26–33 pin the hook into all four entry points and the lock,
+34–36 pin the counter's arithmetic and the snapshot's place in the receipt.
 
 ## Guards
 

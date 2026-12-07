@@ -303,6 +303,17 @@ ck("(36) quant_ab.sh takes the snapshot before it measures, through the shared c
    and _qa.index("sidecars-status.txt") < _qa.index("run depth_curve")
    and r'\"sidecars\": {' in _qa, _qa[:300])
 
+print("serve/cpu-sidecars.md says who brings the group up -- the doc and the code are one claim")
+_md = open(os.path.join(ROOT, "serve", "cpu-sidecars.md"), encoding="utf-8").read()
+for _f in ("serve/native.sh", "serve/serve.sh", "bench/relaunch.sh", "setup.py"):
+    ck(f"(37) cpu-sidecars.md's table has a row for {_f}", _f in _md, _md[:300])
+ck("(38) it names the hook and the counter rather than restating a policy the code owns",
+   "lib/after-up.sh" in _md and "lib/sidecar-count.awk" in _md, _md[:300])
+ck("(39) it says out loud which skips exist, and where the waiter's output goes",
+   "SIDECARS=off" in _md and "AFTER_UP_STALE" in _md and "sidecars-<label>.log" in _md, _md[:400])
+ck("(40) and that a measured arm carries the witness: STATUS before the first number",
+   "sidecars-status.txt" in _md and "index.json" in _md, _md[:300])
+
 print("FAIL" if fail else "all checks passed")
 sys.exit(1 if fail else 0)
 

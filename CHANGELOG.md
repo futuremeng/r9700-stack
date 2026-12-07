@@ -21,6 +21,8 @@
 
 **反方向也接上了：测量前 sidecar 的状态现在是文件，不是记忆。** `bench/quant_ab.sh` 在取第一个数字之前先跑 `serve/sidecars.sh STATUS`，结果随回执一起存成 `sidecars-status.txt`，`index.json` 里带 `residents` / `processes` / `names` / `requested` 四个字段。计数走新的 `serve/lib/sidecar-count.awk`（读 STATUS 自己的 `N instance(s)` 行，取 `$(NF-1)` 那个位置——`printf` 的第四个参数是 `"1 instance(s)"`，所以数字在词**前面**，读 `$NF` 拿到的是字符串，读固定列号则在 cores 为 `-` 或端口缺失时崩掉），这样**回执和 STATUS 不可能对"什么叫起来了"给出两个答案**。一个数字没有见证"当时什么在共享机器"，就是在等着被人重新质疑——而组恰好就在引擎旁边花 core range 和 pinned RAM，`probe32.sh` 因此才把功率采样 gate 在 `gpu_busy_percent` 上而不是绕着波次采样。`SIDECARS=off` 也会写文件（「按请求没带组」是一条**条件**，不是缺口）；零 resident 时打一条 WARNING，说清「与同样方式取的另一臂可比，但与组在起来时记录的旧数字不可比」。检查再加 3 项（25 → 36 项），含 fixture 对 awk 的三项断言（residents 3、processes 4、名字表；0 行算 skip 不算 resident）与空输入 `0 0` + exit 0。
 
+**`serve/cpu-sidecars.md` 现在也有那张表**：新增「Who brings the group up, and who did not」一节，把四条启动路径 × 是否带组 × 怎么带写进那份文档自己（它是 CPU 预算和次序规则的所在，而缺口恰恰是「谁在叫它」没人写）；L0 那行的 `Default at launch` 从「run by setup.py after /health」改成「from every launch path via serve/lib/after-up.sh after /health; SIDECARS=off declines」。检查再加 4 项（36 → 40 项）：那份文档必须**点名** after-up 和 sidecar-count 而不是复述策略，必须写出三种跳过与 waiter 日志的去处，必须写出「取数字之前先取 STATUS 的见证」——**文档和代码是一个主张的两个副本**，所以它由测试守着。
+
 
 ## G22 S5：graphs 臂**跑通了**，而它给出的答案是**不**——DFlash2 吃掉 21% KV 池、吞吐还低 4-6%，深度漂移又回来了（窗口 2026-12-05，停 02:57:33 → 生产应答 03:24 = **26.5 分钟**，两次启动）
 
