@@ -175,8 +175,12 @@ if [ "$LONGWAVE" = "1" ]; then
 fi
 
 # ------------------------------------------------------------------------------------------------ receipt
-if [ "$DRY" != "1" ]; then
-  say "index"
+# The generator runs in DRY too, into a temp file it prints and removes: a receipt format that is only ever
+# exercised when measurements succeed is a format nobody has seen fail, and the arm it belongs to is the one you
+# are trying not to lose. "Touch nothing" in DRY means nothing on this box -- a removed tempfile is not a change.
+if [ "$DRY" = "1" ]; then IDX=$(mktemp "${TMPDIR:-/tmp}/r9k-index.XXXXXX"); else IDX="$OUT/index.json"; mkdir -p "$OUT"; fi
+if [ "$DRY" = "1" ] || [ "$DRY" != "1" ]; then
+  [ "$DRY" = 1 ] && say "index (DRY: the file a real run would write, then removed)" || say "index"
   {
     echo "{"
     echo "  \"label\": \"$LABEL\","
@@ -184,6 +188,8 @@ if [ "$DRY" != "1" ]; then
     echo "  \"base\": \"$BASE\","
     echo "  \"model_dir\": \"$MODEL_DIR\","
     echo "  \"arm_env\": \"$ARM_ENV\","
+    # what the pre-flight was asked to believe in for this arm -- and a comment inside the echo is not a comment
+    echo "  \"arms\": \"$ARMS\","
     echo "  \"plugin_version\": \"$("$PY" -c 'import r9700_vllm; print(r9700_vllm.__version__)' 2>/dev/null || echo unknown)\","
     echo "  \"git\": \"$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)\","
     # what shared the box while these numbers were taken. A receipt that cannot say is a number without a witness.
@@ -199,9 +205,10 @@ if [ "$DRY" != "1" ]; then
     echo ""
     echo "  ]"
     echo "}"
-  } > "$OUT/index.json"
+  } > "$IDX"
+  if [ "$DRY" = "1" ]; then echo "--- what index.json would contain ---"; cat "$IDX"; rm -f "$IDX"; fi
   # a receipt that cannot be attributed to a build is a number without an owner
-  if [ -f "$OUT/wb-c1.json" ]; then
+  if [ "$DRY" != "1" ] && [ -f "$OUT/wb-c1.json" ]; then
     "$PY" - "$OUT/wb-c1.json" <<'PY'
 import json, sys
 r = json.load(open(sys.argv[1]))
@@ -214,6 +221,6 @@ for fam in ("dense_linear", "moe_grouped"):
         print(f"  {fam:14s} {v.get('ms_per_pass')} ms/pass  {v.get('gb_per_s')} GB/s  {v.get('pct_of_box')}% of box")
 PY
   fi
-  echo "receipts: $OUT (index.json)"
+  [ "$DRY" != "1" ] && echo "receipts: $OUT (index.json)"
 fi
 say "done: arm '$LABEL'"

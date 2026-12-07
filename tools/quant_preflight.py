@@ -7,6 +7,8 @@ about to launch with -- and it refuses the arms whose premise does not hold. Not
 runs from a laptop-sized shell while production keeps serving.
 
 usage: quant_preflight.py --model DIR [--arms a,b,c] [--json]
+       quant_preflight.py --selftest          # the five gates against a synthetic pack: no disk to speak of,
+                                              # no torch, no GPU -- this is what runs from a laptop
 
 Arms (see notes/quant-headroom-research.md for what each one is for):
   dense      R9K_DENSE_MXFP4=1        bf16 dense trunk to 4 bit   (needs: weights present, cache writable)
@@ -160,10 +162,16 @@ def check(model_dir, arms):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", required=True)
+    ap.add_argument("--model", default=None, help="the model pack; not needed with --selftest")
     ap.add_argument("--arms", default="base,dense")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--selftest", action="store_true",
+                    help="run the same five checks against a synthetic pack, so the tool can be proved without a")
     a = ap.parse_args()
+    if a.model is None and not a.selftest:
+        ap.error("--model DIR is required unless --selftest")
+    if a.selftest:
+        return selftest()
     arms = [x.strip() for x in a.arms.split(",") if x.strip()]
     out, code = check(a.model, arms)
     if a.json:
@@ -184,6 +192,51 @@ def main():
         print("                                                     then weight_bytes.py --compare <base receipt>")
         print("  3  gsm8k  base + GSM8K-200                        -> the gate neither arm has yet")
     return code
+
+
+SELFTEST = {
+    "hidden_size": 2048, "num_hidden_layers": 40, "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+    "num_experts": 256, "num_experts_per_tok": 8, "ngram_vocab_size_base": 10_000_000, "ple_embed_dim": 2048,
+    "split_ngram_parts": 128, "linear_num_key_heads": 16, "linear_key_head_dim": 128,
+    "linear_num_value_heads": 32, "linear_value_head_dim": 128, "vocab_size": 248320,
+}
+
+
+def selftest():
+    """The five gates against a synthetic pack. This exists because a pre-flight nobody has run against a *bad*
+    box is a pre-flight that has only ever been observed passing: a sparse 15 GiB shard costs no disk, so the
+    weights gate has something real to weigh, and the traffic block must print the figures
+    notes/quant-ab-window.md quotes -- 3.53 GiB a step box-wide, dense 79.6 % of it, 13.3 % of the box at one
+    stream and 100.8 % at sixteen. A tool whose arithmetic cannot be reproduced from a laptop is arithmetic."""
+    import tempfile
+    d = tempfile.mkdtemp(prefix="r9k-preflight-")
+    with open(os.path.join(d, "config.json"), "w") as f:
+        json.dump({"model_type": "qwen4", "text_config": SELFTEST}, f)
+    # sparse: 15 GiB of "weights" for no bytes on disk, which is the only way this runs anywhere
+    with open(os.path.join(d, "model-00001-of-00008.safetensors"), "wb") as f:
+        f.truncate(int(15 * GIB))
+    print(f"selftest: synthetic Qwen4-35B-A3B config in {d} (sparse 15 GiB shard)")
+    # A selftest that asks for the dense arm without asking for it in the environment can only report BAD and
+    # exit 4 -- which is the honest answer for a real box and the wrong one for a test of the test. Set it here,
+    # and say so: the flag is the only thing this run is allowed to invent.
+    os.environ["R9K_DENSE_MXFP4"] = os.environ.get("R9K_DENSE_MXFP4") or "1"
+    print(f"selftest: R9K_DENSE_MXFP4={os.environ['R9K_DENSE_MXFP4']} (set by the selftest itself; a real run "
+          "carries it on the launch line)")
+    out, code = check(d, ["base", "dense"])
+    for k in sorted(out):
+        if k in ("config", "traffic"):
+            print(f"{k}:")
+            for kk, vv in out[k].items():
+                print(f"    {kk:34s} {vv}")
+        else:
+            print(f"[{'ok ' if out[k]['ok'] else 'BAD'}] {k:24s} {out[k]['msg']}")
+    t = out["traffic"]
+    want = {"per_step_weight_bytes_GiB": 3.53, "dense_share_of_weight_traffic": 0.796,
+            "single_stream_utilisation": 0.133, "concurrency_utilisation": 1.008}
+    bad = [f"{k}: got {t[k]} want {v}" for k, v in want.items() if abs(t[k] - v) > 0.01]
+    print(("SELFTEST OK: 5 gates ran, traffic arithmetic reproduces the note" if not bad
+           else "SELFTEST FAILED: " + "; ".join(bad)))
+    return code if code else (0 if not bad else 3)
 
 
 if __name__ == "__main__":

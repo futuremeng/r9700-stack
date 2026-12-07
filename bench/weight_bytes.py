@@ -88,10 +88,28 @@ def classify(name: str) -> str:
 
 
 # ---------------------------------------------------------------------------------------- byte model
-def read_config(model_dir: str) -> dict:
-    with open(os.path.join(model_dir, "config.json")) as f:
-        cfg = json.load(f)
-    return cfg.get("text_config") or cfg
+def read_config(model_dir: str, allow_synthetic: bool = False) -> tuple[dict, str]:
+    """The pack's config, or --dry on a machine with no pack -- the synthetic one tools/quant_preflight.py
+    carries. Both fixes are here because both were found by tests/test_quant_ab.py: an unexpanded
+    '$HOME/models/...' fails to open as a literal path, and --dry is exactly the mode that has to run somewhere
+    without the pack (a laptop, before the window) so that its arithmetic can be reproduced rather than trusted.
+    A synthetic config is announced on stdout: a byte model nobody can tell came from a fake is a byte model
+    nobody should quote."""
+    model_dir = os.path.expandvars(os.path.expanduser(model_dir))
+    path = os.path.join(model_dir, "config.json")
+    if os.path.exists(path):
+        with open(path) as f:
+            cfg = json.load(f)
+        return cfg.get("text_config") or cfg, model_dir
+    if not allow_synthetic:
+        raise SystemExit(f"2: no config.json under {model_dir} (MODEL_DIR={model_dir!r}); "
+                         f"set MODEL_DIR, or --dry to run the byte model from a synthetic config")
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+    from quant_preflight import SELFTEST
+    print(f"  no pack at {model_dir}; --dry falls back to tools/quant_preflight.py's synthetic config "
+          f"(H={SELFTEST['hidden_size']}, L={SELFTEST['num_hidden_layers']}, experts 256/top-8) -- "
+          "figures below are the same arithmetic the pre-flight proves, not a measurement")
+    return SELFTEST, model_dir
 
 
 def byte_model(cfg: dict, dense_4bit: bool, expert_4bit: bool = True, head_4bit: bool = True) -> dict:
@@ -326,9 +344,8 @@ def main():
     a = ap.parse_args()
     base = a.base.rstrip("/")
 
-    model_dir = os.environ.get("MODEL_DIR") or os.path.expanduser(
-        os.path.join("$HOME", "models", "Qwen4-35B-A3B-FP8-MXFP4"))
-    cfg = read_config(model_dir)
+    model_dir = os.environ.get("MODEL_DIR") or os.path.join("$HOME", "models", "Qwen4-35B-A3B-FP8-MXFP4")
+    cfg, model_dir = read_config(model_dir, allow_synthetic=a.dry)
     dense_4bit = os.environ.get("R9K_DENSE_MXFP4", "") not in ("", "0")
     bm = byte_model(cfg, dense_4bit)
     bm["_dense_4bit"] = dense_4bit
@@ -337,6 +354,13 @@ def main():
         print(f"--dry: no server, no GPU. Byte model from {model_dir}/config.json, dense_4bit={dense_4bit}")
         for k, v in bm.items():
             print(f"  {k:26s} {v if not isinstance(v, float) else round(v, 4)}")
+        # The units a note quotes, printed next to the raw bytes. A receipt that only carries 3657072640.0 makes
+        # every reader re-derive the division, and a reader who derives it differently quotes a different number.
+        gib = 1024 ** 3
+        print(f"  {'per_pass_weight_bytes_GiB':26s} {bm['per_pass_weight_bytes'] / gib:.3f}")
+        print(f"  {'dense_share_pct':26s} {bm['dense_share'] * 100:.1f}")
+        print(f"  {'moe_grouped_GiB':26s} {bm['moe_grouped'] / gib:.3f}   "
+              f"{'qwen_head_GiB':26s} {bm['qwen_head'] / gib:.3f}")
         sample = ["r9k_moe_mxfp4a8", "r9k_gemm_fp8_splitk", "r9k_qsa_attn_f8", "r9k_gdn_conv",
                   "r9k_hc_up_mix", "r9k_ple_gather", "r9k_silu_mul_quant_fp8", "CustomAllReduce_libr4d",
                   "EmulationMxfp4LinearKernel", "void at::vectorized_elementwise_kernel"]

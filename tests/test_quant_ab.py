@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""tests/test_quant_ab.py -- the 4-bit A/B's promises, checked without a GPU, a torch, or a boot.
+
+Three things have to hold for the on-box window to be survivable, and all three are testable here:
+
+  1. every knob bench/quant_ab.sh and its neighbours promise in notes/quant-ab-window.md actually exists --
+     a runbook naming a flag that 404s is a runbook that fails 40 minutes in, on a box that was serving;
+  2. the arithmetic the window exists to test is the arithmetic the tools print -- 3.406 GiB a step, dense at
+     78.0%, 1.497 GiB with 4-bit dense -- because a note that quotes a number the tool cannot reproduce is a
+     number waiting to be re-litigated;
+  3. the receipts are attributable: an arm's directory carries its env, the plugin version and the commit, so a
+     figure cited in notes/ can be traced to the build that produced it.
+
+Stdlib only, no torch, no GPU: `python3 tests/test_quant_ab.py`. The pieces that need a real serve have their
+own tests (tests/test_weight_bytes.py, 19 checks, also stdlib) or skip cleanly (tests/test_dense_mxfp4.py).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def read(*parts: str) -> str:
+    with open(os.path.join(ROOT, *parts), encoding="utf-8") as f:
+        return f.read()
+
+
+def sh(*args: str, interp: str = "python3", **kw: dict) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env.update(kw.pop("env", {}))
+    return subprocess.run([interp, *args], capture_output=True, text=True, env=env, cwd=ROOT,
+                          timeout=kw.pop("timeout", 180))
+
+
+class Runbook(unittest.TestCase):
+    """notes/quant-ab-window.md must not name a thing that does not exist."""
+
+    def setUp(self):
+        self.doc = read("notes", "quant-ab-window.md")
+        self.ab = read("bench", "quant_ab.sh")
+
+    def test_doc_exists_and_is_a_window(self):
+        self.assertIn("quant_ab.sh base", self.doc)
+        self.assertIn("quant_ab.sh dense", self.doc)
+
+    def test_the_ab_script_has_every_knob_the_doc_runs_with(self):
+        for knob in ("QUALITY", "GSM8K", "LONGWAVE", "COMPARE", "DRY", "ARMS", "BASE", "MODEL_DIR"):
+            with self.subTest(knob=knob):
+                self.assertIn(knob, self.ab, f"the doc runs with {knob}= and the script never reads it")
+
+    def test_the_preflight_tool_has_the_flags_the_doc_uses(self):
+        pf = read("tools", "quant_preflight.py")
+        for flag in ("--selftest", "--arms", "--model"):
+            with self.subTest(flag=flag):
+                self.assertIn(flag, pf)
+
+    def test_weight_bytes_has_the_flags_the_doc_and_the_compare_step_use(self):
+        wb = read("bench", "weight_bytes.py")
+        for flag in ("--dry", "--compare", "--conc"):
+            with self.subTest(flag=flag):
+                self.assertIn(flag, wb)
+
+    def test_longwave_honours_the_warm_up_convention_the_doc_cites(self):
+        lw = read("bench", "longwave.py")
+        self.assertIn("-W1", lw)
+        self.assertTrue(re.search(r"warm[-_ ]?up", lw, re.I), "the doc tells the reader to treat wave 1 as "
+                                                              "warm-up; the script has to say so too")
+
+    def test_the_receipt_directory_the_doc_points_at_is_the_one_the_script_writes(self):
+        self.assertRegex(self.ab, r"quant-ab-\$?\{?LABEL", "the doc cites quant-ab-<label>-<ts>/")
+        self.assertIn("index.json", self.ab)
+
+    def test_the_rollback_claim_is_true(self):
+        """R9K_DENSE_MXFP4 is opt-in: production must be untouched by default, or the doc's stop-and-restore
+        paragraph is a lie."""
+        init = read("r9700_vllm", "__init__.py")
+        self.assertIn("R9K_DENSE_MXFP4", init)
+        for path in ("serve/native.sh", "serve/27b.sh", "serve/serve.sh"):
+            with self.subTest(path=path):
+                self.assertNotIn("R9K_DENSE_MXFP4=1", read(path),
+                                 "a launcher turns 4-bit dense on by default; it is supposed to be opt-in")
+
+
+class TheArithmeticTheWindowTests(unittest.TestCase):
+    """The doc quotes three numbers; the tool that produces them must print the same three."""
+
+    def test_dry_arithmetic_matches_the_doc(self):
+        """weight_bytes.py --dry reproduces 3.406 / 1.497 GiB and 78.0 %. The pre-flight's selftest proves the
+        same shape of arithmetic from a synthetic config; this proves the measuring tool's own figures."""
+        env = {"MODEL_DIR": "/tmp/no-such-pack"}          # no pack here: --dry falls back to a synthetic config
+        base = sh("bench/weight_bytes.py", "--dry", env=env)
+        self.assertEqual(base.returncode, 0, (base.stdout + base.stderr)[-400:])
+        out = base.stdout
+        for n in ("3.406", "78.0"):
+            with self.subTest(arm="base", number=n):
+                self.assertIn(n, out, "the doc cites a number the base arm's tool does not print")
+        dense = sh("bench/weight_bytes.py", "--dry", env={**env, "R9K_DENSE_MXFP4": "1"})
+        self.assertEqual(dense.returncode, 0, (dense.stdout + dense.stderr)[-400:])
+        with self.subTest(arm="dense", number="1.497"):
+            self.assertIn("1.497", dense.stdout, "the 2.27x reduction the window exists to test must be printed")
+        with self.subTest(arm="dense"):
+            self.assertIn("dense_4bit=True", dense.stdout)
+        # 2.27x and not 4x: MXFP4 is 0.53125 B/weight, so the ratio is a division, not a hope
+        with self.subTest(ratio="2.27x not 4x"):
+            self.assertAlmostEqual(3.406 / 1.497, 2.275, delta=0.01)
+
+    def test_mxfp4_bytes_per_weight_is_the_number_the_reduction_rests_on(self):
+        ct = read("r9700_vllm", "quant", "ct.py")
+        self.assertTrue(re.search(r"0\.5312|1/32|e8m0|group scale", ct + read("r9700_vllm", "dense.py")),
+                        "2.27x rather than 4x comes from MXFP4 being 0.53125 B/weight; nothing states it")
+
+
+class ReceiptsAreAttributable(unittest.TestCase):
+    def test_index_json_carries_build_attribution(self):
+        ab = read("bench", "quant_ab.sh")
+        # the receipt is written by echo inside a shell brace group, so its quotes are escaped in the source:
+        # a literal '"git"' is not what the file contains, and the check would pass on a receipt with no owner
+        for field in (r'\"plugin_version\"', r'\"git\"', r'\"arms\"', r'\"arm_env\"'):
+            with self.subTest(field=field):
+                self.assertIn(field, ab, "a receipt without attribution cannot be traced to a build")
+
+    def test_a_receipt_written_by_a_dry_run_is_well_formed(self):
+        """Run the script end to end against nothing and require parseable JSON -- a receipt format that only
+        works when measurements succeed is a format nobody can diff."""
+        tmp = tempfile.mkdtemp(prefix="r9k-quant-ab-")
+        out = os.path.join(tmp, "receipt")
+        r = sh("bench/quant_ab.sh", "selftest", interp="bash", env={
+            "DRY": "1", "MODEL_DIR": "/tmp/does-not-exist", "OUT": out, "BASE": "http://127.0.0.1:1",
+        }, timeout=180)
+        self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-600:])
+        # DRY prints the receipt instead of writing it, so what is checked here is the generator itself: a
+        # receipt format that is only exercised when measurements succeed has never been seen to fail.
+        blob = r.stdout.split("--- what index.json would contain ---", 1)
+        self.assertEqual(len(blob), 2, "DRY must print the receipt a real run would write")
+        body = blob[1]
+        data = json.loads(body[: body.rindex("}") + 1])
+        for key in ("label", "ts", "base", "arm_env", "arms", "plugin_version", "git", "sidecars"):
+            with self.subTest(key=key):
+                self.assertIn(key, data)
+        self.assertIn("residents", data["sidecars"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

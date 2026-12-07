@@ -23,6 +23,17 @@
 
 **`serve/cpu-sidecars.md` 现在也有那张表**：新增「Who brings the group up, and who did not」一节，把四条启动路径 × 是否带组 × 怎么带写进那份文档自己（它是 CPU 预算和次序规则的所在，而缺口恰恰是「谁在叫它」没人写）；L0 那行的 `Default at launch` 从「run by setup.py after /health」改成「from every launch path via serve/lib/after-up.sh after /health; SIDECARS=off declines」。检查再加 4 项（36 → 40 项）：那份文档必须**点名** after-up 和 sidecar-count 而不是复述策略，必须写出三种跳过与 waiter 日志的去处，必须写出「取数字之前先取 STATUS 的见证」——**文档和代码是一个主张的两个副本**，所以它由测试守着。
 
+**上机窗口手册落盘：`notes/quant-ab-window.md`** —— 三条命令、每步代价、五种失败模式的读法、要带回来的四个数字、以及窗口关掉时停在哪。它是这套东西此前唯一还存在于对话里的部分。同时新写 `tests/test_quant_ab.py`（11 项，stdlib）：**手册点名的每个旋钮都必须真的存在**——`QUALITY/GSM8K/LONGWAVE/COMPARE/DRY/ARMS/BASE/MODEL_DIR` 对着 `bench/quant_ab.sh`、`--selftest/--arms/--model` 对着 preflight、`--dry/--compare/--conc` 对着 weight_bytes、`-W1` 对着 longwave，外加「`R9K_DENSE_MXFP4` 是 opt-in，所以三条启动器里谁都不许默认打开它」（回滚段落不是散文）。
+
+**这套测试当场抓出三个真 bug 和一条假声明**：
+
+1. **`quant_preflight.py` 根本没有 `--selftest`**——手册写着「5/5」，那是我当时手动对着 `/tmp/fakepack` 跑的五个检查，不是工具的能力。补上：合成 config + **稀疏 15 GiB 分片**（`truncate`，笔记本上零磁盘），跑同一套 `check()`，并断言流量算术复现手册引用的数字。selftest 自己设 `R9K_DENSE_MXFP4=1`——一个要 dense 臂却不在环境里要它的自测只能报 BAD 并 exit 4，那对真机是诚实的答案，对「测这个测试」是错的。
+2. **`weight_bytes.py --dry` 的 `MODEL_DIR` 默认值是未展开的字面量 `$HOME/models/...`**，直接 `open()` 失败；而 `--dry` 恰好是最需要在**没有包**的地方跑的模式。现在展开 `expandvars/expanduser`，缺包时回落到 preflight 的合成 config 并**在 stdout 上声明**「下面这些是算术不是测量」。
+3. **`--dry` 只打印裸字节数**（`3657072640.0`）和 `0.7799`，手册引用的却是 3.406 GiB / 78.0%——每个读者都得自己重做除法，而除法做法不同的人会得到不同的数字。现在并排打印 GiB 与百分比。
+4. 顺带：`index.json` 此前**没有 `arms` 字段**（回执说不清预检被要求相信哪些臂），补上；以及 DRY 排练现在会把真实运行会写的那份回执打印出来再删掉——**只在测量成功时才被走到的回执格式，是没人见过它失败的格式**。'
+
+测试总数：`test_quant_ab.py` 11 项、`test_sidecars.py` 40 项、`test_weight_bytes.py` 19 项，全部无 GPU、无 torch。
+
 
 ## G22 S5：graphs 臂**跑通了**，而它给出的答案是**不**——DFlash2 吃掉 21% KV 池、吞吐还低 4-6%，深度漂移又回来了（窗口 2026-12-05，停 02:57:33 → 生产应答 03:24 = **26.5 分钟**，两次启动）
 
