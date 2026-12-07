@@ -63,6 +63,19 @@ else
   TARGET="$BASE"
 fi
 if [ -z "$TARGET" ] && [ -f "$FIX" ]; then TARGET="$FIX"; fi
+# A box with nothing on it still has to render: tools/monitor-fixture.py --synth supplies the four things a live
+# serve would have answered and no fallback can -- journal rows, the cards, the poll rings, the engine version --
+# plus the About half's argv/env/config, so ONE payload proves BOTH pages. Built to a temp path, never over a
+# fixture you made yourself.
+if [ -z "$TARGET" ] && command -v python3 >/dev/null 2>&1; then
+  TMPF=${TMPF:-$HOME/logs/pages-synth.json}
+  if python3 tools/monitor-fixture.py /dev/null "${BASE:-http://127.0.0.1:8080}" "$TMPF" --synth >/dev/null 2>&1 \
+     && [ -s "$TMPF" ]; then
+    TARGET="$TMPF"; FULL=1        # a synthesised payload is a complete proof, so its BADs are verdicts too
+    say "synthesised a payload at $TMPF: 12 request rows across every context band, 4 cards, 90/360-point rings"
+    say "      and the About half's argv/env. A live box's own values still win where they exist."
+  fi
+fi
 
 if [ -z "$TARGET" ]; then
   say "SKIP: nothing to render against -- no serve answered and no fixture at $FIX."
@@ -112,8 +125,9 @@ for page in about monitor; do
 done
 # A summary that says "clean" over a BAD it just printed is the same defect this file exists to stop reporting.
 if [ "$clean" = "$ran" ] && [ "$ran" != 0 ]; then
-  say "$ran page(s) rendered clean against $TARGET; anything else skipped above, because a page needs a"
-  say "payload carrying its own block -- one fixture is for one page"
+  if [ "$ran" = 2 ]; then say "both pages rendered clean against $TARGET"
+  else say "$ran of 2 pages rendered clean against $TARGET; the other skipped above -- a page needs a payload"
+  fi
 elif [ "$clean" = 0 ]; then
   say "nothing rendered clean against $TARGET -- read the lines above, then rebuild the fixture from a live box"
 else

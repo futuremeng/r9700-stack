@@ -2163,6 +2163,7 @@ ck("the expensive scan is per boot, not `-b all`: the boot list is what bounds t
    and '"-b", "all"' not in open(os.path.join(ROOT, "serve", "webui.py")).read())
 
 monjs = (WEB / "monitor.js").read_text()
+common_js = (WEB / "common.js").read_text()
 # A request row is scanned, not read, so its order is the design: the request's own prefill and decode speeds
 # first and largest, the supporting detail after them, and the things that never carried information gone.
 _i_pre, _i_dec = monjs.find('rqSpeed("prefill"'), monjs.find('rqSpeed("decode"')
@@ -2220,7 +2221,12 @@ ck("tools/monitor-fixture.py reads the journal and a GET, sends nothing, and sur
 ck("the queue line splits waiting into scheduling capacity and deferred when the engine publishes it",
    "for scheduling capacity" in monjs and "deferred" in monjs
    and 'live.waiting_capacity' in monjs and 'live.waiting_deferred' in monjs
-   and 'live.preemptions_total' in monjs and "preempted in the window" in monjs
+   and 'live.preemptions_total' in monjs and "preempted" in monjs
+   # 2026-12-07: the split, the since-launch total and the swapped count measured 55 characters against a
+   # 24-character card, so they moved to the tooltip. The WINDOW qualifier moved with them and must still be
+   # stated somewhere a reader can get it -- a preempt count with no window is a cumulative mean wearing a
+   # window's clothes, which is the mistake this check was written to catch.
+   and "OVER THE SELECTED WINDOW" in (WEB / "monitor.html").read_text()
    and 'title="The engine' in (WEB / "monitor.html").read_text())
 ck("preemptions since launch are shown next to the window count, because a preempt costs a whole re-prefill",
    "live.preemptions_total" in monjs and "re-prefills" in monjs)
@@ -2271,8 +2277,18 @@ ck("the wall-clock card splits that one request into queue, prefill and decode",
    'id="wall-split"' in (WEB / "monitor.html").read_text() and "queue ${seconds(lt.queue_s)}" in monjs)
 # vLLM credits prompt_tokens_total at request END: a 180,066-token prefill read 0 tok/s for its whole duration
 # and then 89,580 in one 2 s poll. The line has to say that rather than look live.
+# The caveat lives in the MARKUP now, not in JS: the line measured 45 characters on a 24-character card, so
+# "(credited at request end)" was past the clip -- and a caveat about WHEN a counter is credited is exactly the
+# kind a reader needs before believing it, which is what a tooltip is for. tip() captures the markup's own title as
+# its base, so the durable sentence and whatever a poll appends (cache share, req/min) both survive.
+_pt = monjs.split('text("prompt-toks"')[1][:200] if 'text("prompt-toks"' in monjs else ""
+_monhtml = (WEB / "monitor.html").read_text()          # monhtml is bound further down this file; not yet
 ck("the prompt tok/s line says it is credited at request end, not measured live",
-   "(credited at request end)" in monjs)
+   "credited at request end" in _monhtml.lower() and "180,066" in _monhtml
+   and "credited at request end" not in _pt)
+ck("and the tails a poll appends are reachable instead of clipped",
+   'tip("waiting"' in monjs and 'tip("prompt-toks"' in monjs and "function tip(id, tail)" in common_js
+   and "preempted since launch" in monjs and "dataset.tipBase" in common_js)
 # The rates people ask the page for -- single-stream and aggregate decode, prefill -- lead it, at display
 # size, and each one says what it is computed from. Row 0 comes before the per-request cards.
 monhtml = (WEB / "monitor.html").read_text()
@@ -2361,7 +2377,10 @@ ck("one poll's read rate subtracts the cached prefix tokens too",
           - (cur2["prefix_cache_hits_total"][0] - prev["prefix_cache_hits_total"][0])) / 10.0) < 1e-9,
    str(st["rate"]["prompt_read_tok_s"]))
 ck("and the page says so when the cache is serving: `N% cache` in the prefill card's note slot",
-   "% cache`" in monjs and "prompt_read_tok_s" in monjs and "prompt tok/s read" in monjs)
+   # 2026-12-07: the "read" that used to trail this label was 5 characters on a 24-character card; the caveat
+   # about WHEN the counter is credited is in the markup's own title now, and this slot carries the number alone.
+   "% cache`" in monjs and "prompt_read_tok_s" in monjs and "prompt tok/s" in monjs
+   and "prompt tok/s read" not in monjs)
 ck("the prefill rate names which of its two numbers is showing",
    "from KV growth" in monjs and "exact \\u00b7 credits at end" in monjs)
 ck("the page says how old its numbers are (the sentence is the slot's title, in the markup and in what the page "

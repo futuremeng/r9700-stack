@@ -1,5 +1,27 @@
 # Changelog
 
+## Monitor 页的宽度预算：四个 slot 的尾巴搬进 tooltip，`tip()` 成为 `slot()` 的邻居；一份不需要机器就能渲染的载荷（2026-12-07）
+
+`tests/render-pages.sh` 开始调两个渲染器之后，顺手把 `serve/web/monitor.{html,js,css}`（630 / 2010 / 272 行）按 About 的同一套办法梳了一遍。四个带（Now / Recent / Requests / Hardware），harness 按 markup 声明收 slot 清单，所以清单不会跟页面走散。
+
+**决定它的数字**：四联卡最紧的一列是 **24 个字符**，最宽是 44。`class="slot"` 用 `nowrap` + 省略号换卡片高度——**超宽的行不是换行，是被剪**，而剪掉的那截除了搬去别处没人拿得到。本机实测 4 个 slot 越界：
+
+| slot | 原来 | 现在 |
+|---|---|---|
+| `waiting` | `0 waiting · 0 preempted in the window · 27 since launch · 3 swapped` **55** | `0 waiting · 0 preempted` 23 |
+| `prompt-toks` | `11,240 prompt tok/s read (credited at request end) · 4.1% served from cache` **45** | `11,240 prompt tok/s` 14 |
+| `gate-flow` | `inflight 0 · polls 4,210 · prem 7` **33** | `inflight 0 · prem 7` 19 |
+| `req-rate` | `5.2/min at the end of the ring` **28** | `5.2/min` 6 |
+
+被吃掉的两条正是要紧的：`waiting` 的省略号吃的是**能预感疼痛的那两个数**（一次抢占等于整段 re-prefill：本机上最早那两次是 160k 提示 + 池满 100%，代价 20.9 s / 30.2 s 首 token 和 14.8 / 3.4 tok/s 解码），`prompt-toks` 吃的是「vLLM 什么时候才记 `prompt_tokens_total`」这个前提——180,066 token 的 prefill 全程读 0 tok/s，然后在单个 2 s 轮询里读成 89,580。**一个读者需要先相信才需要的前提，最不该放在省略号后面。**
+
+于是把文件自己注释里写着的约定真的执行了：**屏上短，其余进 title**。`serve/web/common.js` 里 `slot()` 旁边新增 `tip(id, tail)`——首次调用时把 **markup 自己的 title** 存为 base 再追加（从元素当前 title 追加会每分钟长出 45 条从句）。**durable 的句子留在 `monitor.html`**（`waiting` 的窗口限定、`prompt-toks` 的记账时机），只有轮询期算出来的东西才追加（capacity/deferred 拆分、since-launch 总数、swapped、cache 占比、req/min、polls 数）。
+
+结果：**没有一个 slot 超过 24 字符**，而且 harness 新增一条规则把它钉住——**超长且无 title 的行是 BAD**，因为剪掉是无声的。
+
+**一份不需要机器的载荷**：`tools/monitor-fixture.py --synth` 补上字段级兜底补不了的四样——journal 行、卡、轮询环、引擎版本——外加 About 那一半的 `argv`/`env`/`config._all`/`meta`，所以**一份载荷现在同时证明两页**。12 行覆盖每个 `LEN_BANDS` 带 + 一条被抢占的 160k + 一条 503 + 一条命中缓存的重复；环是快 90 / 慢 360 点，1 h 按钮才有东西可变；4 张卡里含 `c3:00.0`，因为 fault 块点了那个 bus 而 harness 会因「没有卡行带这个 bus」报 BAD。它**只填缺口**：活机器自己的卡、环和版本仍然优先——同一条命令在机器上给真判决，在机器外给完整判决。有 `--synth` 之前，空笔记本会为**渲染完好的页面**报 4–5 个 BAD；之后 `bash tests/render-pages.sh` 在没有 GPU、没有 serve、没有 journal、没有 venv 的机器上 `render: ok` 退出 0。
+
+**记录**：`notes/webui.md` 新增「2026-12-07 — the Monitor's width budget」一节（宽度预算、搬了什么、为什么是这四条、synth 载荷的构造理由）。**测试**：`tests/test_render_pages.py` 9 → **16**（合成载荷带两页的块、故障点名 bus 必须有卡行、两条环长度必须不同、只填缺口、两页 harness 退出 0、**被剪的行必须有去处**、两个越界 slot 不再 BAD）；`tests/test_webui.py` 更新 3 条检查并把 `(credited at request end)` 的归属改到 markup，**本机 451 条可跑检查，FAIL 集合与 HEAD 完全一致**（12 个都是本机环境：无 `ps` 输出解码、无 GPU）。
 ## 页面渲染能力**有人叫了**：`tests/render-pages.sh` 一条命令渲染两页，setup 步骤 6 欠它——**和 sidecar 是同一类缺口**（2026-12-07）
 
 **缺口形状完全一样**：`tests/render-about.mjs` 和 `tests/render-monitor.mjs` 用 node 的 `vm` 把资产 JS 对着载荷跑，**不需要浏览器、GPU 或 venv**，能力一直在——但**几周里没有任何东西调它们**。上一轮修的 CPU sidecar 组是「能力存在，没人叫它」，这是同一个句子的另一个主语：**没人跑的页面检查会烂掉**，因为「最后一次手动跑」就是「最后一次有人知道页面还渲染得出来」。`notes/webui.md` 记着两个 ReferenceError 把整张卡刷空而屏幕上没有任何报错——正是这个 harness 能抓、静态解析看不见的类别。

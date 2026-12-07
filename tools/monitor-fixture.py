@@ -224,6 +224,86 @@ def main(argv):
     # about to be handed these N, and the render harness checks the chips against a recount of the rows. A block
     # that describes a different set than the list beside it is the failure mode (the card would be self-
     # inconsistent and the check would pass anyway).
+    # --synth: a box with nothing on it still has to render. Everything above is a FALLBACK for a field a live
+    # serve would have answered; what it cannot fall back on is the box itself -- no journal, no cards, no poll
+    # ring, no engine version -- and without those four the harness reports 4-5 BADs from a page that renders fine
+    # (measured 2026-12-07). --synth supplies exactly those, deterministically, so `bash tests/render-pages.sh`
+    # works on a laptop with no GPU, no serve and no journal. It fills GAPS only: a live box's own cards, ring and
+    # version still win, so the same command gives a real verdict on the box and a complete one off it.
+    if "--synth" in argv:
+        if not keep:
+            # 12 rows, one per context band plus the three states the list exists for: a preempted 160k prompt, a
+            # 503 and a cached-prefix repeat. Bands come from LEN_BANDS so a change to them moves the fixture.
+            plan = [(512, 64), (3_000, 220), (20_000, 900), (60_000, 1400), (150_000, 600), (250_000, 300),
+                    (8_000, 1800), (90_000, 400), (300_000, 256), (1_500, 80)]
+            for i, (ptok, ctok) in enumerate(plan):
+                st = 1769990000 + i * 137
+                keep.append({"id": f"cmpl-{1000 + i}", "seq": i + 1, "path": "/v1/chat/completions",
+                             "model": "Qwen4-35B-A3B-FP8-MXFP4", "state": "done", "started_at": st,
+                             "wallclock_s": round(ctok / 180 + 2, 2), "first_token_s": round(0.4 + i * 0.11, 2),
+                             "load_s": 0.05, "queue_s": round(0.02 * i, 3), "stream": i % 2 == 0,
+                             "http_status": 200, "response_format": "stream" if i % 2 else "none",
+                             "usage": {"prompt_tokens": ptok, "completion_tokens": ctok,
+                                       "prompt_tokens_details": {"cached_tokens": ptok // 2 if i % 3 == 0 else 0}},
+                             "timings": {"predicted_per_second": round(150 + i, 1),
+                                         "prompt_per_second": round(9000 + i * 137, 1)},
+                             "boot": "1769990000-4242"})
+            keep.append({"id": "cmpl-1999", "seq": 900, "path": "/v1/completions", "state": "preempted",
+                         "model": "Qwen4-35B-A3B-FP8-MXFP4", "started_at": 1769992000, "wallclock_s": 18.4,
+                         "first_token_s": 10.7, "load_s": 0.05, "queue_s": 3.2, "stream": True,
+                         "http_status": 200, "response_format": "stream",
+                         "usage": {"prompt_tokens": 160_000, "completion_tokens": 120,
+                                   "prompt_tokens_details": {"cached_tokens": 0}},
+                         "timings": {"predicted_per_second": 42.0, "prompt_per_second": 14_900.0},
+                         "boot": "1769990000-4242"})
+            keep.append({"id": "cmpl-2000", "seq": 901, "path": "/v1/chat/completions", "state": "error",
+                         "model": "Qwen4-35B-A3B-FP8-MXFP4", "started_at": 1769992100, "wallclock_s": 0.9,
+                         "first_token_s": None, "load_s": 0.04, "queue_s": 0.0, "stream": False,
+                         "http_status": 503, "response_format": "none", "usage": None, "timings": None,
+                         "boot": "1769990000-4242"})
+            keep.sort(key=lambda r: -(r.get("started_at") or 0))
+        for r in keep:
+            r.setdefault("shared_decode", 1.0)
+        # Cards: four, one of which is the bus the fault block above names -- the harness fails a fault note whose
+        # bus no card row carries, and an empty gpus list is the shape a downed box leaves behind.
+        if not status.get("gpus"):
+            status["gpus"] = [{"idx": i, "name": "Radeon AI PRO R9700", "bus": b,
+                               "util": 96 - i, "vram_used": 30.4 * 2**30, "vram_total": 31.86 * 2**30,
+                               "temp": 64 + i, "power_w": 299 - i, "fan_pct": 41}
+                              for i, b in enumerate(("c1:00.0", "c2:00.0", "c3:00.0", "c4:00.0"))]
+        # A header with a version in it: brandStack() takes the dotted token from engine.vllm_version and labels
+        # it, so a payload without one leaves the page unable to name the engine -- and that is a BAD, not a NOTE.
+        status.setdefault("engine", {"vllm_version": "vllm 0.33+rocm10 (this process)"})
+        status.setdefault("stack", {"plugin": "0.4.5", "vllm": "0.33", "commit": "44c2da9",
+                                    "branch": "master", "dirty": False})
+        # Two rings, different lengths: the 1 h button reads history_slow and the harness fails it when pressing
+        # the button changes nothing, which an empty or equal-length ring cannot fail usefully.
+        if not status.get("history"):
+            t = 1769990000
+            status["history"] = [{"at": t + i * 10, "gen_tok_s": 180 + i % 40, "prompt_read_tok_s": 11000 + i % 900,
+                                  "step_s": 9.8 + (i % 5) * 0.1, "running": i % 4, "kv_used_pct": 12 + i % 4,
+                                  "requests_per_min": 3 + i % 3, "accept_pct": 74.0} for i in range(90)]
+        if not status.get("history_slow"):
+            t = 1769990000
+            status["history_slow"] = [{"at": t + i * 60, "gen_tok_s": 170 + i % 60,
+                                       "prompt_read_tok_s": 10000 + i % 700, "step_s": 10.1 + (i % 7) * 0.1,
+                                       "running": i % 5, "kv_used_pct": 14 + i % 5,
+                                       "requests_per_min": 2 + i % 4, "accept_pct": 73.0} for i in range(360)]
+        # What the About page reads and the Monitor page does not: the launch's own argv, the process env, the
+        # engine's resolved config and the flags it resolved. No serve answers these, and a page handed none of
+        # them renders three empty blocks and a BAD -- so the same fixture proves BOTH pages.
+        status.setdefault("argv", ["python3", "-m", "vllm", "serve", "/models/pack", "--tensor-parallel-size", "4",
+                                   "--max-model-len", "262144", "--port", "8080", "--language-model-only"])
+        status.setdefault("env", {
+            "file": {"path": str(Path.home() / ".config/r9700-stack/native.env"), "exists": True,
+                     # HOST is the bind address and the About page must show it when the file carries it: it is
+                     # the one var a reader checks first, because it decides what "connect here" means.
+                     "vars": {"HOST": "127.0.0.1", "CTX": "262144", "TP": "4", "PORT": "8080", "MTP": "2"}},
+            "vars": {"CTX": "262144", "TP": "4", "VLLM_USE_V1": "1"}})
+        status.setdefault("config", {"_all": {"VLLM_USE_V1": "1", "MAX_MODEL_LEN": "262144",
+                                              "TENSOR_PARALLEL_SIZE": "4", "R9K_FP8_MOE_TO_MXFP4": "1",
+                                              "SPECULATIVE_CONFIG": "mtp, num_speculative_tokens=2"}})
+        status.setdefault("meta", {"mm_effective": "off", "reasoning": "off"})
     if "--no-lengths" in argv:
         status.pop("lengths", None)
     else:

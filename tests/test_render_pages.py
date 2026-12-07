@@ -127,5 +127,78 @@ class AgainstAPayload(unittest.TestCase):
         self.assertNotIn("a claim it does not make", out)
 
 
+class ThePayloadItMakesIsACompleteProof(unittest.TestCase):
+    """tools/monitor-fixture.py --synth: the four things no fallback can supply and no box may be missing."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="r9k-synth-")
+        self.out = os.path.join(self.tmp, "pages.json")
+        r = subprocess.run(["python3", os.path.join(ROOT, "tools", "monitor-fixture.py"), "/dev/null",
+                            "http://127.0.0.1:8080", self.out, "--synth"],
+                           capture_output=True, text=True, cwd=ROOT, timeout=180)
+        self.rc, self.r = r.returncode, r
+        self.payload = json.load(open(self.out)) if os.path.exists(self.out) else None
+
+    def test_it_writes_a_payload_with_no_journal_and_no_serve(self):
+        self.assertEqual(self.rc, 0, self.r.stdout + self.r.stderr)
+        self.assertTrue(self.payload)
+
+    def test_it_carries_both_pages_blocks(self):
+        st = self.payload["status"]
+        for k in ("argv", "env", "meta"):
+            self.assertIn(k, st, f"{k}: the About half is missing, so this payload proves one page not two")
+        for k in ("gpus", "history", "history_slow"):
+            self.assertIn(k, st, f"{k}: no live serve leaves this empty and the harness invents a BAD from it")
+
+    def test_a_card_carries_the_bus_the_fault_note_names(self):
+        """The harness fails a fault note whose bus no card row has -- and gpus:[] is what a downed box leaves."""
+        buses = {str(g.get("bus", "")).lower() for g in self.payload["status"]["gpus"]}
+        bycard = ((self.payload["status"].get("faults") or {}).get("by_card") or {})
+        self.assertTrue(buses)
+        for bus in bycard:
+            self.assertIn(str(bus).lower(), buses, f"faults name {bus} and no card row carries it")
+
+    def test_the_two_rings_are_different_lengths(self):
+        """Pressing the 1 h button has to change something, which an empty or equal-length ring cannot prove."""
+        st = self.payload["status"]
+        self.assertGreater(len(st["history"]), 10)
+        self.assertGreater(len(st["history_slow"]), len(st["history"]))
+
+    def test_it_fills_gaps_only(self):
+        st = self.payload["status"]
+        self.assertIn("vllm", str(st.get("engine", {}).get("vllm_version", "")),
+                      "brandStack() takes the dotted token from engine.vllm_version; without it the page cannot "
+                      "name the engine and the harness says BAD rather than NOTE")
+
+
+@unittest.skipUnless(NODE, "node is not on PATH here")
+class BothPagesRenderClean(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="r9k-both-")
+        self.out = os.path.join(self.tmp, "pages.json")
+        subprocess.run(["python3", os.path.join(ROOT, "tools", "monitor-fixture.py"), "/dev/null",
+                        "http://127.0.0.1:8080", self.out, "--synth"],
+                       capture_output=True, text=True, cwd=ROOT, timeout=180, check=True)
+
+    def test_the_render_harness_exits_zero_for_both(self):
+        for page in ("about", "monitor"):
+            r = subprocess.run([NODE, os.path.join(ROOT, "tests", f"render-{page}.mjs"), self.out],
+                               capture_output=True, text=True, cwd=ROOT, timeout=180)
+            self.assertEqual(r.returncode, 0, f"render-{page}:\n" + "\n".join(
+                l for l in r.stdout.splitlines() if l.startswith("BAD") or "no title" in l))
+
+    def test_no_slot_is_clipped_without_somewhere_to_say_what_was_clipped(self):
+        """slot() buys a card's HEIGHT with an ellipsis. A clipped line with no title is a tail nobody can reach."""
+        r = subprocess.run([NODE, os.path.join(ROOT, "tests", "render-monitor.mjs"), self.out],
+                           capture_output=True, text=True, cwd=ROOT, timeout=180)
+        self.assertNotIn("no title on a line that does not fit", r.stdout)
+        # and the two that measured 45-55 characters on 2026-12-07 are now inside the column
+        out = r.stdout
+        for slot_id in ("waiting", "prompt-toks"):
+            line = [l for l in out.splitlines() if l.startswith("  " + slot_id)]
+            self.assertTrue(line, f"{slot_id} is not in the slot table; the markup moved")
+            self.assertNotIn("BAD", line[0], f"{slot_id} still wraps: {line[0]}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

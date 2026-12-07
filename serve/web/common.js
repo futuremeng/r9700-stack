@@ -131,6 +131,23 @@ function slot(id, value, title) {
   if (title !== undefined && el.title !== title) el.title = title;
 }
 
+// A tail that belongs on the line but does not FIT the line. slot() protects a slot's SPACE by clipping; what the
+// clip eats has to be somewhere a reader can still get it, and the title is that place -- the convention this file
+// states in its own comment above. This is the same job for the tooltip: a tail composed at poll time (a
+// preemption total, a cache share, a swapped count) lands where it can be read instead of behind an ellipsis.
+//
+// The base is captured on the first call from whatever the MARKUP declared, so the durable explanation an author
+// wrote in monitor.html survives everything a poll appends to it -- and appending from a captured base rather than
+// from the element's current title is what keeps a tooltip from growing a clause per poll.
+function tip(id, tail) {
+  const el = $(id);
+  if (!el || !tail) return;
+  if (el.dataset.tipBase === undefined) el.dataset.tipBase = el.title || "";
+  const base = el.dataset.tipBase.replace(/\s*$/, "");
+  const full = base + (base ? " " : "") + String(tail).replace(/^\s*·\s*/, "");
+  if (el.title !== full) el.title = full;
+}
+
 // A qualifier hanging off a big number -- "since launch" under a value--sm stat -- must not inherit the
 // number's size. At --st-fs-xl three words become the loudest thing on the card and outvote the measurement
 // they are qualifying, which is backwards: the qualifier is a caveat on the number, not a second headline.

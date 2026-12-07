@@ -2441,3 +2441,53 @@ Launcher trap: `serve/native-flashnext.sh` prints `(log: .../vllm-HHMMSS.log)` b
 `exec "$VENV/bin/vllm"`, so the engine inherits the caller's stdout. `setup.py` redirects; a hand launch does not,
 and the printed path then does not exist. (Moving an open log file is safe: the fd follows the inode, and the engine
 kept writing after the `mv`.)
+
+## 2026-12-07 -- the Monitor's width budget, and a payload that needs no box to render against
+
+Same audit as the About page, done on `serve/web/monitor.{html,js,css}` (630 / 2010 / 272 lines) after
+`tests/render-pages.sh` started calling both renderers. Four bands -- Now, Recent, Requests, Hardware -- and the
+harness checks every `class="slot"` the markup declares, so the slot list cannot go stale against the page.
+
+### The number that decided it
+
+A four-up card holds **24 characters** in its tightest column and **44** at its widest (`inner(981)` and
+`inner(1560)` at 12 px, 0.60 per char). `class="slot"` buys the card's HEIGHT with `nowrap` + ellipsis: a line
+longer than the column does not wrap, it **clips** -- and what the clip eats is a tail nobody can reach unless it
+went somewhere else. Measured on 2026-12-07, four slots were past 24:
+
+| slot | was | now |
+|---|---|---|
+| `waiting` | `0 waiting · 0 preempted in the window · 27 since launch · 3 swapped` -- **55** | `0 waiting · 0 preempted` -- 23 |
+| `prompt-toks` | `11,240 prompt tok/s read (credited at request end) · 4.1% served from cache` -- **45** | `11,240 prompt tok/s` -- 14 |
+| `gate-flow` | `inflight 0 · polls 4,210 · prem 7` -- **33** | `inflight 0 · prem 7` -- 19 |
+| `req-rate` | `5.2/min at the end of the ring` -- **28** | `5.2/min` -- 6 |
+
+The two long ones were the ones that mattered: the ellipsis on `waiting` ate exactly the numbers that predict the
+pain (a preempted request costs a whole re-prefill; the first two seen on this box were 160k-token prompts with the
+pool at 100%, costing 20.9 s / 30.2 s first tokens and 14.8 / 3.4 tok/s decode), and the one on `prompt-toks` ate
+the caveat about *when* vLLM credits `prompt_tokens_total` -- a 180,066-token prefill read 0 tok/s for its whole
+duration and then 89,580 in a single 2 s poll. A caveat a reader needs before believing a number is the worst
+thing to put behind an ellipsis.
+
+So the convention the file already states in its own comment got applied: **short on screen, the rest in the
+title.** New helper `tip(id, tail)` in `serve/web/common.js` next to `slot()`. It captures the markup's own title
+on first call and appends to THAT base -- appending from the element's live title is what would grow a clause per
+poll, 45 polls a minute. Durable sentences (the window qualifier on `waiting`, the credit timing on
+`prompt-toks`) live in `monitor.html` where an author writes them; only what a poll computes at runtime
+(capacity/deferred split, since-launch total, swapped, cache share, req/min, polls-taken) is appended.
+
+After: **zero slots past 24 characters**, and a new harness rule holds them there -- a line longer than the column
+with no title is a BAD, because the clip is silent.
+
+### A payload that needs no box
+
+`tools/monitor-fixture.py --synth` supplies the four things no field-level fallback can: journal rows, the cards,
+the poll rings, and the engine version -- plus the About half's `argv`/`env`/`config._all`/`meta`, so ONE payload
+now proves BOTH pages. 12 rows span every `LEN_BANDS` band plus a preempted 160k prompt, a 503 and a cached repeat;
+rings are 90 points fast and 360 slow so the 1 h button has something to change; four cards are present with
+`c3:00.0` among them because the fault block names that bus and the harness fails a fault note no card row carries.
+
+It fills GAPS only -- a live box's own cards, ring and version still win -- so the same command gives a real verdict
+on the box and a complete one off it. Before `--synth`, an empty laptop rendered 4-5 BADs from a page that rendered
+perfectly; after it, `bash tests/render-pages.sh` exits 0 with `render: ok` on a machine with no GPU, no serve, no
+journal and no venv.

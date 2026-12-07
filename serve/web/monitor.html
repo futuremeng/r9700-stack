@@ -97,8 +97,13 @@ min and max (unlike the KV card, which is drawn on a fixed 0-100% axis because a
 zero is this box at idle; the shape is what tells you whether a stall is a queue or a gap in traffic."></div>
       <div class="small slot" id="waiting" title="The engine's waiting queue, split by reason when it publishes them:
 'scheduling capacity' = it wants a slot in the schedule (blocks, or the token budget of the step); 'deferred' = a
-transient constraint (LoRA budget, KV transfer, blocked status). The two sum to the total.">0 waiting · 0
-preempted</div>
+transient constraint (LoRA budget, KV transfer, blocked status). The two sum to the total.
+
+BOTH NUMBERS ON THIS LINE ARE OVER THE SELECTED WINDOW -- the button row above decides it -- because a preempted
+request costs a whole re-prefill and 'it happened just now' is not 'it happened'. The hover carries the rest: the
+capacity/deferred split, the SINCE-LAUNCH preemption total, and any swapped count. Those four clauses measured 55
+characters together on 2026-12-07 against a 24-character card, and the ellipsis was eating exactly the two numbers
+that predict the pain, so they are here instead.">0 waiting · 0 preempted</div>
       <div class="small slot" id="req-rate">—</div>
     </div>
     <div class="card">
@@ -107,7 +112,11 @@ preempted</div>
       <div class="sparkline" id="nowgen-spark" title="Generated tokens per second over the last 90 polls, autoscaled.
 The four-up card is the NOW question ("how fast is it writing now"); the same series drawn across the whole hour is
 in the Recent band, where the axis is the window rather than the ring."></div>
-      <div class="small slot" id="prompt-toks">—</div>
+      <div class="small slot" id="prompt-toks" title="Prefill tokens per second, CREDITED AT REQUEST END -- vllm:prompt_tokens_total
+is bumped when a request finishes, so a 180,066-token prefill read 0 tok/s for its whole duration and then 89,580
+in a single 2 s poll (measured on this box). The live signal during a prefill is the KV pool bar above, not this
+line; a cache share and a per-minute arrival rate land here too, appended at poll time, because 45 characters do
+not fit a 24-character card and an ellipsis eats exactly what a reader would need.">—</div>
       <div class="small slot" id="step-size" title="vllm:iteration_tokens_total, whose own HELP text says 'number of tokens
 per engine_step' but which does not behave like that at 0.32.0: it observes computed prompt tokens + generation
 tokens, and measured here one 4,893-token prompt produced 2 observations (one of 4,893, one of 4) and one

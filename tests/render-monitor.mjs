@@ -694,6 +694,19 @@ for (const id of SLOTS) {
   const line = t(id);
   if (line === null) { console.log(`BAD  no slot called ${id} was written`); process.exitCode = 1; continue; }
   const flag = line.length > TIGHT ? `  ${line.length > WIDEST ? "BAD" : "wide"} (${line.length} > ${TIGHT})` : "";
+  // A clipped line must have somewhere else to say what was clipped. slot() protects the card's HEIGHT by putting
+  // an ellipsis at the end, so a slot longer than the card eats its tail silently -- and on 2026-12-07 the two
+  // tails it ate were the ones the row exists for (a preemption total, a cache share). Short content is only half
+  // the convention; the other half is that the rest is reachable, and only the element knows.
+  // el.title is set by slot()/tip() as a property; the stub DOM keeps attributes separately -- read both or the
+  // check fails on a title the page did write, which is the same false BAD this file exists to stop reporting.
+  const el = byId.get(id) || {};
+  const tipOf = ((el.attrs && el.attrs.title) || el.title || el._title || "").trim();
+  if (line.length > TIGHT && !tipOf) {
+    console.log(`       no title on a line that does not fit: ${line.length} chars, card holds ${TIGHT} -- `
+      + "the tail is being cut and nothing says where the rest went");
+    process.exitCode = 1;
+  }
   console.log(`  ${(id + "              ").slice(0, 16)} ${line}${flag}`);
   const ab = line.match(ABBREV);
   if (ab) {

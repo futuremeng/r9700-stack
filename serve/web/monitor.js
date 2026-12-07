@@ -736,6 +736,15 @@ function renderStatus(s) {
   // danger past 85 and 95%) carries over to the line's colour, so the bar's warning job survives.
   const kv = Math.max(0, Math.min(100, live.kv_used_pct || 0));
   text("running", String(Math.round(live.running || 0)));
+  // The tail belongs on this line and does not fit it: a four-up card holds ~24 characters at a 981 px window and
+  // ~44 at 1560 px, and this string measured 55 on 2026-12-07 -- the ellipsis was eating exactly the two numbers
+  // that predict the pain. So: counts on screen, the split and the totals where a reader can hover for them.
+  const wtail = [
+    isnum(live.waiting_capacity) ? `· ${Math.round(live.waiting_capacity)} for scheduling capacity` : "",
+    isnum(live.waiting_deferred) ? `· ${Math.round(live.waiting_deferred)} deferred` : "",
+    isnum(live.preemptions_total) ? `· ${Math.round(live.preemptions_total)} preempted since launch` : "",
+    live.swapped ? `· ${Math.round(live.swapped)} swapped` : "",
+  ].filter(Boolean).join(" ");
   text("waiting", `${Math.round(live.waiting || 0)} waiting`
     // Why they wait, when this vLLM says why (0.32 does): "capacity" is waiting for scheduling capacity,
     // "deferred" is a transient constraint (LoRA budget, KV transfer, blocked status), and the two sum to the
@@ -744,20 +753,17 @@ function renderStatus(s) {
     // "nothing waiting" is a fact, not a missing value.
     + (isnum(live.waiting_capacity) ? ` · ${Math.round(live.waiting_capacity)} for scheduling capacity` : "")
     + (isnum(live.waiting_deferred) ? ` · ${Math.round(live.waiting_deferred)} deferred` : "")
-    + ` · ${fmt(rate.preemptions ?? 0)} preempted in the window`
-    // Since launch is the number that predicts the pain: vLLM v1 re-prefills a preempted request, and the first
-    // two seen on this box (160k-token prompts with the pool at 100%) cost their requests a 20.9 s / 30.2 s first
-    // token and a decode average of 14.8 / 3.4 tok/s. The window only says whether it happened just now.
-    + (isnum(live.preemptions_total) ? ` · ${Math.round(live.preemptions_total)} since launch` : "")
-    + (live.swapped ? ` · ${Math.round(live.swapped)} swapped` : ""));
+    + ` · ${fmt(rate.preemptions ?? 0)} preempted`);
+  tip("waiting", wtail);
   $("gen-toks").textContent = isnum(rate.generation_tok_s) ? fmt(rate.generation_tok_s, 1) : "—";
-  text("prompt-toks", `${isnum(rate.prompt_read_tok_s) ? fmt(rate.prompt_read_tok_s, 0) : "—"} prompt tok/s read`
-    // vLLM credits prompt_tokens_total when a request FINISHES: a long prefill reads 0 for its whole duration
-    // and then lands in one window (measured: 180,066 tokens showed as 89,580 tok/s in a single 2 s poll).
-    // The live signal during a prefill is the KV pool bar, not this line.
-    + " (credited at request end)"
-    + (isnum(live.prefix_hit_pct) && live.prefix_hit_pct > 0 ? ` · ${fmt(live.prefix_hit_pct, 1)}% served from cache` : "")
-    + (isnum(rate.requests_per_min) ? ` · ${fmt(rate.requests_per_min, 1)} req/min` : ""));
+  // 45 characters on a 24-character card: "read", the caveat and any tails were past the clip. The rate stays and
+  // the rest moves to the title, where a caveat about WHEN a counter is credited is read before it is believed.
+  text("prompt-toks", `${isnum(rate.prompt_read_tok_s) ? fmt(rate.prompt_read_tok_s, 0) : "—"} prompt tok/s`);
+  tip("prompt-toks", [
+    isnum(live.prefix_hit_pct) && live.prefix_hit_pct > 0
+      ? `· ${fmt(live.prefix_hit_pct, 1)}% served from cache` : "",
+    isnum(rate.requests_per_min) ? `· ${fmt(rate.requests_per_min, 1)} req/min` : "",
+  ].filter(Boolean).join(" "));
   // vLLM observes a latency histogram when a request FINISHES, so a window holds no observation at all
   // while a long one is in flight. The cumulative ratio is not a window mean: the page says which it shows.
   const since = s.since || {};
@@ -892,16 +898,20 @@ function renderStatus(s) {
   spark($("spec-spark"), hist.map((h) => h.drafts_per_step), anchor(hist.map((h) => h.drafts_per_step)));
   {
     const rpm = hist.map((h) => h.requests_per_min).filter(isnum);
-    slot("req-rate", rpm.length ? `${dnum(rpm[rpm.length - 1], 1)}/min at the end of the ring`
-                                : "no request counter in this ring",
-         "requests per minute, from the engine's own request counter over each poll span -- the ring behind the"
-         + ` waveform above, ${rpm.length} of ${hist.length} points carrying a number`);
+    slot("req-rate", rpm.length ? `${dnum(rpm[rpm.length - 1], 1)}/min`
+                                : "no counter in ring",
+         "requests per minute AT THE END OF THE RING -- the last value of the engine's own request counter over"
+         + " each poll span, i.e. the ring behind the waveform above, not a mean over it, and not a live rate:"
+         + ` ${rpm.length} of ${hist.length} points carrying a number`
+         + (rpm.length ? "" : ". This engine publishes no request counter in its poll series"));
   }
   $("kv-spark").dataset.tone = kv > 95 ? "danger" : kv > 85 ? "warn" : "ok";
   slot("kv-note1", isnum(live.kv_tokens)
     ? `${dnum(live.kv_tokens)} tok \u00b7 ${kv.toFixed(0)}%`
-    : "pool size not in /metrics",
-    `The pool this launch was given, and how full it is now (the waveform reaches back ${histSpan}). ` +
+    : "pool size unknown",
+    `The pool this launch was given, and how full it is now (the waveform reaches back ${histSpan}). `
+    + (isnum(live.kv_tokens) ? "" : "kv_cache config block carries no size here and /metrics published no token "
+      + "gauge, so there is no denominator to draw against; the percentage line below is the other half.") + " " +
     (kv > 85 ? "Above 85% is tight, above 95% is the limit: a request that needs blocks the pool cannot give is "
               + "preempted and re-prefilled from scratch." : ""));
   slot("kv-note2", spanAll("kv_used_pct_mean", ["1m"], "%"),
@@ -1807,11 +1817,13 @@ async function paintGate() {
   // height, and this card had no line of its own to reach the bottom. The blob publishes no per-poll HOLDS series
   // (its hist is the harm signal, drawn on the other card), so what fills the space is a line of counters the door
   // already answers with -- not a chart invented to fill space.
-  slot("gate-flow", `inflight ${dnum(g.inflight ?? 0)} \u00b7 polls ${dnum(g.polls ?? 0)}`
-       + ` \u00b7 prem ${dnum((g.gauges || {}).prem ?? 0)}`,
-       "the door's own gauges at its last poll: requests in flight through it, polls taken since it started, and"
-       + " the engine's preemption counter it reads as a harm signal (GATE_KV_HIGH / the preemption rule in"
-       + " serve/gateway.py)")
+  // 33 characters against a 24-character card: the polls count is what the line was spending its budget on, and
+  // it is also the least actionable of the three -- it says how OLD the reading is, and "fresh"/"stale" is a
+  // sentence the row above already prints. In flight and the harm signal stay; the age moves to the tooltip.
+  slot("gate-flow", `inflight ${dnum(g.inflight ?? 0)} \u00b7 prem ${dnum((g.gauges || {}).prem ?? 0)}`,
+       "the door's own gauges at its last poll: requests in flight through it, and the engine's preemption counter"
+       + " it reads as a harm signal (GATE_KV_HIGH / the preemption rule in serve/gateway.py). "
+       + `${dnum(g.polls ?? 0)} polls taken since it started, which is how old this reading is`)
   slot("gate-counters", OBS
        ? `big ${dnum(n.declared_big ?? 0)} \u00b7 small ${dnum(n.declared_small ?? 0)}`
        : hasSmall ? `expired ${dnum(n.expired || 0)} \u00b7 small ${dnum(n.small_passed)}`
