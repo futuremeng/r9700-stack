@@ -52,8 +52,13 @@ fi
 say "node: $NODE ($("$NODE" --version 2>/dev/null))"
 
 # ---- what to render against
+# An explicit FIX is the operator's choice and wins over a live door: the two AgainstAPayload tests hand it a
+# fixture for exactly one page and expect the other to SKIP, which a live payload (both pages' blocks present)
+# can never produce. Unset FIX keeps the documented order -- live first, saved fixture second.
 TARGET=""
-if [ -z "${BASE:-}" ]; then
+if [ -n "${FIX_EXPLICIT:-}" ] && [ -f "$FIX" ]; then
+  TARGET="$FIX"
+elif [ -z "${BASE:-}" ]; then
   for cand in "http://127.0.0.1:$(bash serve/lib/ports.sh 2>/dev/null | awk '/^ *DOOR/{print $2; exit}')" \
               http://127.0.0.1:8080; do
     [ -n "${cand#http://127.0.0.1:}" ] || continue
@@ -62,7 +67,7 @@ if [ -z "${BASE:-}" ]; then
 else
   TARGET="$BASE"
 fi
-if [ -z "$TARGET" ] && [ -f "$FIX" ]; then TARGET="$FIX"; fi
+if [ -z "$TARGET" ] && [ -z "${FIX_EXPLICIT:-}" ] && [ -f "$FIX" ]; then TARGET="$FIX"; fi
 # A box with nothing on it still has to render: tools/monitor-fixture.py --synth supplies the four things a live
 # serve would have answered and no fallback can -- journal rows, the cards, the poll rings, the engine version --
 # plus the About half's argv/env/config, so ONE payload proves BOTH pages. Built to a temp path, never over a

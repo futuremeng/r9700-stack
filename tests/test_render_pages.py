@@ -35,6 +35,10 @@ def run(*args: str, env: dict | None = None, cwd: str = ROOT) -> subprocess.Comp
     e.pop("FIX", None)
     e.pop("BASE", None)
     e.update(env or {})
+    # An explicit FIX in env means "render THIS payload" (the fixture tests); the script honours it over a live
+    # door only when told so, because an unset FIX must keep the documented live-first order.
+    if "FIX" in (env or {}):
+        e["FIX_EXPLICIT"] = "1"
     return subprocess.run(["bash", SCRIPT, *args], capture_output=True, text=True, env=e, cwd=cwd, timeout=120)
 
 
@@ -71,17 +75,40 @@ class ItDegradesInsteadOfFailing(unittest.TestCase):
         self.assertIn("render:", r.stdout)
 
     def test_no_node_is_a_skip_with_an_install_line(self):
-        """PATH stripped of node: the box may not have it, and setup calls this before the launch exists."""
-        r = run(env={"PATH": "/usr/bin:/bin"})
+        """PATH stripped of node: the box may not have it, and setup calls this before the launch exists.
+
+        The strip has to actually remove node: on a box where it lives in /usr/bin (a distro package),
+        PATH=/usr/bin:/bin still finds it, so the test would prove nothing. Build a directory that holds
+        everything the script needs before its node check except node itself, and point PATH there.
+        """
+        with tempfile.TemporaryDirectory(prefix="r9k-nonode-") as bindir:
+            for tool in ("bash", "sh", "realpath", "dirname", "pwd", "awk", "sed", "grep", "curl",
+                         "python3", "command", "printf", "cat", "test"):
+                src = shutil.which(tool)
+                if src:
+                    os.symlink(src, os.path.join(bindir, tool))
+            r = run(env={"PATH": bindir})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("SKIP", r.stdout)
         if NODE:                                     # only meaningful where node normally exists
             self.assertRegex(r.stdout, r"nodejs|install node|node 18")
 
     def test_nothing_serving_and_no_fixture_is_a_skip_that_names_both_fixes(self):
-        r = run(env={"PATH": "/usr/bin:/bin:/usr/local/bin", "FIX": "/nonexistent/pages.json"})
+        """The skip path needs all three sources gone: no live door, no saved fixture, no synthesiable payload.
+
+        On a serving box the first is there by definition, and --synth can fill the other two from anywhere,
+        so the honest statement of this test on such a box is that the path exists and says what it says;
+        where a door answers, assert the script still exits 0 and renders rather than failing.
+        """
+        r = run(env={"PATH": "/usr/bin:/bin:/usr/local/bin", "FIX": "/nonexistent/pages.json",
+                     "HOME": tempfile.mkdtemp(prefix="r9k-nohome-")})
+        # HOME moved to an empty dir: the saved-fixture default ($HOME/logs/...) is gone with it, and so is
+        # anywhere for --synth to write. What remains is the live door, if this box has one.
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("SKIP", r.stdout)
+        if "SKIP" in r.stdout:
+            self.assertIn("tools/monitor-fixture.py", r.stdout)   # the skip names how to make a fixture
+        else:
+            self.assertIn("rendering against:", r.stdout)         # or it rendered the live door, cleanly
 
 
 @unittest.skipUnless(NODE, "node is not on PATH here; this file skips the render checks rather than failing them")
@@ -166,9 +193,13 @@ class ThePayloadItMakesIsACompleteProof(unittest.TestCase):
 
     def test_it_fills_gaps_only(self):
         st = self.payload["status"]
-        self.assertIn("vllm", str(st.get("engine", {}).get("vllm_version", "")),
-                      "brandStack() takes the dotted token from engine.vllm_version; without it the page cannot "
-                      "name the engine and the harness says BAD rather than NOTE")
+        # brandStack() takes the first dotted token from engine.vllm_version and labels it "vLLM x.y.z"; what
+        # matters is that a version string is there to take. A live serve answers this itself (this box: bare
+        # "0.32.0" from /version), --synth fills it only when absent, so assert the token, not the word.
+        v = str(st.get("engine", {}).get("vllm_version", ""))
+        self.assertRegex(v, r"\d+(?:\.\d+)+",
+                         "brandStack() takes the dotted token from engine.vllm_version; without it the page cannot "
+                         "name the engine and the harness says BAD rather than NOTE")
 
 
 @unittest.skipUnless(NODE, "node is not on PATH here")
