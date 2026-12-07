@@ -484,6 +484,10 @@ function render() {
     .split("{{KEY}}").join(kp);
   // The API reference: the same {{BASE}} / {{FRONT}} substitution as the curl blocks above, because its
   // examples carry the same markers and an unswept marker is a reader pasting a template.
+  // The reference lives on the Connect card (it is where a caller looks), so it has to hide itself when this
+  // payload does not describe the perception layer: a reference to a front that is not running is a document
+  // about nothing, and an empty pane behind a summary is worse than no summary.
+  col("api-ref", !!(per && (per.usage || []).length));
   $("api-asr").textContent = psub(pcmd("api-asr"));
   document.querySelector("[data-copy-target=api-asr]").dataset.copy = psub(pcmd("api-asr"));
   text("cap-api-asr", pcap("api-asr"));

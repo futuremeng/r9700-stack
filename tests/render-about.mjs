@@ -320,14 +320,52 @@ const needCopy = ["ep-chat-model", "ep-chat-base", "agent-env", "curl", "litellm
   .concat(off("rerank") ? [] : ["ep-rerank-model", "ep-rerank-base", "ep-rerank-lbase", "curl-rerank"]);
 for (const id of needCopy) if (!cp(id)) B(`the Copy for ${id} has no payload in this render`);
 const wired = [...qsel.keys()].filter((k) => k.startsWith("[data-copy-target="));
-const empty = wired.filter((k) => !(qsel.get(k).dataset || {}).copy);
+// A dead button and a hidden one are different facts, and counting them together is how a real BAD gets trained
+// into noise: about.css withdraws an entire COLUMN when this port does not answer that family, and those
+// buttons stay wired in the DOM with an empty payload by design. Seven of them reported every single run against
+// a payload with no embedder -- the same line, every time, until a reader stopped reading it.
 const COLS = ["chat", "embed", "rerank"].filter((c) => !off(c));
+const withdrawn = new Set();
+for (const fam of ["embed", "rerank"]) {
+  if (!off(fam)) continue;                      // off() = this port does not answer that family, so CSS drops the track
+  for (const id of [`ep-${fam}-model`, `ep-${fam}-base`, `curl-${fam}`,
+                    ...(fam === "rerank" ? ["ep-rerank-lbase"] : [])]) withdrawn.add(id);
+}
+// The same rule, read off the markup instead of guessed: about.js hides a whole CARD (the perception layer's when
+// this payload describes no layer, a grid column when this port answers no family), and every button inside it is
+// empty by design. A hard-coded list of families went stale the first day a different card was hidden -- ten
+// buttons reported against a payload with no perception layer, every run, until someone stopped reading the line.
+const ABOUT_HTML = readFileSync(path.join(WEB, "about.html"), "utf8");
+const cardOf = new Map();                       // button id -> the card section it lives in
+for (const part of ABOUT_HTML.split(/(?=<section class="card)/).slice(1)) {
+  const sec = (part.match(/<section[^>]*id="([a-z0-9-]+)"/) || [])[1];
+  if (!sec) continue;
+  for (const m of part.matchAll(/data-copy-target="([A-Za-z0-9-]+)"/g)) cardOf.set(m[1], sec);
+}
+// ... and the same one level down: about.js hides a whole <details> as well (the API reference vanishes when
+// this payload describes no perception layer, and the LiteLLM pair collapses the other way). A button under a
+// collapsed-by-default summary is not empty, it is off screen; a button under a summary about.js set hidden is
+// not even that. Both are read from the markup rather than listed here.
+const blockOf = new Map();                      // button id -> <details id> it lives under, if any
+for (const m of ABOUT_HTML.matchAll(/<details id="([A-Za-z0-9-]+)">([\s\S]*?)<\/details>/g)) {
+  for (const b of m[2].matchAll(/data-copy-target="([A-Za-z0-9-]+)"/g)) blockOf.set(b[1], m[1]);
+}
+const cardHidden = (id) => { const sec = cardOf.get(id); return sec ? !!byId.get(sec)?.hidden : false; };
+const blockHidden = (id) => { const blk = blockOf.get(id); return blk ? !!byId.get(blk)?.hidden : false; };
+const key = (k) => (k.match(/data-copy-target=([A-Za-z0-9-]+)\]?/) || [, k])[1];
+const empty = wired.filter((k) => !(qsel.get(k).dataset || {}).copy);
+const isHidden = (k) => withdrawn.has(key(k)) || cardHidden(key(k)) || blockHidden(key(k));
+const emptyHidden = empty.filter(isHidden);
+const emptyShown = empty.filter((k) => !isHidden(k));
+if (emptyShown.length) B(`a Copy button on screen carries no payload: ${emptyShown.map(key).join(" ")}`);
 console.log(`\nconnect grid, columns: ${COLS.join(" / ")}`);
 for (const [row, f] of [["model", (c) => t(`ep-${c}-model`)], ["base_url", (c) => t(`ep-${c}-base`)],
                         ["litellm api_base", (c) => c === "rerank" ? t("ep-rerank-lbase") : `${ROOT}/v1`]])
   console.log(`  ${row.padEnd(16)} ${COLS.map(f).join("  |  ")}`);
-console.log(`  Copy buttons carrying a payload: ${wired.length - empty.length}/${wired.length}`
-            + (empty.length ? ` (empty: ${empty.join(" ")})` : ""));
+const shownTotal = wired.length - emptyHidden.length;                 // what is actually on screen
+console.log(`  Copy buttons on screen carrying a payload: ${shownTotal - emptyShown.length}/${shownTotal}`
+            + (emptyHidden.length ? ` · ${emptyHidden.length} in withdrawn columns, empty by design`
+               + ` (${emptyHidden.map(key).join(" ")})` : ""));
 
 // -- the alert channel card -------------------------------------------------------
 // The page is where an operator pastes a webhook, so two things have to hold. The credential never comes back --

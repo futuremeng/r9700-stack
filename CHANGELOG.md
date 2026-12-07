@@ -1,5 +1,21 @@
 # Changelog
 
+## About 页整体清晰度：API 参考搬进 Connect 卡、标题不再少数路由、harness 的 BAD 重新变贵——**本机 `render: ok`**（2026-12-07）
+
+**先能测了。** `tests/render-about.mjs` 用 `vm` 跑 about.js，**不需要浏览器**：造一份诚实的 About 载荷就能在笔记本上把整页渲染出来。第一次跑通时它报 2 个 BAD（载荷缺 mm 的 live 行），补上 `--language-model-only` 后**两种载荷都是 `render: ok`**——「新增的 API 参考真的出现在页面上」这句话从此有见证。
+
+**清点（本机量出来的）**：451 行 / 9 张卡 / 16 个粘贴窗格 / 7 个折叠区。最大的两张是 Connect（155 行 / 6 窗格 / 418 词）和 Perception（111 行 / 10 窗格 / 345 词）。
+
+**四处不清晰，四个修法**：
+
+1. **卡标题少数了路由**：写 `two HTTP endpoints`，而 front 实际答**四条**——两个端点 + `/v1/models` + `/health`。而 `/v1/models` 恰好带 `accepted_ignored`（调用方从 200 里唯一读不到的东西）。标题是**唯一保证被读的那句散文**，所以它不许少数。改成 `four routes — two endpoints plus /v1/models and /health`。
+2. **同一句话三个出处**：`http-audio` 块的注释重复了参数说明。改成**指向** API 参考——「第二份参数表就是会在其中一处变旧的那份」。curl 留着（可贴性没损失）。
+3. **API 参考搬进 Connect 卡**（用户选的方案 b）：它此前在感知卡里、离页面 66% 处、还要点两层折叠，等于在教读者「调用问题的音频那一半在另一张卡里」。现在它和 LiteLLM 配置并列在**调用方本来就会去的那张卡**上，`<details id="api-ref">` 自己可折叠；about.js 用 `col("api-ref", ...)` 在**该载荷没有描述感知层时整块隐藏**（「一份描述没在跑的 front 的文档，是关于虚无的文档」）。感知卡留一句指向，不再重复。
+4. **harness 的 BAD 会被训练成噪音**：每次渲染都报 7 个空 Copy 按钮（embed/rerank 的列被 CSS 按列撤掉，对用户无害），**同一行、每次**——而真 BAD 长得一样。现在它从 markup 里读包含关系：按钮属于哪张 `<section>`、哪个 `<details>`，那层被隐藏就不算缺陷。零感知层的载荷现在报 `6/6 on screen · 17 off screen or empty by design`，而不是 10 个假缺陷。
+
+**新检查 `tests/test_percept_api_doc.py` 从 16 项到 18 项**：参考必须**在** Connect 卡里、**不在**感知卡里（「搬回去就是一次被悄悄反转的决定」）、感知卡标题必须写出四条路由、以及 `col("api-ref", ...)` 必须存在。写这条检查时顺手抓到自己的一个 bug：`ABOUT_HTML.split(marker)[1]` 没有右界，于是**后面每张卡都算进这张卡**——「不在感知卡里」那条因此恒真。现在 `card()` 用自己的 `</section>` 收口。
+
+本机：`test_percept_api_doc` 18 绿；`test_percept` 121 绿 + 1 条既有失败（本机无 sherpa 二进制）；`test_sidecars` 40 绿；`test_quant_ab` 11 绿；`test_weight_bytes` 19 绿；`render-about.mjs` 两种载荷 `render: ok`。
 ## About 页的 ASR/TTS 从「贴什么」升级成 **API 文档**：每个端点一份参数表、响应体和全部状态码，且由 front 自己的表生成（2026-12-07）
 
 **症状**：那张卡回答的是「我贴哪一行」，不是「我能发什么、会回来什么」。一个从别的服务集成过来的调用方要的是后者——请求形状、每个参数在哪一层（form 还是 json）、是否必填、响应体长什么样、以及 400/401/404/413/415/429/500/502/503 各自**凭什么**出现。旧的 curl 块对这些一句话都没说。

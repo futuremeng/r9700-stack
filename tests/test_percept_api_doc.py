@@ -44,6 +44,13 @@ with open(os.path.join(ROOT, "serve", "web", "about.html"), encoding="utf-8") as
 with open(os.path.join(ROOT, "serve", "web", "about.js"), encoding="utf-8") as f:
     ABOUT_JS = f.read()
 
+def card(marker: str) -> str:
+    """One card's markup, bounded by its own </section>. An unbounded slice runs to the end of the file and then
+    every later card reads as part of this one -- which is how a check for "not in the perception card" passed."""
+    body = ABOUT_HTML.split(marker, 1)[1]
+    return body.split("</section>", 1)[0]
+
+
 BLOCKS = {b[0]: (b[1], b[2]) for b in USAGE.blocks() if b[0] in ("api-asr", "api-tts")}
 
 
@@ -193,14 +200,31 @@ class ItIsWired(unittest.TestCase):
                 self.assertIn(f'id="cap-{bid}"', ABOUT_HTML)
                 self.assertIn(f'pcmd("{bid}")', ABOUT_JS, "a block the page never fills is an empty pane")
 
-    def test_the_reference_is_findable_from_the_question_that_leads_readers_here(self):
-        """A document behind two collapsed details is a document nobody finds. The card's own lead paragraph has
-        to point at it, in the words a caller arriving from another service uses."""
-        self.assertIn('id="percept-api-ref"', ABOUT_HTML)
+    def test_the_reference_sits_on_the_card_a_caller_already_visits(self):
+        """It used to live two clicks into the perception card, which taught a reader that the audio half of "how
+        do I call this" was in a different place from the chat half. It is on the Connect card now, and the check
+        says so: a reference that drifts back is a decision quietly reversed."""
+        connect, percept = card('id="connect-card"'), card('id="percept-card"')
+        self.assertIn('id="api-ref"', connect, "the API reference is not on the Connect card any more")
+        self.assertNotIn('id="api-ref"', percept, "and it is duplicated back into the perception card")
         self.assertRegex(ABOUT_HTML, r"Integrating from another service")
-        # and the machine-readable half has to be mentioned, because a caller who can read a listing should not
-        # have to read prose at all
         self.assertIn("GET /v1/models", ABOUT_HTML)
+
+    def test_the_perception_card_says_what_it_actually_answers(self):
+        """The title claimed "two HTTP endpoints" while the front answers four routes -- and /v1/models is the one
+        carrying accepted_ignored, the field a caller cannot read from a 200. A title is the only prose on a page
+        that is guaranteed to be read, so it may not under-count."""
+        head = card('id="percept-card"')[:1200] if 'id="percept-card"' in ABOUT_HTML else ""
+        self.assertNotIn("two HTTP endpoints", head)
+        self.assertIn("four routes", head)
+        for route in ("/v1/models", "/health"):
+            with self.subTest(route=route):
+                self.assertIn(route, head)
+
+    def test_it_hides_with_the_layer_it_describes(self):
+        """A reference to a front that is not running is a document about nothing, and an empty pane behind a
+        summary is worse than no summary -- the Connect card is always on screen, so nothing else hides it."""
+        self.assertIn('col("api-ref"', ABOUT_JS)
 
     def test_the_address_markers_are_swept_before_anyone_pastes_a_template(self):
         for bid, (_caption, text) in BLOCKS.items():
