@@ -583,6 +583,13 @@ same label finds a lock instead of fighting the first for the same core ranges �
 `AFTER_UP_STALE` (900 s) is taken over, because a box that hard-reset mid-launch has no other way out.
 Output goes to `$HOME/logs/sidecars-<label>.log`; `tail -40` of it is the answer to "did it come up?".
 
+The other direction matters for anything measured beside a launch: `bench/quant_ab.sh` runs `serve/sidecars.sh
+STATUS` **before** it takes a single number and files the result with the arm as `sidecars-status.txt`, counting
+residents through [serve/lib/sidecar-count.awk](serve/lib/sidecar-count.awk) so the receipt and `STATUS` cannot
+drift about what "up" means. A tok/s figure without a witness for what shared the box is a number waiting to be
+re-litigated — the group spends core ranges and pinned RAM right beside the engine, which is exactly why
+`probe32.sh` gates its power sampling on `gpu_busy_percent` instead of sampling around the wave.
+
 `serve/sidecars.sh` is the group: both 0.6B serves, their two pages, the perception page, and the standalone
 Monitor page whenever the door's `PAGES` names that port — because a `PAGES` nothing starts is a `/monitor`
 that 502s. The ordering rule in [serve/cpu-sidecars.md](serve/cpu-sidecars.md) says engine first, and a launcher

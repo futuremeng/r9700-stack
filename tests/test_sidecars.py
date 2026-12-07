@@ -233,7 +233,8 @@ ck("(24) setup.py's port_map() returns the map, with this box's file applied",
 print("everything this touches still parses")
 for f in ("serve/sidecars.sh", "serve/embed.sh", "serve/embed-watch.sh", "serve/percept.sh",
           "serve/percept-watch.sh", "serve/percept-api.sh", "serve/webui.sh", "serve/gateway.sh",
-          "serve/lib/ports.sh", "serve/lib/localenv.sh", "serve/lib/after-up.sh", "stop.sh", "setup.py",
+          "serve/lib/ports.sh", "serve/lib/localenv.sh", "serve/lib/after-up.sh",
+          "serve/lib/sidecar-count.awk", "stop.sh", "setup.py",
           "serve/percept-api.py", "serve/percept-watch.py", "serve/lib/percept-usage.py"):
     p = Path(ROOT) / f
     if f.endswith(".py"):
@@ -244,6 +245,9 @@ for f in ("serve/sidecars.sh", "serve/embed.sh", "serve/embed-watch.sh", "serve/
         except SyntaxError as e:
             ok = False
         ck(f"(25) {f} parses", ok, str(e) if not ok else "")
+    elif f.endswith(".awk"):
+        rc, out = sh(f'awk -f "{p}" /dev/null')
+        ck(f"(25) {f} parses", rc == 0, out[:300])
     else:
         rc, out = sh(f'bash -n "{p}"')
         ck(f"(25) {f} parses", rc == 0, out[:300])
@@ -274,6 +278,30 @@ ck("(32) two waiters for one label: the second finds the lock instead of the sam
 rc, out = sh(f'AFTER_UP_LOCKDIR="{lockdir}" AFTER_UP_LOG="{tmp}/au2.log" bash serve/lib/after-up.sh other', env=FREE)
 ck("(33) a different label is a different lock -- two instances on one box each owe their own group",
    rc == 0 and "detached" in out and "already running" not in out, out[:400])
+
+print("serve/lib/sidecar-count.awk -- what STATUS's own rows mean, in one place")
+# bench/quant_ab.sh writes the sidecar state into its receipt: a tok/s number needs a witness for what shared the
+# box while it was taken. The counting is this file's, so STATUS and the receipt cannot drift about "up".
+_fx = os.path.join(tmp, "status.txt")
+open(_fx, "w").write(
+    "CPU sidecar group -- /x\n"
+    "ports:\n  EMBED          8090\n  running:\n"
+    "  embed          :8090   16-31   1 instance(s)\n"
+    "  rerank         :8092   32-47   0 instance(s)\n"
+    "  embed-watch    :8091   -       1 instance(s)\n"
+    "  monitor        :8081   -       2 instance(s)\n")
+rc, out = sh(f'awk -f "{ROOT}/serve/lib/sidecar-count.awk" "{_fx}"')
+ck("(34) residents, processes and names from STATUS's own rows; a 0 row is a skip, not a resident",
+   out.strip().startswith("3 4 embed embed-watch monitor"), out[:300])
+rc, out = sh(f'awk -f "{ROOT}/serve/lib/sidecar-count.awk" /dev/null')
+ck("(35) an empty STATUS is 0 0 and exit 0 -- a refusal to start is not a crash in the counter",
+   rc == 0 and out.split()[:2] == ["0", "0"], out[:200])
+_qa = open(os.path.join(ROOT, "bench", "quant_ab.sh"), encoding="utf-8").read()
+ck("(36) quant_ab.sh takes the snapshot before it measures, through the shared counter, and files it with the arm",
+   'serve/sidecars.sh STATUS >"$OUT/sidecars-status.txt"' in _qa
+   and "lib/sidecar-count.awk" in _qa
+   and _qa.index("sidecars-status.txt") < _qa.index("run depth_curve")
+   and r'\"sidecars\": {' in _qa, _qa[:300])
 
 print("FAIL" if fail else "all checks passed")
 sys.exit(1 if fail else 0)

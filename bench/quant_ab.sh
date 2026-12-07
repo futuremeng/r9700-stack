@@ -117,6 +117,36 @@ if [ "$DRY" != "1" ]; then
   "$PY" bench/warmup.py "$BASE" >/dev/null 2>&1 || echo "  (warmup did not run clean; first numbers may be cold)"
 fi
 
+# ------------------------------------------------- what else was running while we measured
+# The CPU sidecar group spends core ranges and pinned RAM beside the engine (serve/cpu-sidecars.md), so "the
+# sidecars were up" is part of the conditions a tok/s number was taken under -- the same reason probe32.sh gates
+# its power sampling on gpu_busy_percent instead of sampling around the wave. It used to be a thing an operator
+# remembered. Now it is a file: a receipt that cannot say what shared the box is a number without a witness.
+SC_RES="0 0"; SC_NAMES=""                       # what index.json reports when no snapshot was taken
+if [ "$DRY" = "1" ]; then
+  say "sidecar snapshot  ::  bash serve/sidecars.sh STATUS -> $OUT/sidecars-status.txt  (DRY: not taken)"
+elif [ "${SIDECARS:-auto}" = off ] || [ "${NOSIDECARS:-0}" = 1 ]; then
+  say "sidecar snapshot  ::  skipped: SIDECARS=off by request -- running without the group is a condition worth"
+  echo "                     recording too, not a gap"
+  mkdir -p "$OUT"; echo "SIDECARS=off: no group was brought up for arm '$LABEL'" >"$OUT/sidecars-status.txt"
+  echo "sid 0 0" >/dev/null                     # SC_RES/SC_NAMES stay at their zero init: nothing was up by request
+else
+  say "sidecar snapshot  ::  what is up beside the engine, before a single token is measured"
+  mkdir -p "$OUT"
+  bash serve/sidecars.sh STATUS >"$OUT/sidecars-status.txt" 2>&1 \
+    || echo "  (STATUS exited nonzero; the file above is still the record)"
+  # One awk program, so the receipt and `STATUS` cannot drift about what "up" means: it reads STATUS's own
+  # "N instance(s)" rows and answers residents, processes and names -- serve/lib/sidecar-count.awk.
+  read -r SC_RES SC_PROC SC_NAMES <<<"$(awk -f "$ROOT/serve/lib/sidecar-count.awk" "$OUT/sidecars-status.txt" 2>/dev/null || echo "0 0")"
+  SC_RES=${SC_RES:-0}; SC_PROC=${SC_PROC:-0}
+  echo "  residents up: $SC_RES resident(s), $SC_PROC process(es): ${SC_NAMES:-none}"
+  if [ "$SC_RES" = 0 ]; then
+    echo "  WARNING: no resident sidecar reported. The A/B is still valid against another arm taken the same way,"
+    echo "  but a comparison against a number recorded while the group WAS up is not the same box."
+    echo "  Bring it up: bash serve/sidecars.sh   (log: \$HOME/logs/sidecars-<label>.log)"
+  fi
+fi
+
 # ----------------------------------------------------------------------------------------- measurements
 run depth_curve "$PY" bench/depth_curve.py "$BASE" "$DEPTH" "${MAXOUT:-128}"
 run probe32 env PROBE_OUT="$OUT/probe32.txt" bash bench/probe32.sh
@@ -156,6 +186,9 @@ if [ "$DRY" != "1" ]; then
     echo "  \"arm_env\": \"$ARM_ENV\","
     echo "  \"plugin_version\": \"$("$PY" -c 'import r9700_vllm; print(r9700_vllm.__version__)' 2>/dev/null || echo unknown)\","
     echo "  \"git\": \"$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)\","
+    # what shared the box while these numbers were taken. A receipt that cannot say is a number without a witness.
+    echo "  \"sidecars\": {\"status_file\": \"sidecars-status.txt\", \"requested\": \"${SIDECARS:-auto}\","
+    echo "                \"residents\": ${SC_RES%% *}, \"processes\": ${SC_RES##* }, \"names\": \"${SC_NAMES:-}\"},"
     echo "  \"files\": ["
     first=1
     for f in "$OUT"/*; do
