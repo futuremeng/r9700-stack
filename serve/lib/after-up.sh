@@ -32,6 +32,17 @@
 #                                 the engine's own startup for CPU while the checkpoint is still loading
 #   AFTER_UP_LOG=path             where the group's output goes (default $HOME/logs/sidecars-<label>.log)
 #   AFTER_UP_LOCKDIR=path         where the one-waiter-per-box lock lives
+#   AFTER_UP_PAGES=0              do not render the pages afterwards (default 1: both pages get rendered against
+#                                 whatever just came up, into the same log)
+#
+# WHY THE PAGES COME ALONG. tests/render-pages.sh proves serve/web/about and serve/web/monitor under node's vm --
+# no browser, no GPU -- and until 2026-12-07 it was run by hand, or by setup.py step 6 when someone answered its
+# prompt. A launch is the moment the question is worth asking and the only moment it can be answered honestly:
+# the pages are up, the engine is answering, and the payload the render reads is THIS launch's. Attaching it here
+# costs nothing on a box without node (the script prints its own SKIP and exits 0) and costs nothing when a page
+# is broken (the BAD goes in the log, the launch already finished its exec). Both facts are why this is a tail
+# rather than a gate: a launch that dies because its own monitor will not render is a launch that teaches people
+# to skip the monitor.
 #
 # THE LOCK. Four ranks, one box, and a launcher that can be run twice by hand: two waiters both answering
 # /health would each start the group and the second would fight the first for the same core ranges. The lock is
@@ -50,13 +61,35 @@ mkdir -p "$(dirname "$LOG")" 2>/dev/null
 
 say() { printf '  after-up: %s\n' "$*"; }
 
+# The pages, rendered against whatever just came up. Same shape as the group: skipped is printed, never silent,
+# and never fatal -- a launch must not inherit a failure from a proof nobody asked for, here from node.
+pages() {
+  if [ "${AFTER_UP_PAGES:-1}" = 0 ]; then
+    say "pages: skipped (AFTER_UP_PAGES=0); by hand: bash tests/render-pages.sh"
+    return 0
+  fi
+  if [ ! -f "$ROOT/tests/render-pages.sh" ]; then
+    say "pages: skipped (no tests/render-pages.sh under $ROOT; a partial checkout)"
+    return 0
+  fi
+  echo "-- rendering both pages against what just came up (node is optional: the script says why if it has none)"
+  bash "$ROOT/tests/render-pages.sh" 2>&1
+  rc=$?
+  if [ "$rc" = 0 ]; then echo "-- both pages rendered clean"
+  else echo "-- a page reported a BAD, above; the launch is unaffected and the fix is in serve/web/"; fi
+  return 0
+}
+
 # ---- should this launch bring the group up at all?
 if [ "${DRY:-0}" = 1 ] || [ "${METAONLY:-0}" = 1 ]; then
-  say "skipped: a preview (${DRY:+DRY}${METAONLY:+METAONLY}) starts nothing -- see serve/sidecars.sh DRY=1 for the plan"
+  say "skipped: a preview (${DRY:+DRY}${METAONLY:+METAONLY}) starts nothing -- nothing to render against, and "
+  say "         the group's own plan is serve/sidecars.sh DRY=1. By hand afterwards: bash tests/render-pages.sh"
   exit 0
 fi
 if [ "${SIDECARS:-auto}" = off ] || [ "${NOSIDECARS:-0}" = 1 ]; then
   say "skipped: ${NOSIDECARS:+NOSIDECARS=1}${NOSIDECARS:-}SIDECARS=${SIDECARS:-off}. By hand: bash serve/sidecars.sh"
+  # No group does not mean no engine: a launch on SIDECARS=off still has two pages to prove.
+  { echo "-- SIDECARS=off: no group, but the pages still owe a render"; pages; } >>"$LOG" 2>&1
   exit 0
 fi
 if [ ! -f "$ROOT/serve/sidecars.sh" ]; then
@@ -87,7 +120,8 @@ trap 'rmdir "$LOCK" 2>/dev/null' EXIT
 if [ "${AFTER_UP_FOREGROUND:-0}" = 1 ]; then
   bash "$ROOT/serve/sidecars.sh" 2>&1 | tee -a "$LOG"
   rc=${PIPESTATUS[0]}
-  say "group bring-up finished (exit $rc), log $LOG"
+  { echo "-- the group is up (exit $rc); now the pages"; pages; } 2>&1 | tee -a "$LOG"
+  say "group bring-up finished (exit $rc), pages rendered, log $LOG"
   exit "$rc"
 fi
 
@@ -100,6 +134,8 @@ fi
   rc=$?
   echo "-- sidecars.sh exited $rc at $(date -u +%FT%TZ)"
   [ "$rc" != 0 ] && echo "-- the group is not fully up; STATUS: bash serve/sidecars.sh STATUS  (fix: $LOG)"
+  echo "-- the group's turn is done; the pages render against what is now answering"
+  pages
   rmdir "$LOCK" 2>/dev/null
 ) >>"$LOG" 2>&1 &
 waiter=$!
@@ -107,4 +143,5 @@ disown "$waiter" 2>/dev/null || true
 
 say "the CPU sidecar group comes up after /health, detached (pid $waiter), log $LOG"
 say "  what is in the group:  bash serve/sidecars.sh STATUS      what actually came up: tail -40 $LOG"
+say "  what the pages say:    same file -- 'both pages rendered clean' or the BAD above it"
 exit 0

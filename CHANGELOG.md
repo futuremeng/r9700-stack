@@ -1,5 +1,27 @@
 # Changelog
 
+## 启动之后**页面自己会被渲染**：`after-up.sh` 的 `pages()` 尾挂，`AFTER_UP_PAGES=0` 可拒（2026-12-07）
+
+`tests/render-pages.sh` 上一轮才被 `setup.py` 步骤 6 问到一次——而**页面渲染唯一能诚实回答的时刻是 launch 本身**：页面起来了、引擎在应答、而渲染器读到的载荷就是**这一次** launch 的。此前它只在「有人手动跑」或「有人回答了 setup 的提问」时跑，**唯一值得检查的那个时刻欠着任何东西**。
+
+现在 `serve/lib/after-up.sh` 里新增 `pages()`，在 sidecar 组起来**之后**跑 `tests/render-pages.sh`，**判决和组的 bring-up 进同一个 `$HOME/logs/sidecars-<label>.log`**——一次 `tail` 回答两个问题。
+
+**它是尾巴，不是闸门**：一个因为「自己的 monitor 渲染不出来」而死掉的 launch，是在教人跳过 monitor。所以
+
+| 情形 | 行为 |
+|---|---|
+| 没装 node | `render-pages.sh` 自己打印 SKIP 并 exit 0，launch 无感 |
+| `AFTER_UP_PAGES=0` | 打印跳过 + 手跑命令（`bash tests/render-pages.sh`） |
+| `SIDECARS=off` / `NOSIDECARS=1` | **仍然渲染**——没有组不等于没有引擎；日志写「the pages still owe a render」 |
+| 没有 `tests/render-pages.sh`（部分 checkout） | 打印跳过，不装作检查过了 |
+| `DRY=1` / `METAONLY=1` | **什么都不渲染**——什么都没起来，就没有可对的东西 |
+| 分离 waiter vs `AFTER_UP_FOREGROUND=1` | **两条路径都跑**（`native.sh` 的 `exec` 之后没人能替它跑；`relaunch.sh` 的前台路径同样） |
+
+**实测**（本机，无 GPU）：`SIDECARS=off` 路径下日志结尾是 `-- both pages rendered clean`；`AFTER_UP_PAGES=0` 打印 `pages: skipped (AFTER_UP_PAGES=0); by hand: bash tests/render-pages.sh`；`DRY=1` 日志里**没有任何 render 行**且指向 `serve/sidecars.sh DRY=1`。
+
+**测试**：`tests/test_sidecars.py` 40 → **47 条**（(41) 渲染器确实被点名、(42) 两种模式都跑且调用只在 `pages()` 里定义一次、(43) 文件头写明 knob 与「为什么是尾巴」、(44) 组关掉仍欠渲染、(45) 判决进同一份回执、(46) 拒答时打印手跑命令、(47) 预览什么都不渲染）。顺手把该文件**撞号的检查编号**理顺：after-up 段 27–33 顺延到 48–54，新段占 41–47。
+
+**文档不再复述代码**：`serve/cpu-sidecars.md` 的表格段落新增「同一个钩子渲染两页、进同一个文件」以及那三种「打印而非静默」的跳过；`README.md` 的页面段新增一条命令 `bash tests/render-pages.sh`、它的三个载荷来源、以及 after-up 的挂载点，并把**宽度预算**（24 字符/最紧列、被剪的 slot 必须有 tooltip）指向 `notes/webui.md`。`tests/test_readme.py` 仍 PASS（59 条路径全部存在）。
 ## Monitor 页的宽度预算：四个 slot 的尾巴搬进 tooltip，`tip()` 成为 `slot()` 的邻居；一份不需要机器就能渲染的载荷（2026-12-07）
 
 `tests/render-pages.sh` 开始调两个渲染器之后，顺手把 `serve/web/monitor.{html,js,css}`（630 / 2010 / 272 行）按 About 的同一套办法梳了一遍。四个带（Now / Recent / Requests / Hardware），harness 按 markup 声明收 slot 清单，所以清单不会跟页面走散。

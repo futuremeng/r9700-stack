@@ -931,7 +931,13 @@ card's badge pins a copyable account of the chain, each port's rating, the total
 What the page's own JavaScript renders can be checked against a live serve without a browser:
 `node tests/render-monitor.mjs` and `node tests/render-about.mjs` run `serve/web/monitor.js` and `about.js` unmodified
 in a stub DOM and print the cards and the request rows — that is how the merged page's empty configuration sections got
-found (the in-process plugin in that serve predated the card, which the source tree cannot show). `tests/test_webui.py`
+found (the in-process plugin in that serve predated the card, which the source tree cannot show). One command runs
+both, and brings the pages along with every launch: `bash tests/render-pages.sh` picks the live door, a saved
+fixture, or a synthesised payload (`tools/monitor-fixture.py --synth`: 12 request rows across every context band,
+the cards, the poll rings, no GPU needed), and `serve/lib/after-up.sh` runs it once the engine answers so the
+verdict lands in the same log as the sidecar group's bring-up. The width budget it enforces — a four-up card holds
+24 characters in its tightest column, so a clipped slot must have a tooltip saying what was clipped — is
+[notes/webui.md](notes/webui.md). `tests/test_webui.py`
 pins the payload identities and the four-screen order, and `tests/test_readme.py` checks that every number in the
 figure captions above is a number the drawn figure actually contains. None of it covers CSS, fonts or layout, which
 need a real browser. Where every number on the two pages comes from, and what cannot be answered per request from

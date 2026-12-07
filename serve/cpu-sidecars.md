@@ -85,8 +85,18 @@ one program shared by the receipt and `STATUS`, so neither can invent a second m
 receipt prints which comparisons survive and which do not; `SIDECARS=off` writes a file too, because running
 without the group is a condition worth recording and not a gap.
 
+**The same hook renders the two pages, into the same file.** A launch is the only moment a page render can be
+answered honestly -- the pages are up, the engine is answering, and the payload `tests/render-pages.sh` reads is
+*that* launch's -- and before 2026-12-07 it ran by hand or when someone answered `setup.py`'s prompt, so the one
+moment worth checking owed nothing. It is a tail and not a gate: node may not be installed (the renderer prints
+its own SKIP and exits 0), and a launch that dies because its own monitor will not render is a launch that teaches
+people to skip the monitor. `AFTER_UP_PAGES=0` declines it, naming the by-hand command; a preview renders nothing,
+because nothing came up; `SIDECARS=off` still renders, because no group is not no engine. The verdict lands in
+`$HOME/logs/sidecars-<label>.log` beside the group's own bring-up, so one `tail` answers both questions.
+
 `tests/test_sidecars.py` holds this table: checks 26–33 pin the hook into all four entry points and the lock,
-34–36 pin the counter's arithmetic and the snapshot's place in the receipt.
+41–47 pin the render tail, its knob, and the three skips that are printed instead of silent, and 34–36 pin the
+counter's arithmetic and the snapshot's place in the receipt.
 
 ## Guards
 

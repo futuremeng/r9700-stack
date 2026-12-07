@@ -47,7 +47,7 @@ def sh(script, env=None, timeout=60):
               "PERCEPT_WATCH_PORT", "PERCEPT_PORT", "WATCH_PORT", "WEBUI_PORT", "GATEWAY_PORT", "ENGINE_PORT",
               "SIDECARS", "CORES", "CTX", "LLAMA_SERVER", "LOCAL_ENV", "SIDECARS_WAIT", "MEM_FLOOR", "TASK",
               "PAGES", "AFTER_UP_LABEL", "AFTER_UP_LOG", "AFTER_UP_LOCKDIR", "AFTER_UP_FOREGROUND",
-              "NOSIDECARS", "AFTER_UP_DELAY"):
+              "NOSIDECARS", "AFTER_UP_DELAY", "AFTER_UP_PAGES"):
         e.pop(k, None)
     if env:
         e.update(env)
@@ -260,24 +260,75 @@ print("serve/lib/after-up.sh -- whether a launch owes the group, and the one-wai
 for f in ("serve/native.sh", "serve/serve.sh", "bench/relaunch.sh"):
     _src = open(os.path.join(ROOT, f), encoding="utf-8").read()
     ck(f"(26) {f} names the after-up hook", "lib/after-up.sh" in _src, _src[-300:])
-ck("(27) the launcher that ends in `exec vllm serve` uses the detached waiter, not an ordered call",
+ck("(48) the launcher that ends in `exec vllm serve` uses the detached waiter, not an ordered call",
    "AFTER_UP_FOREGROUND" not in open(os.path.join(ROOT, "serve", "native.sh"), encoding="utf-8").read())
-ck("(28) relaunch.sh brings the group up in the foreground: its caller is waiting for a complete instance",
+ck("(49) relaunch.sh brings the group up in the foreground: its caller is waiting for a complete instance",
    "AFTER_UP_FOREGROUND=1" in open(os.path.join(ROOT, "bench", "relaunch.sh"), encoding="utf-8").read())
 rc, out = sh('DRY=1 bash serve/lib/after-up.sh chk', env=FREE)
-ck("(29) a preview brings up nothing and says why", rc == 0 and "skipped" in out and "DRY" in out, out[:300])
+ck("(50) a preview brings up nothing and says why", rc == 0 and "skipped" in out and "DRY" in out, out[:300])
 rc, out = sh('NOSIDECARS=1 bash serve/lib/after-up.sh chk', env=FREE)
-ck("(30) NOSIDECARS=1 exits clean and prints the by-hand command", rc == 0 and "skipped" in out
+ck("(51) NOSIDECARS=1 exits clean and prints the by-hand command", rc == 0 and "skipped" in out
    and "serve/sidecars.sh" in out, out[:300])
 rc, out = sh('SIDECARS=off bash serve/lib/after-up.sh chk', env=FREE)
-ck("(31) SIDECARS=off is the same refusal, from the group's own knob", rc == 0 and "skipped" in out, out[:300])
+ck("(52) SIDECARS=off is the same refusal, from the group's own knob", rc == 0 and "skipped" in out, out[:300])
 lockdir = os.path.join(tmp, "after-up-lock")
 rc, out = sh(f'AFTER_UP_LOCKDIR="{lockdir}" AFTER_UP_LOG="{tmp}/au.log" AFTER_UP_DELAY=0 bash serve/lib/after-up.sh same', env=FREE)
-ck("(32) two waiters for one label: the second finds the lock instead of the same core ranges",
+ck("(53) two waiters for one label: the second finds the lock instead of the same core ranges",
    rc == 0 and ("already running" in out or "detached" in out), out[:400])
 rc, out = sh(f'AFTER_UP_LOCKDIR="{lockdir}" AFTER_UP_LOG="{tmp}/au2.log" bash serve/lib/after-up.sh other', env=FREE)
-ck("(33) a different label is a different lock -- two instances on one box each owe their own group",
+ck("(54) a different label is a different lock -- two instances on one box each owe their own group",
    rc == 0 and "detached" in out and "already running" not in out, out[:400])
+
+print("serve/lib/after-up.sh -- the pages come along too, and a missing proof is a printed SKIP")
+# A launch is the only moment a page render can be answered honestly: the pages are up, the engine is answering,
+# and the payload the render reads is THIS launch's. Before 2026-12-07 tests/render-pages.sh ran by hand or when
+# someone answered setup.py's prompt, so the launch -- the moment worth checking -- owed nothing. It is a tail and
+# not a gate: a launch that dies because its own monitor will not render teaches people to skip the monitor.
+_au = open(os.path.join(ROOT, "serve", "lib", "after-up.sh"), encoding="utf-8").read()
+ck("(41) the after-up hook renders the pages after the group",
+   "tests/render-pages.sh" in _au and "pages()" in _au and _au.index("pages()") < _au.index("rmdir \"$LOCK\""))
+ck("(42) it runs in BOTH modes: the detached waiter and the foreground relaunch",
+   _au.count("pages") >= 4 and 'AFTER_UP_FOREGROUND' in _au
+   and _au.count("bash \"$ROOT/tests/render-pages.sh\"") == 1, "the call must live in pages() and be reused")
+ck("(43) the header names the knob and why it is a tail rather than a gate",
+   "AFTER_UP_PAGES=0" in _au and "tail" in _au and "teaches people" in _au, _au[:400])
+ck("(44) a launch without the group still owes a render -- no engine is not no pages",
+   "the pages still owe a render" in _au and _au.index("still owe a render") < _au.index("exit 0",
+   _au.index("still owe a render")))
+_lk = os.path.join(tmp, "au-pages-lock")
+rc, out = sh(f'AFTER_UP_LOCKDIR="{_lk}" AFTER_UP_LOG="{tmp}/au-p.log" AFTER_UP_DELAY=0 SIDECARS=off '
+             'bash serve/lib/after-up.sh pg', env=FREE)
+_log = open(os.path.join(tmp, "au-p.log"), encoding="utf-8", errors="replace").read() \
+    if os.path.exists(os.path.join(tmp, "au-p.log")) else ""
+for _ in range(40):
+    _log = open(os.path.join(tmp, "au-p.log"), encoding="utf-8", errors="replace").read() \
+        if os.path.exists(os.path.join(tmp, "au-p.log")) else ""
+    if "render" in _log:
+        break
+    time.sleep(0.5)
+ck("(45) SIDECARS=off still writes the render into the same receipt",
+   rc == 0 and "still owe a render" in _log and ("render" in _log), f"rc={rc} log={_log[-300:]}")
+_lk2 = os.path.join(tmp, "au-pages0-lock")
+rc, out = sh(f'AFTER_UP_LOCKDIR="{_lk2}" AFTER_UP_LOG="{tmp}/au-p0.log" AFTER_UP_DELAY=0 SIDECARS=off '
+             'AFTER_UP_PAGES=0 bash serve/lib/after-up.sh pg0', env=FREE)
+_p0 = open(os.path.join(tmp, "au-p0.log"), encoding="utf-8", errors="replace").read() \
+    if os.path.exists(os.path.join(tmp, "au-p0.log")) else ""
+for _ in range(20):
+    _p0 = open(os.path.join(tmp, "au-p0.log"), encoding="utf-8", errors="replace").read() \
+        if os.path.exists(os.path.join(tmp, "au-p0.log")) else ""
+    if "AFTER_UP_PAGES" in _p0 or "render" in _p0:
+        break
+    time.sleep(0.5)
+ck("(46) AFTER_UP_PAGES=0 prints the skip with the by-hand command instead of going quiet",
+   rc == 0 and "AFTER_UP_PAGES=0" in (_p0 + out) and "tests/render-pages.sh" in (_p0 + out),
+   f"rc={rc} log={_p0[-200:]}")
+_lk3 = os.path.join(tmp, "au-dry-lock")
+rc, out = sh(f'AFTER_UP_LOCKDIR="{_lk3}" AFTER_UP_LOG="{tmp}/au-dry.log" DRY=1 '
+             'bash serve/lib/after-up.sh pgd', env=FREE)
+_dry = open(os.path.join(tmp, "au-dry.log"), encoding="utf-8", errors="replace").read() \
+    if os.path.exists(os.path.join(tmp, "au-dry.log")) else ""
+ck("(47) a preview renders nothing: nothing came up, so there is nothing to render against",
+   rc == 0 and "render" not in _dry and "tests/render-pages.sh" in out, out[:300])
 
 print("serve/lib/sidecar-count.awk -- what STATUS's own rows mean, in one place")
 # bench/quant_ab.sh writes the sidecar state into its receipt: a tok/s number needs a witness for what shared the
