@@ -1,5 +1,13 @@
 *.so
 *.so.*
+
+# HIP compile intermediates under kernels/ (sources are tracked; build output is not)
+kernels/*.o
+kernels/*.bc
+kernels/*.s
+kernels/*.hipi
+kernels/*.out
+kernels/*.hipfb*
 profiling/traces/
 secrets*
 __pycache__/
