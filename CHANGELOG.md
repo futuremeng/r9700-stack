@@ -1,5 +1,25 @@
 # Changelog
 
+## 启动方式梳理：CPU sidecar 组现在**每条启动路径都会带**，判定收在 `serve/lib/after-up.sh` 一处（2026-12-07）
+
+**症状**：手启的服务只有引擎和 Monitor 页，embed / rerank / 感知页一个都没起来。**根因不是 sidecar 坏了，是没人叫它**：`serve/sidecars.sh` 的头部写着「hand-started launch 会在自己的输出末尾打印同一行」，但**四个入口里没有一个打印任何东西**——全仓只有 `setup.py` 的 step e 会调它。于是 `serve/native.sh`（生产路径）、`serve/native-flashnext.sh`（它的 shim）、`serve/serve.sh`（docker 27B/Flash-Next）、`bench/relaunch.sh`（自称「唯一认可的重启方式」）四条路径都只到引擎为止，而 `stop.sh` 那半边从来是对的——**下去的次序有人管，上来的次序没人管**。
+
+**为什么不能直接「在启动器末尾调一下」**：`serve/native.sh` 以 `exec vllm serve` 结尾，它启动的东西不可能排在引擎之后；`serve/cpu-sidecars.md` 的次序规则（上：引擎先、CPU 后；下：monitor、门、sidecar、引擎）因此必须由**观察者**实现，而不是由启动者实现。所以新增的钩子是一个**detached waiter**：它自己轮 `/health`，等到再交给 `serve/sidecars.sh`——「带什么上来」的权威仍然是 sidecars.sh，after-up 只负责判定「这次启动欠不欠」。
+
+**四条路径的接线**（`tests/test_sidecars.py` 第 26-33 项钉住）：
+
+| 入口 | 引擎 | 页面 | sidecar 组 | 怎么带 |
+|---|---|---|---|---|
+| `./setup.sh` / `setup.py` | 是 | 是 | **是** | 原有 step e，`--no-sidecars` 可拒 |
+| `serve/native.sh`（+ `native-flashnext.sh` shim） | 是 | `WEBUI=same` 进程内，否则 `webui.sh` | **是** | `exec` 之前放一个 detached waiter |
+| `serve/serve.sh`（`27b.sh` 是它的配方） | 是 | `WEBUI=1` | **是** | 同一钩子放在最后一行，容器已起 |
+| `bench/relaunch.sh` | 是 | 按 `WEBUI` | **是**，前台 | 调用方等的是「完整实例」而不是「已加载实例」 |
+
+**跳过要说出口，不要静默**：`SIDECARS=off` / `NOSIDECARS=1` 打印手启命令并 exit 0（启动不该继承一个没人要的组的失败）；`DRY=1` / `METAONLY=1` 什么都不起（预览占了端口，下一次真启动就撞——2026-11-04 那一课）；同一 label 的第二个 waiter 撞到锁而不是撞同一组 core range，锁是 `mkdir`（任何本仓跑着的文件系统上都原子、不需要守护进程清理），超过 `AFTER_UP_STALE`（900 s）的**陈旧锁被接管**而不是被尊重，因为硬复位中途死掉的机器没有别的出路。输出进 `$HOME/logs/sidecars-<label>.log`。
+
+**功能验证（本机，无 GPU）**：detached 路径真跑通——`AFTER_UP_DELAY=0 SIDECARS_WAIT=4` 下 waiter 起、日志里出现它自己的等待理由（「sidecar 在 load 窗口里被拉起来要付 checkpoint 流的 swap I/O，页面那时也没东西可读」）、`REFUSED: the engine never answered /health in 4s; nothing was started.`、`-- sidecars.sh exited 1`、以及一行指向 STATUS 和日志的修复提示，**退出后锁被释放**。加上 8 项新的源码/行为检查，`tests/test_sidecars.py` 从 25 项到 33 项，全绿。
+
+
 ## G22 S5：graphs 臂**跑通了**，而它给出的答案是**不**——DFlash2 吃掉 21% KV 池、吞吐还低 4-6%，深度漂移又回来了（窗口 2026-12-05，停 02:57:33 → 生产应答 03:24 = **26.5 分钟**，两次启动）
 
 **前两次 graphs 死因从轮子里读死了，不是猜的**：`vllm/compilation/wrapper.py` 在 wrapper 的 `__init__` 里就 `compiled_ptr: Any = self.forward`（那一刻**内部模型正在构造，插件钩子还不存在**），随后 `self._compiled_callable = torch.compile(compiled_ptr, fullgraph=True, ...)`，而它的 `__call__` 分发到这个（`VLLM_USE_BYTECODE_HOOK` 下之后直接走编译字节码）。所以**graphs 下任何 `forward` 级补丁——实例或类——都不在调用链上**；eager 永远发现不了，因为没有编译 wrapper 时 `self.forward` 就是分发点。可达钩子是 `type(inner).__call__`，所有调用方（含 `cudagraph_manager.run_pw_graph`）都经过它。层级捕获仍在编译图**内部**运行（dynamo 首次调用才 trace，那时 install 已完成），用原地 `copy_` 写预分配缓冲——这正是轮子自己从编译 forward 里取数据的写法（`_mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)`）。绿色启动的日志证据：`this model is compile-wrapped; hooking __call__ (forward is captured at construction by compilation/wrapper.py and would never be reached)`。

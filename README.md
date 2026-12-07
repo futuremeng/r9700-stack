@@ -563,16 +563,36 @@ A derived default is derived when it is read, so moving `ENGINE` moves `MONITOR`
 longer fits is a refusal that names both sides and the file to fix, not a bind error in somebody's log
 (`EMBED_PORT=8092` used to put the embedder on the reranker's socket, and the loser reported itself as up).
 
+### Which launch brings what up
+
+Every entry point owes the same obligation, and [serve/lib/after-up.sh](serve/lib/after-up.sh) is the one place
+that decides it. It is what made the sentence below true; before it, only `setup.py` kept its half.
+
+| entry point | engine | Monitor/About pages | CPU sidecar group | how |
+|---|---|---|---|---|
+| `./setup.sh` (or `setup.py`) | yes | yes | **yes** | its own step e, after `/health`; `--no-sidecars` declines |
+| `serve/native.sh` (the production launch, and `native-flashnext.sh`, a shim for it) | yes | `WEBUI=same` in-process, else `webui.sh` | **yes** | a detached waiter that polls `/health` itself — this script ends in `exec vllm serve`, so nothing it starts could come after |
+| `serve/serve.sh` (docker, 27B/Flash-Next; `27b.sh` is a recipe over it) | yes | `WEBUI=1` | **yes** | same hook at the last line, container already up |
+| `bench/relaunch.sh` (gate → launch → fingerprints) | yes | per `WEBUI` | **yes**, in the foreground | the caller is waiting for a complete instance, not a loaded one |
+| `bash serve/sidecars.sh` | — | — | by hand | the authority on *what* comes up, whichever path asked |
+
+Skips are said out loud rather than silent: `SIDECARS=off` or `NOSIDECARS=1` prints the by-hand command and
+exits 0 (a launch must not inherit a failure from a group nobody asked for), `DRY=1`/`METAONLY=1` start nothing
+because a preview that occupies a port makes the next real launch find it taken, and a second waiter for the
+same label finds a lock instead of fighting the first for the same core ranges — a stale one past
+`AFTER_UP_STALE` (900 s) is taken over, because a box that hard-reset mid-launch has no other way out.
+Output goes to `$HOME/logs/sidecars-<label>.log`; `tail -40` of it is the answer to "did it come up?".
+
 `serve/sidecars.sh` is the group: both 0.6B serves, their two pages, the perception page, and the standalone
 Monitor page whenever the door's `PAGES` names that port — because a `PAGES` nothing starts is a `/monitor`
-that 502s. `setup.py` runs it after a launch answers `/health` (`--no-sidecars` declines): the ordering rule
-in [serve/cpu-sidecars.md](serve/cpu-sidecars.md) says engine first, and a launcher that ends in
-`exec vllm serve` cannot be the one that starts what comes after. It evaluates its guards out loud —
+that 502s. The ordering rule in [serve/cpu-sidecars.md](serve/cpu-sidecars.md) says engine first, and a launcher
+that ends in `exec vllm serve` cannot be the one that starts what comes after — which is why the hook is a
+waiter and not a call. It evaluates its guards out loud —
 `MemAvailable` above `MEM_FLOOR`, one core range per serve, one port per name — and prints a row per
 component, including the reason for anything it will not start (no GGUF, a model file missing):
 
 ```
-bash serve/sidecars.sh            # bring the group up (this is what a launch does by default)
+bash serve/sidecars.sh            # bring the group up (this is what every launch path does by default)
 bash serve/sidecars.sh STATUS     # map + guards + what is running; starts nothing
 STOP=1 bash serve/sidecars.sh     # the group down; ./stop.sh walks the whole box
 DRY=1  bash serve/sidecars.sh     # the plan; nothing started, nothing fetched

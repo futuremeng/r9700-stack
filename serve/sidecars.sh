@@ -1,7 +1,10 @@
 #!/bin/bash
 # serve/sidecars.sh -- the CPU sidecar group: one command to bring it up, one to take it down, one to ask
-# what is up. It is the DEFAULT: setup.py runs it after a launch answers /health, and a hand-started launch
-# gets the same line printed at the end of its own output.
+# what is up. It is the DEFAULT, and it is the authority on WHAT comes up: every launch path calls it through
+# serve/lib/after-up.sh, which is the place that decides WHETHER a given launch owes it. That indirection was
+# added 2026-12-07 because the header used to claim "a hand-started launch gets the same line printed at the end
+# of its own output" and no launcher printed anything -- setup.py's step e was the only caller, so a launch by
+# serve/native.sh came up with the engine and the Monitor page and no embed/rerank/perception.
 #
 #   bash serve/sidecars.sh                 # bring the group up (embed, rerank, their pages, the perception page
 #                                          # and the perception layer's HTTP front)

@@ -193,3 +193,9 @@ if [ "${WEBUI:-0}" = 1 ]; then
   WEBUI_PORT=$WPORT UPSTREAM=http://127.0.0.1:${PORT:-8080} META=$META VERSION="$(printf '%s' "${IMG:-}")" \
     bash "$D/webui.sh"
 fi
+
+# The CPU sidecar group comes up after this launch's container answers /health (serve/lib/after-up.sh), the same
+# hook serve/native.sh uses -- the container is up by the time this script reaches its last line, so the waiter
+# only has to observe it. SIDECARS=off / NOSIDECARS=1 skips it; AFTER_UP_FOREGROUND=1 runs it in this shell.
+AU_D="$(dirname "$(realpath "$0")")"
+AFTER_UP_LABEL=${AFTER_UP_LABEL:-serve-${PORT:-8080}} bash "$AU_D/lib/after-up.sh" "${AFTER_UP_LABEL:-serve-${PORT:-8080}}"

@@ -46,7 +46,8 @@ def sh(script, env=None, timeout=60):
     for k in ("PORT", "MODEL", "EMBED_PORT", "EMBED_WATCH_PORT", "RERANK_PORT", "RERANK_WATCH_PORT",
               "PERCEPT_WATCH_PORT", "PERCEPT_PORT", "WATCH_PORT", "WEBUI_PORT", "GATEWAY_PORT", "ENGINE_PORT",
               "SIDECARS", "CORES", "CTX", "LLAMA_SERVER", "LOCAL_ENV", "SIDECARS_WAIT", "MEM_FLOOR", "TASK",
-              "PAGES"):
+              "PAGES", "AFTER_UP_LABEL", "AFTER_UP_LOG", "AFTER_UP_LOCKDIR", "AFTER_UP_FOREGROUND",
+              "NOSIDECARS", "AFTER_UP_DELAY"):
         e.pop(k, None)
     if env:
         e.update(env)
@@ -232,7 +233,7 @@ ck("(24) setup.py's port_map() returns the map, with this box's file applied",
 print("everything this touches still parses")
 for f in ("serve/sidecars.sh", "serve/embed.sh", "serve/embed-watch.sh", "serve/percept.sh",
           "serve/percept-watch.sh", "serve/percept-api.sh", "serve/webui.sh", "serve/gateway.sh",
-          "serve/lib/ports.sh", "serve/lib/localenv.sh", "stop.sh", "setup.py",
+          "serve/lib/ports.sh", "serve/lib/localenv.sh", "serve/lib/after-up.sh", "stop.sh", "setup.py",
           "serve/percept-api.py", "serve/percept-watch.py", "serve/lib/percept-usage.py"):
     p = Path(ROOT) / f
     if f.endswith(".py"):
@@ -246,6 +247,33 @@ for f in ("serve/sidecars.sh", "serve/embed.sh", "serve/embed-watch.sh", "serve/
     else:
         rc, out = sh(f'bash -n "{p}"')
         ck(f"(25) {f} parses", rc == 0, out[:300])
+
+print("serve/lib/after-up.sh -- whether a launch owes the group, and the one-waiter lock")
+# This file exists because four launchers claimed the group was a default and none of them called it: only
+# setup.py's step e did, so a hand launch came up with the engine and no embed/rerank/perception. The checks
+# below are the two halves of that fix -- every entry point names the hook, and the hook says out loud when it
+# will not bring the group up.
+for f in ("serve/native.sh", "serve/serve.sh", "bench/relaunch.sh"):
+    _src = open(os.path.join(ROOT, f), encoding="utf-8").read()
+    ck(f"(26) {f} names the after-up hook", "lib/after-up.sh" in _src, _src[-300:])
+ck("(27) the launcher that ends in `exec vllm serve` uses the detached waiter, not an ordered call",
+   "AFTER_UP_FOREGROUND" not in open(os.path.join(ROOT, "serve", "native.sh"), encoding="utf-8").read())
+ck("(28) relaunch.sh brings the group up in the foreground: its caller is waiting for a complete instance",
+   "AFTER_UP_FOREGROUND=1" in open(os.path.join(ROOT, "bench", "relaunch.sh"), encoding="utf-8").read())
+rc, out = sh('DRY=1 bash serve/lib/after-up.sh chk', env=FREE)
+ck("(29) a preview brings up nothing and says why", rc == 0 and "skipped" in out and "DRY" in out, out[:300])
+rc, out = sh('NOSIDECARS=1 bash serve/lib/after-up.sh chk', env=FREE)
+ck("(30) NOSIDECARS=1 exits clean and prints the by-hand command", rc == 0 and "skipped" in out
+   and "serve/sidecars.sh" in out, out[:300])
+rc, out = sh('SIDECARS=off bash serve/lib/after-up.sh chk', env=FREE)
+ck("(31) SIDECARS=off is the same refusal, from the group's own knob", rc == 0 and "skipped" in out, out[:300])
+lockdir = os.path.join(tmp, "after-up-lock")
+rc, out = sh(f'AFTER_UP_LOCKDIR="{lockdir}" AFTER_UP_LOG="{tmp}/au.log" AFTER_UP_DELAY=0 bash serve/lib/after-up.sh same', env=FREE)
+ck("(32) two waiters for one label: the second finds the lock instead of the same core ranges",
+   rc == 0 and ("already running" in out or "detached" in out), out[:400])
+rc, out = sh(f'AFTER_UP_LOCKDIR="{lockdir}" AFTER_UP_LOG="{tmp}/au2.log" bash serve/lib/after-up.sh other', env=FREE)
+ck("(33) a different label is a different lock -- two instances on one box each owe their own group",
+   rc == 0 and "detached" in out and "already running" not in out, out[:400])
 
 print("FAIL" if fail else "all checks passed")
 sys.exit(1 if fail else 0)

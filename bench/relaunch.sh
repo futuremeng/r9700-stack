@@ -47,4 +47,8 @@ grep -oE "load profile .draft.*" "$LOG" | sed 's/^/  draft: /'
 grep -oE "r9700 copies +[0-9]+ calls.*" "$LOG" | sed 's/^/  /' | sort -u | cut -c1-165
 grep -oE "r9700 stacks leaf +[0-9.]+%.*" "$LOG" | sed 's/^/  /' | sort -u | head -5 | cut -c1-125
 grep -oE "snap (target end|prestage mtp end|draft end).*" "$LOG" | sed -E 's/.*(snap )/  \1/' | sort -u | cut -c1-170
+# The CPU sidecar group, foreground: this script is already past the engine's /health by this point, and its
+# caller is waiting for a complete instance, not just a loaded one (serve/cpu-sidecars.md, the up direction).
+AFTER_UP_FOREGROUND=1 AFTER_UP_LABEL=relaunch-$LABEL bash serve/lib/after-up.sh relaunch-$LABEL
+
 [ "${PROBE32:-0}" = 1 ] && PROBE_OUT=$HOME/logs/probe-$LABEL.txt bash bench/probe32.sh

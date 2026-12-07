@@ -945,5 +945,13 @@ sys.exit(0 if any(e.name == "r9700_webui" for e in entry_points(group="vllm.endp
   fi
 fi
 [ "${DRY:-0}" = 1 ] && { echo "launch: $VENV/bin/vllm serve $MODEL ${ARGS[*]} $EXTRA"; exit 0; }
+
+# The CPU sidecar group, brought up AFTER the engine reaches serving (serve/cpu-sidecars.md). This script ends in
+# `exec vllm serve`, so nothing started below this line could come after the engine -- hence a detached waiter
+# (serve/lib/after-up.sh) that polls /health itself instead of an ordered call. Only setup.py's step e used to do
+# this, which is why a hand launch came up with the engine and the Monitor page and no embed/rerank/perception.
+AU_D="$(dirname "$(realpath "$0")")"
+AFTER_UP_LABEL=${AFTER_UP_LABEL:-native-$WPORT} bash "$AU_D/lib/after-up.sh" "${AFTER_UP_LABEL:-native-$WPORT}"
+
 echo "launch: $VENV/bin/vllm serve $MODEL ${ARGS[*]} $EXTRA  (log: $LOG)"
 exec "$VENV/bin/vllm" serve "$MODEL" "${ARGS[@]}" $EXTRA
