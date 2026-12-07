@@ -482,6 +482,14 @@ function render() {
   const psub = (txt) => txt.split("{{BASE}}").join(apiBase)
     .split("{{FRONT}}").join((phttp && phttp.front) || "")
     .split("{{KEY}}").join(kp);
+  // The API reference: the same {{BASE}} / {{FRONT}} substitution as the curl blocks above, because its
+  // examples carry the same markers and an unswept marker is a reader pasting a template.
+  $("api-asr").textContent = psub(pcmd("api-asr"));
+  document.querySelector("[data-copy-target=api-asr]").dataset.copy = psub(pcmd("api-asr"));
+  text("cap-api-asr", pcap("api-asr"));
+  $("api-tts").textContent = psub(pcmd("api-tts"));
+  document.querySelector("[data-copy-target=api-tts]").dataset.copy = psub(pcmd("api-tts"));
+  text("cap-api-tts", pcap("api-tts"));
   const httpAudio = psub(pcmd("http-audio"));
   const httpLitellm = psub(pcmd("http-litellm"));
   $("http-audio").textContent = httpAudio;

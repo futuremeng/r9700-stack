@@ -346,13 +346,19 @@ with tempfile.TemporaryDirectory() as td:
                                                "TTS_MODEL_DIR": "$MODEL_DIR/matcha"}))
     pu = _loadlib("percept-usage.py")
     ids = [b[0] for b in pu.blocks()]
+    # The two api- blocks come first: a reader who arrived by URL asks for the reference before the recipes.
+    # Both halves are marker-carrying (about.js sweeps {{BASE}} / {{FRONT}} into the reader's own address), so
+    # the rule below is about which blocks those are rather than about a prefix spelling.
     ck("the usage blocks are a fixed set of ids, because the About page's Copy buttons are wired one literal line "
-       "each (the two http- ones carry markers instead of an address, but each is still one literal line)",
-       ids == ["sh-diar", "sh-asr", "sh-aed", "sh-tts", "sh-meeting", "sh-flags",
+       "each",
+       ids == ["api-asr", "api-tts", "sh-diar", "sh-asr", "sh-aed", "sh-tts", "sh-meeting", "sh-flags",
                "http-audio", "http-litellm"], ids)
-    ck("and only the http blocks carry markers: a shell recipe with a {{MARKER}} in it would paste as braces",
-       all(("{{" in cmd) == (i.startswith("http-")) for i, _cap, cmd in pu.blocks()),
-       [i for i, cmd in ((i, c) for i, _cap, c in pu.blocks()) if ("{{" in cmd) != i.startswith("http-")])
+    # A shell recipe with a {{MARKER}} in it pastes as braces; a block about.js sweeps does not. The set is the
+    # contract: exactly the blocks the page fills through psub().
+    swept = ("api-asr", "api-tts", "http-audio", "http-litellm")
+    ck("and only the blocks about.js sweeps carry markers: an unswept {{MARKER}} pastes as braces",
+       all(("{{" in cmd) == (i in swept) for i, _cap, cmd in pu.blocks()),
+       [i for i, cmd in ((i, c) for i, _cap, c in pu.blocks()) if ("{{" in cmd) != (i in swept)])
     meet = [c for i, _cap, c in pu.blocks() if i == "sh-meeting"][0]
     ck("the meeting block is built from the same constants the Chinese recipe sentence is",
        pu.ASR_AUTO.MEETING_DIAR_EXTRA in meet and pu.ASR_AUTO.MEETING_ASR_ENGINE in meet, meet[:160])

@@ -187,6 +187,16 @@ stdlib `ThreadingHTTPServer` bound to loopback, owning the request and nothing e
 launcher the way an operator does (`TASK=asr|tts` with `INPUT` / `TEXT` / `OUT` / `OUT_TXT` / `LOG` / `JOURNAL`).
 It is the one resident piece of this layer: `serve/sidecars.sh` takes it as part of `auto`, and `stop.sh` stops it.
 
+**How a caller reads it.** Two surfaces, one truth. `GET /v1/models` on the front answers with the ids, what each
+row is, and `accepted_ignored` — the fields a request may carry and the front will take and then do nothing with,
+which is the failure a caller cannot see from a 200. On the About page, the same tables generate an API reference
+per endpoint (`serve/lib/percept-usage.py` reads `MODELS` / `ALIASES` / `IGNORED` / `TTS_MAX_CHARS` out of
+`serve/percept-api.py` rather than typing them): request shape, every parameter with where it goes and whether it
+is required, the response body, and each of 400 / 401 / 404 / 413 / 415 / 429 / 500 / 502 / 503 with what earns
+it. `tests/test_percept_api_doc.py` holds three sets equal so the document cannot outlive the code — no phantom
+parameter (every documented field is one the front reads, ignored ones included), no phantom status (every
+documented code is raised, and none raised is missing), no phantom model id.
+
 **Why a façade and not a model server.** `serve/percept.sh` is the single owner of this layer's contract: the pinned
 core ranges, the mmap-first model paths, the `MemAvailable` floor, binary resolution, the run journal. A resident
 model server would be a second copy of all of that, and a copy is what goes stale -- the same rule

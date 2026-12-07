@@ -206,7 +206,8 @@ MODEL_DIR=$HOME/models/percept    SHERPA_HOME=<one sherpa install>
 # one whose lexicons do not cover Chinese. DRY=1 still prints the
 # plan, so the flag spelling stays checkable without a runtime."""
 
-    return [("sh-diar", "Speaker diarization — who talked when", diar),
+    api = api_blocks(front)
+    return api + [("sh-diar", "Speaker diarization — who talked when", diar),
             ("sh-asr", "ASR — the default profile, and the VAD rule", asr),
             ("sh-aed", "ASR — the profile for meeting / far-field / accented speech", aed),
             ("sh-tts", "TTS — Chinese, on CPU", tts),
@@ -283,6 +284,231 @@ def http_blocks(front=None):
                     "# one capability shown twice reads as two capabilities."]
     return [("http-audio", "The two audio endpoints over HTTP", "\n".join(audio)),
             ("http-litellm", "Registering both in LiteLLM", "\n".join(litellm))]
+
+
+# ----------------------------------------------------------------------------------------- API reference
+WRAP = 68                     # about.js hard-wraps every paste block at 68; a wider line wraps inside itself
+
+
+def _wrap(text, width=WRAP):
+    """Hard-wrap every line, preserving each line's own indent. This was a no-op until 2026-12-07: it wrapped
+    only lines whose indent was non-zero and every caller passed the default, so the reference shipped at 71-82
+    columns in a 68-column pane -- which is a line wrapping itself inside a flag, the exact thing the width rule
+    exists to prevent. A continuation line gets its own line's indent, because a wrapped description indented to
+    column 2 reads as a new item."""
+    out = []
+    for line in text.split("\n"):
+        ind = len(line) - len(line.lstrip())
+        body = line[ind:]
+        if len(line) <= width:
+            out.append(line)
+            continue
+        limit = width - ind
+        rows, cur = [], ""
+        for w in body.split():
+            if cur and len(cur) + len(w) + 1 > limit:
+                rows.append(cur)
+                cur = w
+            else:
+                cur = f"{cur} {w}".strip()
+        if cur:
+            rows.append(cur)
+        out.extend(" " * ind + r for r in rows)
+    return "\n".join(out)
+
+
+def _line(prefix, msg, indent=None):
+    """A two-column row: `prefix`, then `msg` wrapped so every continuation line starts under the text beside the
+    prefix. `_wrap` cannot build one, because it rejoins whitespace -- it took the alignment out of the 200 rows
+    and the X-R9K-Ignored row by turning a 68-column line it had to reflow into "  200 text/plain, when ..." with
+    the rest hanging off column 2. A prefix whose length is the continuation indent is the only shape that
+    survives a reflow, and that is the rule here."""
+    indent = len(prefix) if indent is None else indent
+    limit = max(20, WRAP - indent)
+    rows, cur = [], ""
+    for w in msg.split():
+        if cur and len(cur) + len(w) + 1 > limit:
+            rows.append(cur)
+            cur = w
+        else:
+            cur = f"{cur} {w}".strip()
+    if cur:
+        rows.append(cur)
+    return prefix + rows[0] + "".join("\n" + " " * indent + r for r in rows[1:])
+
+
+def _row(code, msg):
+    """A status row. The first continuation column is where the description starts beside the code, which is why
+    it takes no indent of its own: "  400  " already occupies those columns."""
+    return _line(f"  {code}  ", msg)
+
+
+def api_blocks(front=None):
+    """The two endpoints as an API reference rather than as curl blocks with comments: request shape, every
+    parameter with where it goes and whether it is required, the response body, and each status with what earns
+    it. This is the shape a caller reads a document in, and it is what the card was missing -- the curl blocks
+    answer "what do I paste", never "what may I send, and what comes back".
+
+    Nothing here is typed twice. The ids, the aliases, the accepted-and-ignored fields and the character cap all
+    come out of serve/percept-api.py's own tables (MODELS / ALIASES / IGNORED / TTS_MAX_CHARS), so a parameter
+    the front stops reading and a parameter the page still documents cannot both survive: tests/test_webui.py
+    diffs the documented set against the set the front actually reads."""
+    if FRONT is None:
+        return []
+    out = []
+    for route, block in (("asr", _api_asr()), ("tts", _api_tts())):
+        if block:
+            out.append(block)
+    return out
+
+
+def _statuses():
+    """What earns each status, read out of the front's own raise sites where the text is stable enough to
+    summarise. 401/404/400 are universal; 415 and the 503 family are the two that surprise people, because on a
+    box like this one of them is a moment rather than a mistake."""
+    return [
+        ("400", "no file= part, an empty file part, a response_format that is neither json nor text, a body "
+                "that is not the shape this route takes, or a Content-Length that is not a number"),
+        ("401", "bad key -- only when the front was started with one; none on this box by default"),
+        ("404", "model not answered on this route. The message names the ids that are, so a pasted id from a "
+                "vendor's page tells you what to paste instead"),
+        ("413", "the upload is larger than --max-upload-mb (512 on this box). The cap exists because a WAV is "
+                "the one container this front decodes without a decoder"),
+        ("415", "the upload is not a PCM16 WAV and this box has no ffmpeg to decode it. The message names the "
+                "format it saw"),
+        ("429", "this family already has one run in flight and the queue is full. Retry-After is set"),
+        ("503", "one of three: the box is under its memory floor (Retry-After 60), there is no sherpa binary "
+                "(Retry-After 300), or that model group is not on this box yet -- the message says which"),
+        ("500", "the run passed its timeout and was killed. The ledger row names the log"),
+        ("502", "serve/percept.sh exited non-zero for a reason this front did not recognise. The message carries "
+                "its last line and the path to its log -- the launcher's own words rather than a translation"),
+    ]
+
+
+
+# Two lines per parameter, the shape a 68-column pane can actually hold: the name and where it goes on one
+# line, the description indented under it and wrapped at the pane's own width. One line per parameter meant a
+# 48-character header and a 20-character description -- six lines of "TASK=align is" per parameter, which reads
+# as a table and says nothing. Real API docs get away with one line because their panes are wider than this one.
+NAME_COL = 20         # the column a description's continuation indent aligns to minus two
+DESC_INDENT = 6
+
+
+def _param(name, where, req, why):
+    """One parameter, two lines: "  <name padded><where>, <required>" then the description indented to
+    DESC_INDENT and hard-wrapped. `[:WRAP]` truncation is what this replaces -- it used to cut "accepted and
+    ignored -- SenseVoice tags the language itself" down to "-- Se", a table with its interesting half missing."""
+    head = f"  {name:<{NAME_COL}}{where}, {req}"
+    limit = WRAP - DESC_INDENT
+    rows, cur = [], ""
+    for w in why.split():
+        if cur and len(cur) + len(w) + 1 > limit:
+            rows.append(cur)
+            cur = w
+        else:
+            cur = f"{cur} {w}".strip()
+    if cur:
+        rows.append(cur)
+    return "\n".join([head] + [" " * DESC_INDENT + r for r in rows])
+
+
+def _api_asr():
+    ids = _ids("asr")
+    aliases = sorted(k for k, v in FRONT.ALIASES.items() if v in ids)
+    ign = FRONT.IGNORED["/v1/audio/transcriptions"]
+    lines = [
+        "POST /v1/audio/transcriptions     one upload in, one transcript out",
+        "",
+        "REQUEST",
+        # _line, not a literal: the literal version was 73 columns in a 68-column pane, so _wrap reflowed it and
+        # took the alignment column with it -- "Content-Type multipart/form-data" reads as prose, not as a field
+        _line("  Content-Type   ", "multipart/form-data   (the only shape this route takes)"),
+        _line("  Auth           ", "X-API-Key, or Authorization: Bearer -- only if the front was started "
+                                 "with a key"),
+        "",
+        "PARAMETERS",
+    ]
+    lines += [
+        _param("file", "form/file", "required",
+               "the upload. PCM16 16 kHz WAV goes straight in; another container needs ffmpeg on this box, "
+               "else 415"),
+        _param("model", "form/text", "required",
+               " | ".join(ids) + (" -- " + ", ".join(aliases) + " is accepted as an alias and is not listed by "
+                                  "/v1/models" if aliases else "")),
+        _param("response_format", "form/text", "optional",
+               "json (default) | text. verbose_json is a 400 and not a silent field: it wants word timestamps, "
+               "and TASK=align is parked"),
+    ]
+    for k, why in sorted(ign.items()):
+        lines.append(_param(k, "form/text", "optional", "accepted and ignored -- " + why))
+    lines += [
+        "",
+        "RESPONSE",
+        "  200  application/json; charset=utf-8",
+        '       {"text": "<transcript>"}',
+        _line("  200  ", "text/plain, when response_format=text: the same string with the VAD segment bounds stripped. The format changes how you read the "
+              "answer, never what the answer says"),
+        _line("  X-R9K-Ignored  ", "header <fields> -- every field taken and then unused. Read it: the honest failure of an ignored field is that every "
+              "response looks well and an assumption quietly dies"),
+        "",
+        "ERRORS",
+    ]
+    lines += [_row(c, m) for c, m in _statuses()]
+    lines += [
+        "",
+        "EXAMPLE",
+        "  curl {{BASE}}/audio/transcriptions \\",
+        "    -F file=@clip.wav -F model=" + ids[0],
+        "  # the door routes /audio/* here; past the door it is",
+        "  curl {{FRONT}}/v1/audio/transcriptions \\",
+        "    -F file=@clip.wav -F model=" + ids[0],
+    ]
+    return ("api-asr", "POST /v1/audio/transcriptions — reference", _wrap("\n".join(lines)))
+
+
+def _api_tts():
+    ids = _ids("tts")
+    aliases = sorted(k for k, v in FRONT.ALIASES.items() if v in ids)
+    ign = FRONT.IGNORED["/v1/audio/speech"]
+    cap = getattr(FRONT, "TTS_MAX_CHARS", 4096)
+    lines = [
+        "POST /v1/audio/speech            one sentence in, one WAV out",
+        "",
+        "REQUEST",
+        _line("  Content-Type   ", "application/json"),
+        _line("  Auth           ", "X-API-Key, or Authorization: Bearer -- only if the front was started "
+                                 "with a key"),
+        "",
+        "PARAMETERS",
+        _param("model", "json/text", "required",
+               " | ".join(ids) + (" -- " + ", ".join(aliases) + " are accepted as aliases" if aliases else "")),
+        _param("input", "json/text", "required",
+               "non-empty, at most " + str(cap) + " characters; a 400 says so with the count. This voice is zh, "
+               "so an English sentence is legal and sounds wrong"),
+        _param("response_format", "json/text", "optional",
+               "wav (default). mp3 is a 400 and not a transcode: this layer has no mp3 encoder"),
+    ]
+    for k, why in sorted(ign.items()):
+        lines.append(_param(k, "json/text", "optional", "accepted and ignored -- " + why))
+    lines += [
+        "",
+        "RESPONSE",
+        _line("  200  ", "audio/wav, 22.05 kHz mono, Content-Length set. The bytes are a file: --output it; do "
+                         "not buffer it into a string"),
+        _line("  X-R9K-Ignored  ", "header <fields> -- every field taken and then unused"),
+        "",
+        "ERRORS",
+    ]
+    lines += [_row(c, m) for c, m in _statuses()]
+    lines += [
+        "",
+        "EXAMPLE",
+        "  curl {{BASE}}/audio/speech \\",
+        "    -H 'Content-Type: application/json' \\",
+        '    -d \'{"model": "' + ids[0] + '", "input": "<a sentence>",',
+        '         "voice": "any"}\' --output say.wav',
+    ]
+    return ("api-tts", "POST /v1/audio/speech — reference", _wrap("\n".join(lines)))
 
 
 def model_rows(models=None):
