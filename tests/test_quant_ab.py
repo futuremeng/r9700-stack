@@ -147,5 +147,58 @@ class ReceiptsAreAttributable(unittest.TestCase):
         self.assertIn("residents", data["sidecars"])
 
 
+class TheDrafterIsASingleHead(unittest.TestCase):
+    """Upstream moved Qwen4's MTP weights on 2026-12-07; a window that spans the change measures two boxes.
+
+    notes/quant-ab-window.md's four numbers are read against acceptance, and acceptance is a property of the
+    drafter's weights. The pack on the box is rev 849378c8 and upstream HEAD is e45bb95 "Update MTP weights
+    (1207)", so the note has to say which head a number was taken on -- or the A/B compares a quantisation
+    change against a checkpoint change and cannot tell them apart afterwards.
+    """
+
+    def setUp(self):
+        self.doc = read("notes", "quant-ab-window.md")
+        self.note_path = os.path.join(ROOT, "notes", "qwen4-mtp-head-2026-12-07.md")
+        self.note = read("notes", "qwen4-mtp-head-2026-12-07.md")
+
+    def test_the_note_exists_and_names_both_revisions(self):
+        self.assertTrue(os.path.exists(self.note_path))
+        self.assertIn("e45bb95", self.note, "the upstream commit that moved the drafter")
+        self.assertIn("849378c8", self.note, "the rev this repo's published numbers were taken on")
+        self.assertIn("2026-12-07", self.note)
+
+    def test_it_carries_the_measurement_it_is_acting_on(self):
+        """A note that quotes a table without the table is a note nobody can check."""
+        for fig in ("0.49", "0.68", "2.51", "3.07", "220.8"):
+            self.assertIn(fig, self.note, f"the upstream acceptance figure {fig} is missing")
+
+    def test_it_refuses_to_equate_two_different_meters(self):
+        """mean accepted length (llama.cpp) and accepted tok/step (vLLM) sit close and are not the same thing."""
+        low = self.note.lower()
+        self.assertIn("not our", self.note)
+        self.assertIn("different meters", low)
+
+    def test_the_runbook_asks_before_it_measures(self):
+        self.assertIn("step -1", self.doc, "the window no longer checks the head first")
+        self.assertIn("qwen4-mtp-head-2026-12-07.md", self.doc)
+        self.assertIn("not the same box", self.doc, "no comparison rule for a head that changes mid-window")
+
+    def test_the_runbook_prices_the_step(self):
+        """Every row of its cost table is a row this window can afford; an unpriced step is a step that gets skipped."""
+        self.assertIn("MTP head check", self.doc)
+        self.assertRegex(self.doc, r"MTP head check.*~5 min", "the new step has no cost row")
+
+    def test_a_head_change_is_listed_as_a_failure_mode(self):
+        """It will look like the arm working. It is the checkpoint moving."""
+        i = self.doc.index("## 3. Failure modes")
+        j = self.doc.index("## 4.", i)
+        self.assertIn("MTP head", self.doc[i:j])
+
+    def test_the_note_does_not_claim_a_measurement_it_has_not_taken(self):
+        low = self.note.lower()
+        self.assertIn("has not been grafted", low)
+        self.assertIn("not a measurement", low)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -22,6 +22,7 @@ every step must be resumable from a receipt on disk.
 | one arm, one command, two measurements, attributable | **yes** | `bench/quant_ab.sh`, `DRY=1` rehearsed, receipts + `index.json` verified |
 | sidecar state witnessed at measurement time | **yes** | `serve/lib/sidecar-count.awk`, `serve/lib/after-up.sh`, checks 26–40 |
 | **any real number from either arm** | **no** | this page |
+| is our drafter's MTP head the one upstream shipped on 2026-12-07? | **no** | our pack is rev `849378c8`; upstream HEAD is `e45bb95` "Update MTP weights (1207)", 12-07 12:22 UTC, and ours is not among upstream's 12 most recent commits — [notes/qwen4-mtp-head-2026-12-07.md](qwen4-mtp-head-2026-12-07.md) |
 
 The arithmetic that motivates it is config arithmetic, not a measurement: dense is 1.510 B params served bf16
 while routed experts already ride at MXFP4, and dense is **78.0% of weight traffic per decode step**
@@ -36,6 +37,16 @@ at one concurrency point gives the verdict backwards.**
 
 ```bash
 cd ~/r9700-stack && git pull
+
+# -1. is the drafter the one upstream shipped on 2026-12-07? Our pack predates it and acceptance is the number
+#     this whole comparison is read against, so a head that changes mid-window moves every baseline at once.
+#     Weights only -- no code, no kernel, no dependency. See notes/qwen4-mtp-head-2026-12-07.md for the sources,
+#     their llama.cpp table and the comparison rule if you change the head in the middle of a window.
+ls -l --time-style=long-iso $HOME/models/<pack>/*.safetensors | tail -3   # when was this pack pulled?
+grep -o '"model.safetensors.index.json"' -m1 $HOME/models/<pack>/*.json   # and does it index an MTP block?
+# The two commands that answer it properly -- which shards carry the drafter, and what acceptance the current head
+# gives -- are in notes/qwen4-mtp-head-2026-12-07.md. Run them here and step 2 becomes the baseline on the head
+# production would run tomorrow, rather than on the one it happened to be installed with.
 
 # 0. prove the tool before trusting it, from wherever you are: five gates against a synthetic pack
 python3 tools/quant_preflight.py --selftest      # 3.53 GiB a step, dense 79.6 %, 13.3 % / 100.8 % reproduced
@@ -53,6 +64,11 @@ R9K_DENSE_MXFP4=1 MODEL_DIR=$HOME/models/<pack> bash bench/quant_ab.sh dense \
     QUALITY=1 GSM8K=1 LONGWAVE=1 \
     COMPARE=bench/results/quant-ab-base-<ts>/wb-c1.json
 ```
+
+If step -1 says your pack carries the pre-update head and you take the update: **re-pull the MTP shard, then run
+step 2 again before believing any number from step 3.** `notes/qwen4-mtp-head-2026-12-07.md` has the commit, the
+upstream table and the rule; the short form is that an arm on the old head and an arm on the new one are not the
+same box, the way a zero-resident snapshot is not the same box as one measured with the group up.
 
 `<pack>` is the model directory the production launcher uses — `serve/native.sh` reads it from the machine-local
 file, and `bench/relaunch.sh` uses the same value, so if production is up the two agree without you setting
@@ -81,7 +97,8 @@ another model; treat 20 min as the planning figure (`notes/quant-headroom-resear
 | `quant_ab.sh dense` + QUALITY | ~15 min | 14 Q × 6 reps, effort=low: does 4-bit dense move answers |
 | → GSM8K=1 | +20 min | 200 questions, the gate neither 4-bit arm has |
 | → LONGWAVE=1 | +10 min | 48 waves, 4 workers, 256K full-window aggregate — the empty cell on both sides |
-| total, everything on | **~60–75 min**, two boots | one per arm |
+| MTP head check + re-pull + c=1 re-measure | ~5 min + one boot | upstream moved the drafter's weights on 2026-12-07; acceptance is what the A/B is read against |
+| total, everything on | **~65–80 min**, two or three boots | one per arm, plus one if the head changes |
 
 If the window is 30 minutes: preflight, then `base`, then `dense` **without** the gates. You still get the two
 numbers that decide whether 4-bit dense is worth a default, and the gates can wait for a longer window. If the
@@ -108,6 +125,11 @@ wave 1 of any long-wave receipt as warm-up regardless.
 **`residents up: 0` in the snapshot.** Legal. The A/B is still valid against an arm taken the same way; a
 comparison against a number recorded while the group *was* up is not the same box, and the receipt says so.
 
+**The two arms' acceptance differs by more than the quantisation should explain.** Check the MTP head before
+blaming the arm: upstream moved the drafter's weights on 2026-12-07 ([notes/qwen4-mtp-head-2026-12-07.md](qwen4-mtp-head-2026-12-07.md)),
+and a pack pulled before 12:22 UTC drafts against an older head than one pulled after it. Both receipts carry the
+plugin commit; neither carries the checkpoint's MTP revision, so write the head down by hand for the window.
+
 **The dense arm's answers move.** That is the gate doing its job: `QUALITY=1` runs 14 questions × 6 greedy reps
 and compares. A moved answer with `REPS=6` agreement below 1.00 is a real difference, not jitter — the family's
 known jitter is depth drift, and `bench/greedy_stability.py`'s bit-identical check is what separates them.
@@ -129,6 +151,9 @@ Each one answers something a published table on either side of this comparison c
    78.3% vs 78.0% draft acceptance, which is the standard this has to clear, not beat.
 4. **The full-window aggregate cell.** 48 waves × 4 workers at 256K. Every published table on both sides is
    short-wave (300–1,200 tokens) or single-stream; this is the number nobody has, on either side of the fence.
+
+A fifth condition, recorded here rather than in the numbers: all four must be taken on **one** MTP head, and this
+repo's published ~200 tok/s / 2.21 tok-step was taken on the pre-2026-12-07 one.
 
 Write them into `notes/quant-headroom-research.md` with the receipt path beside each, and update the article's
 "this cell is unmeasured" wording (`~/Documents/r9700-outreach/2026-12-07-qwen4-35b-a3b-4x-r9700.md`) once the
