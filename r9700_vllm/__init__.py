@@ -81,6 +81,11 @@ def register() -> None:
         from .compat import fp8_moe_mxfp4
         if fp8_moe_mxfp4.patch():
             done.append("patch:fp8_moe_mxfp4")
+    if os.environ.get("R9K_DENSE_MXFP4"):
+        # opt-in 4 bit for the bf16 dense trunk (r9700_vllm/dense.py); the pass itself runs from the
+        # model's load_weights, this line only makes the boot log say which pattern it will use.
+        from . import dense
+        done.append("layer:dense-mxfp4(" + (dense.pattern() or "off") + ")")
     if os.environ.get("R9K_FP8_LINEAR_ROWWISE", "0") == "1":
         from .compat import fp8_linear_rowwise
         if fp8_linear_rowwise.patch():

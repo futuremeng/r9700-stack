@@ -43,6 +43,7 @@ from ..utils import prof, prestage
 from ..attn import qsa as _qsa
 from ..ple import short_conv as _ple_conv
 from .. import hc as _hc
+from .. import dense as _dense
 from .. import router as _router
 from ..moe import shared as _shared
 from ..moe import route as _route
@@ -341,10 +342,14 @@ def _head(owner):
 def _load_target(self, super_load, weights):
     gen, last = target_weights(weights)
     try:
-        return super_load(gen)
+        out = super_load(gen)
     except Exception as e:
         logger.error("r9700: weight load failed at checkpoint tensor %s: %s", last[0], e)
         raise
+    # opt-in: the bf16 dense trunk to 4 bit (r9700_vllm/dense.py). Inert unless R9K_DENSE_MXFP4 is set,
+    # and after the load so it sees the TP slice each rank actually holds.
+    _dense.quantize_after_load(self)
+    return out
 
 
 class R9kQwen4ExpForConditionalGeneration(Qwen4ExpForConditionalGeneration):
