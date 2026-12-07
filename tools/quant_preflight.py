@@ -197,6 +197,9 @@ def main():
 SELFTEST = {
     "hidden_size": 2048, "num_hidden_layers": 40, "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
     "num_experts": 256, "num_experts_per_tok": 8, "ngram_vocab_size_base": 10_000_000, "ple_embed_dim": 2048,
+    # ple_table_bytes() raises without it, and the real pack carries [2] -- the selftest config must be a
+    # checkpoint the gates can actually budget for, not one that dies in arithmetic.
+    "ple_layer_ids": [2],
     "split_ngram_parts": 128, "linear_num_key_heads": 16, "linear_key_head_dim": 128,
     "linear_num_value_heads": 32, "linear_value_head_dim": 128, "vocab_size": 248320,
 }
