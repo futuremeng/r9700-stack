@@ -128,6 +128,23 @@ so 19.08 GiB becomes 10.14 GiB and **8.94 GiB comes back**, which is most of wha
 * `tools/quant_preflight.py` (new, no GPU, no torch required): reads the pack's `config.json`, checks weights
   size, convert-cache writability, host RAM vs the PLE table, TP shape divisibility, and whether an arm's env
   contradicts production. Prints the traffic table above and the boot order.
+* `bench/weight_bytes.py` (new): the measurement both halves of the claim need, in one window against a live
+  serve. It brackets a decode with vLLM's `/start_profile` + `/stop_profile`, files every GPU kernel into the
+  families this repo can name (moe_grouped, dense_linear, qsa_attn, gdn, hyperconn, ple_gather, quant, comm,
+  other), infers how many passes the trace holds from once-per-layer call counts -- a step is 1 target pass plus
+  k draft passes under MTP, so per-pass is a unit that exists without knowing acceptance -- and prints ms/pass,
+  calls/pass, the config-derived bytes that family must read, and the GB/s that implies against 4 x 640 GB/s.
+  It ends with a verdict line: above 70% of the box the bytes explain the step, below it the step is
+  dispatch/node-bound. `WB_OUT=` writes a receipt and `--compare other.json` prints the per-family delta between
+  arms. `--dry` runs the whole byte model and classifier with no server and no GPU, which is what
+  `tests/test_weight_bytes.py` (19 checks, stdlib only) exercises here: MXFP4 at 0.53125 B/weight, the grouped
+  MoE name winning over the dense pattern that also contains `mxfp4`, `in_proj` being `[8192, 2048]`, 4-bit
+  dense halving the pass rather than quartering it (experts and head are already 4 bit), a stray kernel family
+  tripping the pass-inference spread warning, and the sign of the inter-token spacing (the first cut zipped its
+  slices backwards and reported -6 ms).
+  The byte model this run produced, from the shipped config: **3.406 GiB of weights a pass today with the dense
+  trunk at 78.0% of it, 1.497 GiB with the trunk at 4 bit** -- a 2.27x reduction, not 4x, which is the ceiling
+  this lever can have.
 
 ## 6. Boot plan (minimise the window)
 
@@ -137,7 +154,7 @@ Production keeps serving; each arm is one boot, and the first one to fail does n
 |---|---|---|---|
 | 0 | `quant_preflight.py --model <pack>` | nothing on this box contradicts the plan | seconds, no GPU |
 | 1 | base (production as today) | the control, on today's build | `bench/depth_curve.py`, `bench/probe32.sh`, `bench/greedy_stability.py` |
-| 2 | `R9K_DENSE_MXFP4=1` | does 4-bit dense move concurrency at all; how much of the 1.33 ms/step is bytes | same three + `MODE=answers` |
+| 2 | `R9K_DENSE_MXFP4=1` | does 4-bit dense move concurrency at all; how much of the 1.33 ms/step is bytes | same four + `MODE=answers`, then `weight_bytes.py --compare` |
 | 3 | base, GSM8K-200 | the gate neither 4-bit arm has yet | ~20 min |
 | 4 | dense arm, `bench/longwave.py` | the 128k/256k full-window cell | one boot each |
 

@@ -177,8 +177,11 @@ def main():
             else:
                 print(f"[{'ok ' if out[k]['ok'] else 'BAD'}] {k:24s} {out[k]['msg']}")
         print("\nboot order (each line is one boot; production stays up until the first is done):")
-        print("  1  base   ./serve/native-flashnext.sh            -> depth_curve.py, probe32.sh, greedy_stability.py")
-        print("  2  dense  R9K_DENSE_MXFP4=1 <same launch>        -> same three, plus MODE=answers")
+        print("  1  base   ./serve/native-flashnext.sh            -> depth_curve.py, probe32.sh, greedy_stability.py,")
+        print("                                                     bench/weight_bytes.py --conc 1 and --conc 16")
+        print("                                                     (WB_OUT=...json: the byte model vs measured bytes)")
+        print("  2  dense  R9K_DENSE_MXFP4=1 <same launch>        -> same four, plus MODE=answers,")
+        print("                                                     then weight_bytes.py --compare <base receipt>")
         print("  3  gsm8k  base + GSM8K-200                        -> the gate neither arm has yet")
     return code
 
