@@ -422,8 +422,9 @@ def since(s, g):
             "accept_pct": (100.0 * g("spec_decode_num_accepted_tokens_total") / dgrams) if dgrams > 0 else None,
             # accepted tokens per DRAFT, from the two counters that mean exactly that
             # (v1/spec_decode/metrics.py: observe_draft adds one to num_drafts and <= num_spec_tokens to
-            # num_accepted_tokens). With MTP=2 it cannot exceed 2.0, which is the sanity check the page has been
-            # missing -- and it is a number that belongs nowhere near the iteration-record ratio above, which is
+            # num_accepted_tokens). The ceiling is num_speculative_tokens of the running launch (MTP=2 -> 2.0;
+            # a DMTP draft under R9K_DMTP_DRAFT=1 drafts further and raises it), which is the sanity check the
+            # page has been missing -- and it is a number that belongs nowhere near the iteration-record ratio above, which is
             # four orders of magnitude larger on a prefill-heavy launch and reads as a speculation figure if put
             # under that heading.
             "accepted_per_draft": (g("spec_decode_num_accepted_tokens_total")

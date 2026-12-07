@@ -767,7 +767,8 @@ function renderStatus(s) {
   text("drafts", isnum(rate.drafts_per_req) ? `${fmt(rate.drafts_per_req, 2)} drafts per request`
     : isnum(since.accept_pct) ? `${fmt(since.requests, 0)} requests finished since the engine started`
       : "no speculation counters");
-  // MTP=2 accepts at most 2 draft tokens a step, so this line has a ceiling the reader can check by eye.
+  // The ceiling is num_speculative_tokens of the running launch (MTP=2 -> 2.0; DMTP drafts further),
+  // so this line has a ceiling the reader can check against the config card.
   text("per-draft", isnum(pick("accepted_per_draft"))
     ? `${fmt(pick("accepted_per_draft"), 2)} accepted tokens per draft`
       + (isnum(rate.accepted_per_draft) || !isnum(since.accepted_per_draft) ? "" : " (since launch)")
