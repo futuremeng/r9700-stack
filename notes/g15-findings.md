@@ -523,3 +523,118 @@ Revised budget (k=0, 9.58 ms): measured big kernels ~5.1 + glue dispatch/work ~2
 
 Corollary: "reduce graph SEGMENT count" (cross-module fusion of piecewise splits) is demoted -- probe 1
 measured the boundary cost at <=0.6 ms. The lever is kernels-per-segment, not segments.
+
+## G15 Status Update (2026-12-07): Post-DMTP pivot
+
+### Current production shape
+- TP=4, graphs FULL_AND_PIECEWISE, MTP=2, MXFP4 experts, CTX=256k
+- Single-stream: ~200 tok/s (MTP=2 acceptance 2.21)
+- Step time: ~9.5 ms (k=0 baseline), ~10.2 ms with MTP=2 draft overhead
+
+### What's already done
+| Optimization | Status | Gain |
+|-------------|--------|------|
+| MXFP4 experts (r9k_moe_mxfp4a8) | ON in production | +5% single, +17% @c16 |
+| MTP=2 spec decode | ON in production | +65-74% single-stream |
+| HC up_mix fusion (M<=8) | ON (r9k_hc_up_mix kernel) | Already fused |
+| fuse_norm_quant / fuse_act_quant | ON (compile passes) | Already on |
+| Non-temporal stores | CLOSED (no-op on gfx1201) | N/A |
+
+### Remaining opportunities (ranked by estimated impact)
+
+1. **Dense fp8 projection GEMMs** (~200 calls, 14-35% BW eff):
+   - QKV proj [2048→1536]: 14.9 us vs theoretical 3.9 us (3.8x gap)
+   - O proj [1024→2048]: 18.2 us vs theoretical 2.6 us (7x gap)
+   - These are rocBLAS matvec at batch=1; custom HIP kernel could be 3-5x faster
+   - Estimated saving: ~0.9 ms (~9% of step) → +10% tok/s
+   - Effort: HIGH (write + tune HIP matvec kernel for gfx1201)
+
+2. **"Other unaccounted" ~3.1 ms (33%)**: dispatch gaps, sync between segments
+   - Findings conclude this is GPU glue-kernel dispatch at ~2.3 us/node
+   - HC chain fusion already partially done; full chain fusion would save ~0.7-0.9 ms
+   - Effort: MEDIUM-HIGH (fuse 5-op HC chain into one kernel)
+
+3. **Compile passes** (`enable_qk_norm_rope_fusion`, `fuse_qk_norm_rope_kvcache`):
+   - Currently OFF; may not apply to Qwen4's custom QSA ops
+   - Effort: LOW (just env flags) but likely NO-OP for this model
+
+4. **Router fusion** (`R9K_MOE_ROUTE=r9k`): gate GEMM + top-k in one launch
+   - Exists in tree, OFF by default; measured ~0.1 ms on Flash-Next
+   - Effort: LOW (env flag) but small gain
+
+5. **Single-card EXL3** (TensorFold approach): 143.8 tok/s plain on 1 card vs our 106 on 4 cards
+   - Would require EXL3 quantization + TensorFold engine (not vLLM)
+   - Not applicable to current stack
+
+### Recommended next action
+The highest-ROI item that fits within vLLM is **#4 router fusion** (one env flag, 
+quick A/B test). For meaningful gains (>10%), **#1 dense proj GEMMs** requires writing
+a custom HIP matvec kernel — this is a multi-session effort.
+
+Alternatively: accept current performance (~200 tok/s single-stream with MTP=2) as
+the vLLM ceiling on this hardware, and focus on concurrency/throughput optimization
+(@c16 aggregate) rather than per-step latency.
+
+## G15 Update (2026-12-07 06:00): Router fusion A/B + dense FP8 discovery
+
+### Router fusion (`R9K_MOE_ROUTE=r9k`): NO GAIN
+A/B tested on production shape (MTP=2, MXFP4, CTX=256k):
+- Baseline: 500 tokens in 2.407s = 207.7 tok/s
+- r9k route: 500 tokens in 2.477s = 201.9 tok/s (slightly slower, within noise)
+
+Confirms the Flash-Next finding: "in graph replay the three launches it removes were overlapped with the previous node anyway". Not worth enabling for Qwen4.
+
+### Dense FP8 projection GEMM: EXISTS BUT NOT WIRED
+`r9700_vllm/linear/fp8_block.py` implements libr9k's split-K fp8 GEMM at ~600 GB/s vs Triton's ~175 GB/s (3.4x).
+Flag: `R9K_FP8_BLOCK=rowwise`. **NOT set in production, NOT wired for Qwen4.**
+
+The module was built for compressed-tensors W8A8 block FP8 checkpoints. Our Qwen4 uses native fp8 via hf_quant_config.json → vLLM's Fp8Config → Triton kernels. To use the fast path, we'd need a monkey-patch similar to `compat/fp8_moe_mxfp4.py` that intercepts Fp8Linear's forward and routes through libr9k's gemm_fp8_tiled.
+
+**Estimated impact**: Dense proj GEMMs are ~200 calls/step at 14-35% BW eff (1.33 ms). At 600 GB/s vs current ~175 GB/s, this could drop to ~0.4 ms → save ~0.9 ms (~9% of step) → +10% tok/s single-stream.
+
+**Effort**: MEDIUM — write a compat patch that:
+1. Intercepts Fp8Config.get_quant_method for non-MoE linears
+2. Requantizes block-fp8 weights to rowwise fp8 at load time (requant_rowwise already exists)
+3. Routes forward through gemm_fp8_tiled instead of Triton
+
+**Risk**: Precision change (per-row vs per-128-block scales). Needs quality gate (MODE=answers / GSM8K).
+
+### Next action for G15
+Wire `R9K_FP8_BLOCK=rowwise` for Qwen4's dense linears via a compat patch. This is the highest-ROI remaining item: existing kernel, existing requant code, just needs wiring + quality validation.
+
+## G15 Update (2026-12-07 06:30): Dense FP8 linear rowwise -- NOT APPLICABLE
+
+### Discovery
+The Qwen4-35B-A3B-FP8 checkpoint's dense linears (QKV, O, shared expert gate/up/down, GDN projections)
+are **BF16**, not FP8. Only MoE experts have fp8-block quantization (with explicit weight_scale_inv tensors).
+
+The `hf_quant_config.json` `weight_block_size: [128, 128]` applies ONLY to expert weights.
+Verified by reading safetensors headers: `in_proj_qkv.weight = torch.bfloat16 (8192, 2048)`.
+
+### Consequence
+- `R9K_FP8_LINEAR_ROWWISE=1` patch installs correctly but NEVER triggers (no block-fp8 dense linears exist)
+- The "dense fp8 proj GEMMs at 14-35% BW eff" from earlier findings must have been measured on a different
+  checkpoint or was referring to MoE expert GEMMs (already optimized via MXFP4 conversion)
+- The compat module is kept in tree (harmless, gated on env flag) for future checkpoints that DO have
+  fp8 dense linears
+
+### Revised G15 status
+The remaining optimization opportunities are narrower than previously thought:
+1. ~~Dense fp8 proj GEMMs~~ -- NOT APPLICABLE (dense linears are bf16)
+2. HC chain fusion at decode widths -- partially done (up_mix), full chain still open (~0.7-0.9 ms)
+3. Router fusion -- measured NO GAIN on Qwen4
+4. Graph node count reduction -- the fundamental lever but requires deep vLLM changes
+
+### What IS the 14-35% BW eff measurement referring to?
+Likely the bf16 dense projections at decode M=1-3 (matvec shape). rocBLAS bf16 matvec on gfx1201
+is known to be inefficient. A custom bf16 GEMV kernel could help, but this is a different problem
+from fp8 block requant. The r9k_exl3_gemv.hip kernel exists for EXL3 trellis format, not raw bf16.
+
+### Bottom line
+Current production (~200 tok/s single-stream with MTP=2) may be near the vLLM ceiling for this
+checkpoint on this hardware without:
+- Custom bf16 GEMV kernels for dense projections (multi-session effort)
+- Full HC chain fusion (medium effort, ~8% gain)
+- Engine-level changes (node count reduction, not feasible in vLLM)
+
+Production restored at 06:30.
