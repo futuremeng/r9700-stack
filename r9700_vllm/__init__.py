@@ -53,6 +53,13 @@ def register() -> None:
         for arch, qualname in (ARCHS | DF_ARCHS | Q35_ARCHS).items():
             ModelRegistry.register_model(arch, qualname)
         done.append("models:" + ",".join(ARCHS | DF_ARCHS | Q35_ARCHS))
+        if os.environ.get("R9K_DMTP_DRAFT", "0") == "1":
+            # DMTP draft adapter (notes/dmtp-port.md): wrap the wheel's DFlash2
+            # speculator so the T1-injection / sampling-remap hooks land on it.
+            from .spec import dmtp_spec
+
+            if dmtp_spec.install_speculator_hook():
+                done.append("spec:dmtp")
     if not _disabled("gdn"):
         from .models import gdn  # noqa: F401  (registers the QwenGatedDeltaNetAttention OOT override)
         done.append("layer:QwenGatedDeltaNetAttention(in_proj merge)")

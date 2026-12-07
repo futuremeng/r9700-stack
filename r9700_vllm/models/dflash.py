@@ -224,7 +224,13 @@ class R9kDFlash2Qwen3ForCausalLM(DFlash2Qwen3ForCausalLM):
         return out
 
 
+# The DMTP checkpoint (Piggy12/Qwen4-35B-A3B-dmtp) reuses the architecture name
+# DFlash2DraftModel, so the routing has to be explicit: R9K_DMTP_DRAFT=1 points
+# the name at the DMTP adapter (spec/dmtp_spec.py), which refuses any config that
+# is not the DMTP Qwen4 export at construction. Default stays the G22 path.
 ARCHS = {
     "DFlashDraftModel": "r9700_vllm.models.dflash:R9kDFlashQwen3ForCausalLM",
     "DFlash2DraftModel": "r9700_vllm.models.dflash:R9kDFlash2Qwen3ForCausalLM",
 }
+if os.environ.get("R9K_DMTP_DRAFT", "0") == "1":
+    ARCHS["DFlash2DraftModel"] = "r9700_vllm.spec.dmtp_spec:R9kDMTPDraftForCausalLM"

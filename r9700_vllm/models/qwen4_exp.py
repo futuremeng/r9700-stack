@@ -389,6 +389,8 @@ class R9kQwen4ExpForConditionalGeneration(Qwen4ExpForConditionalGeneration):
         _pipe.install(self)
         _memsnap.install(self)
         _dflash_target.install(self, vllm_config)      # gate G22: inert unless the boot drafts with method=dflash
+        if os.environ.get("R9K_DMTP_DRAFT", "0") == "1":
+            _dmtp_widen_mtp_hidden(self, vllm_config)
 
     def load_weights(self, weights):
         loaded = _load_target(self, super().load_weights, weights)
@@ -485,6 +487,38 @@ class R9kQwen4ExpMTP(Qwen4ExpMTP):
 
     def compute_logits(self, hidden_states, spec_step_idx: int = 0):
         return self.logits_processor(_head(self), hidden_states)
+
+
+def _dmtp_widen_mtp_hidden(model, vllm_config):
+    """WINDOW-3 (DMTP): allocate the MTP HC-bundle buffer under method=dflash too.
+
+    The wheel allocates ``_mtp_hidden_buffer`` [T, hc_count*H] only when
+    speculative method=="mtp" (amd/model.py Qwen4ExpModel.__init__), and the
+    runner feeds speculators via ``get_drafter_hidden_states``, which prefers
+    that buffer. DMTP's T1 head needs exactly this pre-final-mixer multi-stream
+    hidden, so under R9K_DMTP_DRAFT=1 we re-run the allocation decision with
+    method=dflash admitted -- no runner change, and the buffer is written by the
+    same final-mixer copy_ that method=mtp uses (zero extra compute).
+    """
+    spec = vllm_config.speculative_config
+    if spec is None or getattr(spec, "method", None) != "dflash":
+        return
+    inner = getattr(model.language_model, "model", None)
+    if inner is None or getattr(inner, "_mtp_hidden_buffer", None) is not None:
+        return
+    config = vllm_config.model_config.hf_text_config
+    from vllm.distributed import get_pp_group
+
+    if not get_pp_group().is_last_rank:
+        return
+    inner._mtp_hidden_buffer = torch.empty(
+        vllm_config.scheduler_config.max_num_batched_tokens,
+        config.hc_count * config.hidden_size,
+        dtype=vllm_config.model_config.dtype,
+    )
+    logger.info("r9700: DMTP widened _mtp_hidden_buffer to method=dflash "
+                "(%d x %d)", inner._mtp_hidden_buffer.shape[0],
+                inner._mtp_hidden_buffer.shape[1])
 
 
 ARCHS = {
