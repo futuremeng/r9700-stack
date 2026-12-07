@@ -32,6 +32,9 @@ class _StockLinear(nn.Module):
     def __init__(self, out: int, inp: int, dtype=torch.bfloat16):
         super().__init__()
         self.weight = nn.Parameter(torch.empty(out, inp, dtype=dtype), requires_grad=False)
+        # dense._selectable asks for exactly this type -- a fake without it selects nothing
+        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+        self.quant_method = UnquantizedLinearMethod()
 
 
 class _QuantLinear(_StockLinear):
@@ -70,7 +73,6 @@ class _FakeModel(nn.Module):
         self.language_model.layers = layers
         self.language_model.lm_head = _StockLinear(V, H)        # 4 bit already via R9K_TARGET_LMHEAD
         self.language_model.embed_tokens = _StockLinear(V, H)   # a lookup, not a matmul
-        self.language_model.model.layers = layers
         self.vision_model = nn.Module()
         self.vision_model.qkv = _StockLinear(3 * H // 4, H)     # vision tower: outside the pattern
 
@@ -99,17 +101,13 @@ class TestGate(unittest.TestCase):
         os.environ["R9K_DENSE_MXFP4"] = "1"
         self.assertEqual(dense.pattern(), dense.DEFAULT_PATTERN)
         got = set(_names(self.model))
-        want = {"language_model.layers.0.self_attn.qkv_proj",
-                "language_model.layers.0.self_attn.o_proj",
-                "language_model.layers.1.linear_attn.in_proj_qkvz",
-                "language_model.layers.1.linear_attn.in_proj_ba",
-                "language_model.layers.1.linear_attn.out_proj",
-                "language_model.layers.0.mlp.shared_expert.gate_proj",
-                "language_model.layers.0.mlp.shared_expert.up_proj",
-                "language_model.layers.0.mlp.shared_expert.down_proj",
-                "language_model.layers.1.mlp.shared_expert.gate_proj",
-                "language_model.layers.1.mlp.shared_expert.up_proj",
-                "language_model.layers.1.mlp.shared_expert.down_proj"}
+        want = set()
+        for i in range(4):                                     # same alternation the fake builds
+            pre = f"language_model.layers.{i}"
+            attn = ("self_attn.qkv_proj", "self_attn.o_proj") if i % 2 == 0 else (
+                "linear_attn.in_proj_qkvz", "linear_attn.in_proj_ba", "linear_attn.out_proj")
+            want.update(pre + "." + a for a in attn)
+            want.update(pre + f".mlp.shared_expert.{p}_proj" for p in ("gate", "up", "down"))
         self.assertEqual(got, want)
 
     def test_never_takes_head_embedding_router_or_vision(self):
@@ -125,9 +123,13 @@ class TestGate(unittest.TestCase):
         self.assertTrue(all("mlp.gate" in n for n in got))
 
     def test_mtp_replica_is_off_unless_asked(self):
-        self.model.language_model.mtp = nn.Module()
-        self.model.language_model.mtp.lm_head = _StockLinear(V, H)
-        self.model.language_model.mtp.qkv_proj = _StockLinear(3 * H // 4, H)
+        # The replica's linears carry pattern-matching names (a real MTP layer is a full decoder
+        # layer), so the guard -- not the pattern -- is what keeps them out.
+        mtp = nn.Module()
+        mtp.lm_head = _StockLinear(V, H)
+        mtp.self_attn = nn.Module()
+        mtp.self_attn.qkv_proj = _StockLinear(3 * H // 4, H)
+        self.model.language_model.mtp = mtp
         os.environ["R9K_DENSE_MXFP4"] = "1"
         self.assertFalse([n for n in _names(self.model) if n.startswith("mtp.") or ".mtp." in n])
         os.environ["R9K_DENSE_MXFP4_MTP"] = "1"
@@ -180,9 +182,10 @@ class TestConversion(unittest.TestCase):
         self.assertEqual(freed, 0.0)
 
     def test_freed_bytes_arithmetic(self):
-        # 2048x2048 bf16 -> 2048x1024 u8 + 2048x64 u8
+        # 2048x2048 bf16 -> 2048x1024 u8 + 2048x64 u8: freed = old bytes - new bytes
         N = K = 2048
-        self.assertEqual(N * K * 2 - (N * K // 2 + N * K // 32), 2048 * 2048 - 2048 * 64)
+        self.assertEqual(N * K * 2 - (N * K // 2 + N * K // 32),
+                         2048 * 2048 * 2 - (2048 * 1024 + 2048 * 64))
 
 
 if __name__ == "__main__":

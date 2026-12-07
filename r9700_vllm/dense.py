@@ -70,7 +70,10 @@ DEFAULT_PATTERN = (r"(self_attn\.(qkv|o)_proj"
                    r"|linear_attn\.(in_proj|out_proj)"
                    r"|mlp\.shared_expert\.(gate|up|down)_proj)")
 
-_MTP = re.compile(r"^mtp\.")
+# Not anchored: the guard exists for an MTP replica hung under the target (e.g. language_model.mtp.*),
+# which is where one would appear if a future integration attaches it as a submodule. Today's production
+# target carries no mtp.* submodule at all (the loader strips those names), so this matches nothing there.
+_MTP = re.compile(r"(^|\.)mtp\.")
 _DONE_ATTRS = ("_r9k_mx", "_r9k_fp8_rowwise")
 
 
@@ -87,7 +90,9 @@ def available() -> bool:
 
 
 def _unquantized(m: nn.Module) -> bool:
-    from vllm.model_executor.layers.quantization import UnquantizedLinearMethod
+    # layers.linear, not the quantization package: that is where this pin defines it
+    # (same import as quant/ct.py and models/glm5next.py).
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     return type(getattr(m, "quant_method", None)) is UnquantizedLinearMethod
 
 
@@ -129,6 +134,10 @@ def _install(name: str, m: nn.Module) -> int:
     from vllm.model_executor.kernels.linear.mxfp4.base import MxFp4LinearLayerConfig
 
     w = m.weight.data
+    if w.device.type != "cuda":
+        # The pass serves GPUs. A CPU weight means a unit-test fake or a misconfigured load: converting it
+        # would write convert-cache entries under names no real model has.
+        return 0
     N, Kd = w.shape
     if N % 16 or Kd % 32:
         logger.info_once("r9700: R9K_DENSE_MXFP4 skip %s -- [%d, %d] is not [%d]%16 x [%d]%32",
@@ -163,8 +172,10 @@ def quantize_after_load(model: nn.Module) -> tuple[int, float]:
     try:
         for name, m in select(model):
             try:
-                freed += _install(name, m)
-                done += 1
+                got = _install(name, m)
+                if got > 0:                 # a skip (shape guard, non-CUDA) is not a conversion
+                    freed += got
+                    done += 1
             except Exception as e:
                 logger.warning("r9700: R9K_DENSE_MXFP4 failed on %s: %s", name, e)
     except Exception as e:
