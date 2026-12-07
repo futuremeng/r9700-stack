@@ -147,8 +147,8 @@ def check(model_dir, arms):
 
     # 5. the arm must actually ask for something
     if "dense" in arms:
-        pat = os.environ.get("R9K_DENSE_MXFP4")
-        note("arm_dense", bool(pat) and pat not in ("0", ""),
+        pat = os.environ.get("R9K_DENSE_MXFP4") or "<unset>"
+        note("arm_dense", pat not in ("<unset>", "0", ""),
              f"R9K_DENSE_MXFP4={pat!r} -> pattern {(dense_pattern() or '<none>')!r}")
     for k, v in PRODUCTION.items():
         if k in os.environ and os.environ[k] != v:

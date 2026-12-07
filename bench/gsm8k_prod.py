@@ -7,9 +7,19 @@ from served_model import resolve          # the model name comes from the serve,
 MODEL=resolve(BASE)
 N=int(sys.argv[1]) if len(sys.argv)>1 else 200
 CONC=int(sys.argv[2]) if len(sys.argv)>2 else 8
+GSM8K_LOCAL=os.environ.get("GSM8K_LOCAL","")     # a cached copy; raw.githubusercontent is not reachable from every network
 def load_gsm8k():
-    url="https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl"
-    data=urllib.request.urlopen(url,timeout=60).read().decode().splitlines()
+    if GSM8K_LOCAL and os.path.exists(GSM8K_LOCAL):
+        data=open(GSM8K_LOCAL).read().splitlines()
+    else:
+        url="https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl"
+        data=urllib.request.urlopen(url,timeout=60).read().decode().splitlines()
+        if GSM8K_LOCAL:                            # cache it for the next arm; a failed download is not fatal
+            try:
+                os.makedirs(os.path.dirname(GSM8K_LOCAL) or ".",exist_ok=True)
+                open(GSM8K_LOCAL,"w").write("\n".join(data))
+            except OSError:
+                pass
     out=[]
     for line in data:
         d=json.loads(line); gt=d["answer"].split("####")[-1].strip().replace(",","")

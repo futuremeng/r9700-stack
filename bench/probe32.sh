@@ -10,7 +10,9 @@
 #   2. State the wave length. At 32 in flight, aggregate reads 1,573-1,602 with 300-token requests and 1,843 with
 #      1,200-token requests (per-stream 50-53 vs 57.6-61.7): short waves pay TTFT + queue ramp, so a
 #      "3 x 300-token sample" baseline and a "300 x 300 in one wave" baseline are not comparable.
-cd /home/jiulu/r9700-stack || exit 1
+# the box's own checkout first, then wherever this script actually lives: a wrapper that runs it from another
+# root should not report a false failure because of a hardcoded cd
+cd /home/jiulu/r9700-stack 2>/dev/null || cd "$(dirname "$(realpath "$0")")/.." || exit 1
 PY=~/venv-r9700/bin/python3
 OUT=${PROBE_OUT:-$HOME/logs/probe32.txt}; PW=$OUT.pwr
 : > "$OUT"; : > "$PW"

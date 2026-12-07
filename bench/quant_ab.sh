@@ -1,0 +1,186 @@
+#!/bin/bash
+# One arm of the 4-bit headroom A/B, end to end: pre-flight, then the four measurements, then a receipt set that
+# can be diffed against the other arm's. Written for a short window on a box that keeps serving: everything that
+# can be checked without a GPU is checked first, and everything that can be compared later is written to disk
+# with the arm's own env recorded beside it.
+#
+#   usage: MODEL_DIR=$HOME/models/<pack> bash bench/quant_ab.sh [label]
+#          DRY=1 bash bench/quant_ab.sh base          # print the plan, touch nothing
+#          LAUNCH=1 ...                               # bring the serve up yourself (relaunch.sh), else it must be up
+#          QUALITY=1 ...                              # add MODE=answers to the greedy pass
+#          COMPARE=bench/results/<other>/wb-c1.json   # diff weight_bytes against the other arm
+#          GSM8K=1 LONGWAVE=1 ARMS=base,dense          # the opt-in extras, and a pre-flight arm list override
+#
+# What it runs, and why each one:
+#   bench/depth_curve.py        decode tok/s by prompt depth -- the number the competitive review is missing at
+#                               128k/256k, and the one place a 4-bit dense change shows up if it shows up at all
+#   bench/probe32.sh            the standing @16/@32 aggregate + power envelope, gated on gpu_busy_percent
+#   bench/greedy_stability.py   character-for-character stability, and with QUALITY=1 the 14-question answer gate
+#   bench/weight_bytes.py       per-kernel weight bytes and bandwidth at --conc 1 and --conc 16. Both, because
+#                               the arithmetic says they are bound differently: 13% of the box at one stream and
+#                               ~100% at sixteen. One arm of one of them proves nothing.
+#
+# Opt-in extras, both of which belong to the same arm and neither of which fits in a short window by accident:
+#   GSM8K=1     bench/gsm8k_prod.py 200 8 -- the answer-level gate neither 4-bit arm has yet. It downloads the
+#               dataset from raw.githubusercontent, which is not reachable from every network, so point
+#               GSM8K_LOCAL at a cached copy and the first run caches it there for the next one.
+#   LONGWAVE=1  bench/longwave.py 8x131072,4x262144 -- the full-window aggregate cell, which is the empty cell
+#               in every published table on both sides (notes/r9700-4card-competitive-review.md).
+#
+# Receipts land in bench/results/quant-ab-<label>-<ts>/ with an index.json carrying the arm's env, so a number
+# quoted in a note can be traced back to the build and the launch that produced it.
+set -uo pipefail
+HERE=$(dirname "$(realpath "$0")")
+ROOT=$(dirname "$HERE")
+cd "$ROOT" || exit 1
+
+LABEL=${1:-$( [ "${R9K_DENSE_MXFP4:-}" != "" ] && echo dense || echo base )}
+PY=${PY:-python3}
+[ -x "$HOME/venv-r9700/bin/python3" ] && PY=${PY_OVERRIDE:-$HOME/venv-r9700/bin/python3}
+BASE=${BASE:-http://127.0.0.1:8180}
+MODEL_DIR=${MODEL_DIR:-$HOME/models/Qwen4-35B-A3B-FP8-MXFP4}
+DEPTH=${DEPTH:-8192,32768,65536,131072}
+WAVES=${WAVES:-1}
+DRY=${DRY:-0}; LAUNCH=${LAUNCH:-0}; QUALITY=${QUALITY:-0}; GSM8K=${GSM8K:-0}; LONGWAVE=${LONGWAVE:-0}
+GSM8K_LOCAL=${GSM8K_LOCAL:-$HOME/cache/gsm8k-test.jsonl}
+LW_PRESETS=${LW_PRESETS:-8x131072,4x262144}
+TS=$(date +%Y%m%d-%H%M%S)
+OUT=${OUT:-$HERE/results/quant-ab-$LABEL-$TS}
+PROF_DIR=${PROF_DIR:-/tmp/quant_ab_prof}
+READY_SECS=${READY_SECS:-900}
+
+# the arm's own fingerprint: what was converted, what the head and KV are running, which build produced this
+ARM_ENV="R9K_DENSE_MXFP4=${R9K_DENSE_MXFP4:-<unset>} R9K_FP8_MOE_TO_MXFP4=${R9K_FP8_MOE_TO_MXFP4:-<unset>} \
+R9K_TARGET_LMHEAD=${R9K_TARGET_LMHEAD:-<unset>} R9K_QSA_KVF8=${R9K_QSA_KVF8:-<unset>} \
+R9K_QSA_KVF4=${R9K_QSA_KVF4:-<unset>} R9K_MTP_MLP=${R9K_MTP_MLP:-<unset>} \
+CTX=${CTX:-<unset>} NSEQ=${NSEQ:-<unset>} EAGER=${EAGER:-<unset>}"
+
+say () { printf '\n=== %s\n' "$*"; }
+
+run () {   # run <log-name> <command...>
+  local name=$1; shift
+  say "$name  ::  $*"
+  if [ "$DRY" = "1" ]; then echo "  (DRY: not run)"; return 0; fi
+  mkdir -p "$OUT"
+  # shellcheck disable=SC2086
+  "$@" >"$OUT/$name.log" 2>&1
+  local rc=$?
+  tail -12 "$OUT/$name.log"
+  echo "  -> $OUT/$name.log (exit $rc)"
+  return $rc
+}
+
+# which arms the pre-flight must believe in. The base arm is the one place R9K_DENSE_MXFP4 being unset is a
+# requirement rather than an omission, so the arm list follows the environment instead of being hardcoded.
+if [ -n "${ARMS:-}" ]; then :                                   # ARMS=base,dense overrides; for a dry rehearsal
+elif [ -n "${R9K_DENSE_MXFP4:-}" ] && [ "${R9K_DENSE_MXFP4}" != "0" ]; then ARMS=base,dense
+else ARMS=base
+fi
+case "$LABEL" in *dense*) [ -z "${R9K_DENSE_MXFP4:-}" ] && echo "  NOTE: labelled '$LABEL' but R9K_DENSE_MXFP4 is"
+  echo "        unset -- either the launch that is supposed to be measured did not carry it, or this is the"
+  echo "        base arm and the label is wrong. The pre-flight only believes in: $ARMS" ;; esac
+
+say "quant A/B arm '$LABEL'"
+echo "  base      $BASE"
+echo "  model     $MODEL_DIR"
+echo "  python    $PY"
+echo "  receipts  $OUT"
+echo "  arm env   $ARM_ENV"
+echo "  pre-flight arms $ARMS"
+
+# ----------------------------------------------------------------------------------------------- pre-flight
+say "pre-flight (no GPU: pack, cache, host RAM, TP shapes, env drift)"
+if [ "$DRY" = "1" ]; then
+  echo "  (DRY: pre-flight not run)"
+else
+  "$PY" tools/quant_preflight.py --model "$MODEL_DIR" --arms "$ARMS" | tee "$OUT.preflight.txt"
+  rc=${PIPESTATUS[0]}
+  if [ "$rc" != "0" ]; then
+    echo "PRE-FLIGHT REFUSED (exit $rc). Fix the BAD lines above before spending a boot: a launch that was"
+    echo "going to fail anyway is the most expensive kind of failure."
+    exit "$rc"
+  fi
+fi
+
+# ------------------------------------------------------------------------------------------------ serve up
+if [ "$LAUNCH" = "1" ] && [ "$DRY" != "1" ]; then
+  say "launching via bench/relaunch.sh (the sanctioned way: gate, then launch, then fingerprints)"
+  PROBE32=1 bash bench/relaunch.sh "quant-$LABEL" || { echo "relaunch failed"; exit 1; }
+fi
+if [ "$DRY" != "1" ]; then
+  say "waiting for $BASE/v1/models (up to ${READY_SECS}s)"
+  for _ in $(seq "$READY_SECS"); do
+    curl -sf "$BASE/v1/models" >/dev/null 2>&1 && break
+    sleep 1
+  done
+  curl -sf "$BASE/v1/models" >/dev/null || { echo "serve is not answering; set BASE or LAUNCH=1"; exit 1; }
+  "$PY" bench/warmup.py "$BASE" >/dev/null 2>&1 || echo "  (warmup did not run clean; first numbers may be cold)"
+fi
+
+# ----------------------------------------------------------------------------------------- measurements
+run depth_curve "$PY" bench/depth_curve.py "$BASE" "$DEPTH" "${MAXOUT:-128}"
+run probe32 env PROBE_OUT="$OUT/probe32.txt" bash bench/probe32.sh
+run greedy "$PY" bench/greedy_stability.py "$BASE" "${N:-16}" "${GDEPTHS:-1,8,64,192}"
+if [ "$QUALITY" = "1" ]; then
+  run quality MODE=answers REPS="${REPS:-6}" EFFORT="${EFFORT:-low}" \
+    "$PY" bench/greedy_stability.py "$BASE" 14 "${GDEPTHS:-1,8,64,192}"
+fi
+if [ "$GSM8K" = "1" ]; then
+  # 200 questions, 8 in flight, the answer gate rather than the stability gate: a 4-bit change is a numeric
+  # change, and MODE=answers only proves this build agrees with itself
+  run gsm8k env PROD_BASE="$BASE" GSM8K_LOCAL="$GSM8K_LOCAL" \
+    "$PY" bench/gsm8k_prod.py "${GSM8K_N:-200}" "${GSM8K_CONC:-8}"
+fi
+# both concurrency points: 1 stream is dispatch-bound (~13% of the box by config arithmetic), 16 is bandwidth-bound
+# (~100%), and an arm judged on only one of them gets the verdict backwards
+run weight_bytes-c1 env WB_OUT="$OUT/wb-c1.json" "$PY" bench/weight_bytes.py "$BASE" \
+  --depth "${WB_DEPTH:-131072}" --conc 1 --maxout "${MAXOUT:-128}"
+run weight_bytes-c16 env WB_OUT="$OUT/wb-c16.json" "$PY" bench/weight_bytes.py "$BASE" \
+  --depth "${WB_DEPTH:-131072}" --conc "${PROBE_NSEQ:-16}" --maxout "${MAXOUT:-128}" \
+  ${COMPARE:+--compare "$COMPARE"}
+if [ "$LONGWAVE" = "1" ]; then
+  # the first wave is a warm-up unless LW_W1=1, so this costs one extra wave of wall time and is worth it
+  run longwave env LW_OUT="$OUT/longwave.json" "$PY" bench/longwave.py "$BASE" \
+    "$LW_PRESETS" "${LW_MAXOUT:-256}" "${LW_WAVES:-3}"
+fi
+
+# ------------------------------------------------------------------------------------------------ receipt
+if [ "$DRY" != "1" ]; then
+  say "index"
+  {
+    echo "{"
+    echo "  \"label\": \"$LABEL\","
+    echo "  \"ts\": \"$TS\","
+    echo "  \"base\": \"$BASE\","
+    echo "  \"model_dir\": \"$MODEL_DIR\","
+    echo "  \"arm_env\": \"$ARM_ENV\","
+    echo "  \"plugin_version\": \"$("$PY" -c 'import r9700_vllm; print(r9700_vllm.__version__)' 2>/dev/null || echo unknown)\","
+    echo "  \"git\": \"$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)\","
+    echo "  \"files\": ["
+    first=1
+    for f in "$OUT"/*; do
+      [ -f "$f" ] || continue
+      [ $first = 1 ] && first=0 || echo ","
+      printf '    {"name": "%s", "bytes": %s}' "$(basename "$f")" "$(wc -c <"$f" | tr -d ' ')"
+    done
+    echo ""
+    echo "  ]"
+    echo "}"
+  } > "$OUT/index.json"
+  # a receipt that cannot be attributed to a build is a number without an owner
+  if [ -f "$OUT/wb-c1.json" ]; then
+    "$PY" - "$OUT/wb-c1.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+print(f"\nweight bytes/pass: {r.get('weight_gib_per_pass')} GiB, dense share "
+      f"{r.get('model', {}).get('dense_share', 0):.1%}, dense_4bit={r.get('dense_4bit')}")
+rows = r.get("rows", {})
+for fam in ("dense_linear", "moe_grouped"):
+    v = rows.get(fam, {})
+    if v:
+        print(f"  {fam:14s} {v.get('ms_per_pass')} ms/pass  {v.get('gb_per_s')} GB/s  {v.get('pct_of_box')}% of box")
+PY
+  fi
+  echo "receipts: $OUT (index.json)"
+fi
+say "done: arm '$LABEL'"

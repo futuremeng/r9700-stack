@@ -146,9 +146,21 @@ so 19.08 GiB becomes 10.14 GiB and **8.94 GiB comes back**, which is most of wha
   trunk at 78.0% of it, 1.497 GiB with the trunk at 4 bit** -- a 2.27x reduction, not 4x, which is the ceiling
   this lever can have.
 
+* `bench/quant_ab.sh` (new): one arm, one command. Pre-flights first and refuses to spend a boot on a plan the
+  box contradicts, then runs depth_curve, probe32, greedy_stability and `weight_bytes.py` at both `--conc 1` and
+  `--conc 16`, and writes every log plus a receipt set under `bench/results/quant-ab-<label>-<ts>/` with an
+  `index.json` that carries the arm's env, the plugin version and the commit -- a number quoted in a note has to
+  be traceable to the build that produced it. `DRY=1` rehearses the whole thing without touching anything;
+  `QUALITY=1`, `GSM8K=1` and `LONGWAVE=1` add the answer gate, the 200-question gate and the full-window cell.
+  Two dependencies it defuses: `gsm8k_prod.py` used to download its dataset from raw.githubusercontent on every
+  run and now caches to `$GSM8K_LOCAL` (`~/cache/gsm8k-test.jsonl`, 749 KB, verified), and `probe32.sh` used to
+  `cd` into one hardcoded checkout and now falls back to its own location when that path is absent -- a wrapper
+  running it from another root should not report a false failure.
+
 ## 6. Boot plan (minimise the window)
 
-Production keeps serving; each arm is one boot, and the first one to fail does not cost the rest.
+Production keeps serving; each arm is one boot, and the first one to fail does not cost the rest. `bench/quant_ab.sh
+<label>` is the wrapper for rows 1, 2 and 4; it will not start until `tools/quant_preflight.py` says the box agrees.
 
 | # | arm | what it answers | runs |
 |---|---|---|---|
