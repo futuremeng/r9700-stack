@@ -737,23 +737,23 @@ function renderStatus(s) {
   const kv = Math.max(0, Math.min(100, live.kv_used_pct || 0));
   text("running", String(Math.round(live.running || 0)));
   // The tail belongs on this line and does not fit it: a four-up card holds ~24 characters at a 981 px window and
-  // ~44 at 1560 px, and this string measured 55 on 2026-12-07 -- the ellipsis was eating exactly the two numbers
-  // that predict the pain. So: counts on screen, the split and the totals where a reader can hover for them.
+  // ~44 at 1560 px. On 2026-12-07 the split alone measured 55; a day later, with this engine publishing all three
+  // reason counters, waiting+capacity+deferred+preempted measured 64 -- past even the wide card. So the screen
+  // carries the two numbers that fit every value (the count and the window's preemptions, which predict the pain:
+  // a preempt costs a whole re-prefill), and the capacity/deferred split, the since-launch total and any swapped
+  // count ride the title -- exactly where monitor.html's own text says they live.
   const wtail = [
     isnum(live.waiting_capacity) ? `· ${Math.round(live.waiting_capacity)} for scheduling capacity` : "",
     isnum(live.waiting_deferred) ? `· ${Math.round(live.waiting_deferred)} deferred` : "",
     isnum(live.preemptions_total) ? `· ${Math.round(live.preemptions_total)} preempted since launch` : "",
     live.swapped ? `· ${Math.round(live.swapped)} swapped` : "",
   ].filter(Boolean).join(" ");
-  text("waiting", `${Math.round(live.waiting || 0)} waiting`
-    // Why they wait, when this vLLM says why (0.32 does): "capacity" is waiting for scheduling capacity,
-    // "deferred" is a transient constraint (LoRA budget, KV transfer, blocked status), and the two sum to the
-    // waiting count. The total alone misleads on this model: measured, 8 x 30k prompts queued with the KV pool
-    // 11.7% full, because long prefills take the 8,192-token step one at a time. A real 0 stays visible --
-    // "nothing waiting" is a fact, not a missing value.
-    + (isnum(live.waiting_capacity) ? ` · ${Math.round(live.waiting_capacity)} for scheduling capacity` : "")
-    + (isnum(live.waiting_deferred) ? ` · ${Math.round(live.waiting_deferred)} deferred` : "")
-    + ` · ${fmt(rate.preemptions ?? 0)} preempted`);
+  // Why they wait, when this vLLM says why (0.32 does): "capacity" is waiting for scheduling capacity,
+  // "deferred" is a transient constraint (LoRA budget, KV transfer, blocked status), and the two sum to the
+  // waiting count. The total alone misleads on this model: measured, 8 x 30k prompts queued with the KV pool
+  // 11.7% full, because long prefills take the 8,192-token step one at a time -- so the split is in the hover.
+  // A real 0 stays visible -- "nothing waiting" is a fact, not a missing value.
+  text("waiting", `${Math.round(live.waiting || 0)} waiting · ${fmt(rate.preemptions ?? 0)} preempted`);
   tip("waiting", wtail);
   $("gen-toks").textContent = isnum(rate.generation_tok_s) ? fmt(rate.generation_tok_s, 1) : "—";
   // 45 characters on a 24-character card: "read", the caveat and any tails were past the clip. The rate stays and
@@ -770,15 +770,21 @@ function renderStatus(s) {
   const pick = (k) => (isnum(rate[k]) ? rate[k] : (isnum(since[k]) ? since[k] : null));
   qualText("accept", pct(pick("accept_pct"), 1),
            isnum(rate.accept_pct) || !isnum(since.accept_pct) ? "" : "since launch");
+  // Both lines fit a 24-character card at any realistic value: the fallback used to read "3,756 requests
+  // finished since the engine started" (48 characters, no title -- the clip ate its own meaning) and per-draft
+  // carried its span qualifier on screen (45). Short forms on screen, the sentence in the hover.
   text("drafts", isnum(rate.drafts_per_req) ? `${fmt(rate.drafts_per_req, 2)} drafts per request`
-    : isnum(since.accept_pct) ? `${fmt(since.requests, 0)} requests finished since the engine started`
+    : isnum(since.accept_pct) ? `${fmt(since.requests, 0)} reqs since launch`
       : "no speculation counters");
+  tip("drafts", isnum(rate.drafts_per_req) && !isnum(since.requests)
+    ? "" : `· ${fmt(since.requests ?? 0, 0)} requests finished since the engine started`);
   // The ceiling is num_speculative_tokens of the running launch (MTP=2 -> 2.0; DMTP drafts further),
   // so this line has a ceiling the reader can check against the config card.
-  text("per-draft", isnum(pick("accepted_per_draft"))
-    ? `${fmt(pick("accepted_per_draft"), 2)} accepted tokens per draft`
-      + (isnum(rate.accepted_per_draft) || !isnum(since.accepted_per_draft) ? "" : " (since launch)")
-    : "")
+  const apd = pick("accepted_per_draft");
+  text("per-draft", isnum(apd) ? `${fmt(apd, 2)} tok/draft` : "");
+  tip("per-draft", [isnum(apd) ? "· accepted tokens per draft" : "",
+                    isnum(apd) && !(isnum(rate.accepted_per_draft) || !isnum(since.accepted_per_draft))
+                      ? "· (since launch)" : ""].filter(Boolean).join(" "))
   // This line belongs on the Generation card, not under Speculation: on a launch that has run any long prefill the
   // number is in the thousands (9,621 since launch, measured), and under a speculation heading it reads as "MTP
   // accepts 9,620 tokens a step". What it is NOT is a step size. vllm:iteration_tokens_total's own HELP text says
@@ -788,10 +794,15 @@ function renderStatus(s) {
   // (29,969, then 4, then 1), while decode steps get a record each. The ratio therefore tracks prompt size and can
   // sit above max-num-batched-tokens -- 29,969 in one record with NBT=8,192 -- so the line names the counter's
   // unit instead of claiming a chunk size. Window and since-launch values are both labelled: not the same span.
+  // The full sentence measured 106 characters against a 24-character card with no title to fall back on: the
+  // unit caveat, the records-per-request tail and the span qualifier all went behind an ellipsis. Screen carries
+  // the number and the counter's name; monitor.html's durable explanation plus the poll-time tails ride the title.
   const tpi = pick("tokens_per_iter"), ipr = pick("iters_per_req");
-  text("step-size", isnum(tpi) ? `${fmt(tpi, 0)} tokens per iteration record (prompt whole, decode per step)`
-    + (isnum(ipr) ? ` · ${fmt(ipr, 2)} records per request` : "")
-    + (isnum(rate.tokens_per_iter) || !isnum(since.tokens_per_iter) ? "" : " (since launch)") : "");
+  text("step-size", isnum(tpi) ? `${fmt(tpi, 0)} tok/iter record` : "");
+  tip("step-size", [isnum(tpi) ? "· tokens per iteration record (prompt whole, decode per step)" : "",
+                    isnum(ipr) ? `· ${fmt(ipr, 2)} records per request` : "",
+                    isnum(tpi) && !(isnum(rate.tokens_per_iter) || !isnum(since.tokens_per_iter))
+                      ? "· (since launch)" : ""].filter(Boolean).join(" "));
 
   // -- the trends row ------------------------------------------------------------------------------
   // One helper for all four waveforms, so each gets the same caption: last, peak and average over the span
