@@ -1,5 +1,21 @@
 # Changelog
 
+## 页面渲染能力**有人叫了**：`tests/render-pages.sh` 一条命令渲染两页，setup 步骤 6 欠它——**和 sidecar 是同一类缺口**（2026-12-07）
+
+**缺口形状完全一样**：`tests/render-about.mjs` 和 `tests/render-monitor.mjs` 用 node 的 `vm` 把资产 JS 对着载荷跑，**不需要浏览器、GPU 或 venv**，能力一直在——但**几周里没有任何东西调它们**。上一轮修的 CPU sidecar 组是「能力存在，没人叫它」，这是同一个句子的另一个主语：**没人跑的页面检查会烂掉**，因为「最后一次手动跑」就是「最后一次有人知道页面还渲染得出来」。`notes/webui.md` 记着两个 ReferenceError 把整张卡刷空而屏幕上没有任何报错——正是这个 harness 能抓、静态解析看不见的类别。
+
+**`tests/render-pages.sh`**（新增，可执行）：一条命令渲染两页，按顺序决定对着什么跑——**活着的答案**（从 `serve/lib/ports.sh` 读门端口，再回落 8080）→ **保存的 fixture**（`$HOME/logs/pages-fixture.json`，由 `tools/monitor-fixture.py` 从活机器上倒出来，因为 journal 里留着 serve 已经逐出内存的行）→ **两者都没有**：SKIP 并打印**两条能产出它的命令**（不是道歉）。`DRY=1` 打印计划、什么都不碰。
+
+**缺前置条件永远不是失败**：setup 会在 node 没装、launch 还没起来的机器上调它，而**一个因为「可选证明不可用」而死掉的 setup，是在教人传 `--yes`**。所以没 node / 没在跑的 serve / 载荷不对页，三种都是带命令的 SKIP + exit 0。
+
+**顺手抓到两类假 BAD**（都是「同一行、每次都报」的噪音）：
+
+1. **载荷对不上页**：拿 About 载荷喂 render-monitor，它会去读一个不存在的块然后为**一页渲染完好的页面**报 BAD。现在先**嗅探**（About 看 `argv`/`env`/`meta`，Monitor 看 `requests` 块），对不上就 SKIP 并说明 fixture 该从哪来。
+2. **「clean」盖在刚打印的 BAD 上面**：fixture 路径下的 BAD 现在算**提示**而不是判决——**对着活载荷的 BAD 才是页面缺陷**，因为那时载荷就是「这台机器此刻在干什么」。本机验证：`tools/monitor-fixture.py` 对着**没有 serve、没有 journal** 生成 4.5 KB fixture，产出 5 个 BAD，而那一页渲染得完美。总结句现在按 `clean/ran` 说实话。
+
+**接线**：`setup.py` 步骤 6「host tests that need no GPU」现在会问「render both pages and check them?」，`--check` 打印它会跑什么，跳过时打印**手跑的完整命令**。新增 `tests/test_render_pages.py`（9 项，stdlib，**本机全绿**）：脚本存在且解析、点名两个 harness 与两个资产、**setup.py 确实叫它**（「调用者才是整个修法」）、跳过理由必须是**命令而不是道歉**、`DRY` 不碰任何东西、PATH 剥掉 node 时 exit 0 且带安装行、About 载荷只渲染 About 而 SKIP 另一页、Monitor 载荷不许虚构判决。
+
+本机：9 绿；连同此前 `test_percept_api_doc` 18、`test_sidecars` 40、`test_quant_ab` 11、`test_weight_bytes` 19 全绿，`render-about.mjs` 对两种载荷 `render: ok`。
 ## About 页整体清晰度：API 参考搬进 Connect 卡、标题不再少数路由、harness 的 BAD 重新变贵——**本机 `render: ok`**（2026-12-07）
 
 **先能测了。** `tests/render-about.mjs` 用 `vm` 跑 about.js，**不需要浏览器**：造一份诚实的 About 载荷就能在笔记本上把整页渲染出来。第一次跑通时它报 2 个 BAD（载荷缺 mm 的 live 行），补上 `--language-model-only` 后**两种载荷都是 `render: ok`**——「新增的 API 参考真的出现在页面上」这句话从此有见证。

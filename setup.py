@@ -2099,6 +2099,23 @@ def tests(cfg):
                 note(f"skipped: {py} {t}")
         else:
             warn(f"{t} missing")
+    # The two pages, rendered. tests/render-about.mjs and tests/render-monitor.mjs run the asset JS under node's vm
+    # against a payload -- no browser, no GPU -- and they caught two ReferenceError failures that blanked a whole
+    # card with no error on screen (notes/webui.md). They existed for weeks and nothing called them, which is how a
+    # page check rots: the last hand-run was the last time anyone knew whether the page rendered. This step is the
+    # thing that owed it. A missing node or a box with nothing serving is a printed SKIP, not a failure -- setup
+    # that dies because an optional proof is unavailable teaches people to pass --yes.
+    if (ROOT / "tests" / "render-pages.sh").exists():
+        if cfg.check:
+            note("would run: bash tests/render-pages.sh   (both pages, under node, against whatever serves)")
+        elif ask(cfg, "render both pages and check them? (needs node; skips if nothing is serving)"):
+            rc = run(["bash", "tests/render-pages.sh"], cfg, timeout=600)
+            (ok if rc == 0 else bad)("tests/render-pages.sh " + ("clean" if rc == 0 else "reported a BAD"))
+        else:
+            note("skipped: bash tests/render-pages.sh  -- run it by hand after a launch: it is the only thing "
+                 "that proves the pages render")
+    else:
+        warn("tests/render-pages.sh missing")
     note("the kernel and plugin unit tests need free GPUs and run inside the image: bench/bringup-tests.sh")
 
 
