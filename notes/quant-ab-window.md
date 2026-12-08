@@ -125,6 +125,29 @@ wave 1 of any long-wave receipt as warm-up regardless.
 **`residents up: 0` in the snapshot.** Legal. The A/B is still valid against an arm taken the same way; a
 comparison against a number recorded while the group *was* up is not the same box, and the receipt says so.
 
+**`weight_bytes.py` gets a 404 on `/start_profile`, or drives fine and then exits 3 with no receipt.** Two different
+failures that look alike. The 404 is the launch: vLLM registers the profile router only when `--profiler-config` was
+passed (`vllm/entrypoints/serve/profile/api_router.py::attach_router`), so a native serve has no such route at all.
+Since 2026-12-08 that is one flag -- `PROF=1 bash serve/native.sh`, default trace dir `~/wb-prof` -- and the reader
+has to be pointed at it with `PROF_DIR=` because `/start_profile`'s body cannot move the directory (`extra="ignore"`).
+The second failure is worse and was measured on this box the same night: **the torch profiler and CUDA graphs do not
+coexist here.** With `PROF=1` on the production recipe (graphs ON, TP4, MTP=2, vLLM 0.32.0) the serve came up clean,
+answered `/start_profile` + `/stop_profile` with 200 and wrote four rank traces for an idle profiler window, then died
+on the first real request: `profiler_start` at 00:46:42, a 7,504-token prefill scheduled at 00:52:08, workers stopped
+responding, `shm_broadcast.acquire_read` raised `TimeoutError`, EngineCore fatal, `/stop_profile` 500. Same family as
+the one already written down for Super VL in [notes/nemotron-super-vl.md](nemotron-super-vl.md) ("workers stop making
+progress ... EngineCore dies with RPC call to sample_tokens timed out and the trace directory stays empty") -- except
+that note's case narrowed `torch_profiler_activities` to `["CUDA"]`, and **this one used the platform default**
+(CPU+CUDA), so narrowing is not the discriminator; graphs are. The glm53 eight-rank breakdown that this flag was added
+for predates v0.32.0 and this checkpoint, and does not carry over.
+
+What that costs: number 2 below (real per-kernel bandwidth against the 78-79.6% dense-share arithmetic) cannot be
+taken on the production shape at all today. The options, in the order I would try them -- each is one boot:
+`EAGER=1 PROF=1` with a SMALL `--depth` (the byte table divides per-layer kernel counts by `calls_per_pass`, so depth
+buys nothing there and 255k tokens of profiled prefill is pure risk; ~2k words exercises every layer just the same) --
+but an eager arm's tok/s and GB/s are not production numbers, only its byte split is; or leave number 2 as config
+arithmetic and say so in the article. Do NOT retry `PROF=1` on a graphs launch expecting a different answer.
+
 **The two arms' acceptance differs by more than the quantisation should explain.** Check the MTP head before
 blaming the arm: upstream moved the drafter's weights on 2026-12-07 ([notes/qwen4-mtp-head-2026-12-07.md](qwen4-mtp-head-2026-12-07.md)),
 and a pack pulled before 12:22 UTC drafts against an older head than one pulled after it. Both receipts carry the
