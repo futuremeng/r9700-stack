@@ -1,7 +1,7 @@
 // serve/web/about.js -- the About page. One read of /api/status and one of /api/host; no polling
 // loop beyond a slow refresh, because nothing here is a live curve (that is the Monitor's job).
 "use strict";
-let status = null;
+let status = null, hostShown = null;             // the last /api/host that answered: see load()
 // The alert channel as the box last saved it (masked: host, path, keyword, and the last send attempt's errcode),
 // plus whatever the operator's own Save/Send click just returned. The webhook itself never reaches this page: the
 // form is write-only, because a credential echoed back by an endpoint is a credential any script on the page can
@@ -589,26 +589,32 @@ async function saveNotify(what) {
 const splitList = (s) => String(s || "").split(/[,;\s]+/).map((x) => x.trim()).filter(Boolean);
 
 async function load() {
+  // /api/host on its own, like the sidecar and notify rows below. It used to sit inside one Promise.all with
+  // /api/status and render() after it, so a single slow fetch threw before anything was painted and left every field
+  // on its placeholder -- the same defect reported on the Monitor the same night (2026-12-08). The host row is a
+  // fact about this box that does not change per tick, so keeping the last one beats blanking it.
+  const [sr, hr] = await Promise.all([api("/api/status").catch((e) => ({ __err: e })),
+                                      api("/api/host").catch(() => null)]);
   try {
-    const [s, host, sc, nt] = await Promise.all([api("/api/status"), api("/api/host"),
-                                                 api("/api/sidecars").catch(() => null),
-                                                 // /api/notify exists only on a build with the alert card. A 404
-                                                 // here is "older monitor", not a fault, and the card hides itself;
-                                                 // letting it reach notice() would put a red line on a page that is
-                                                 // answering everything else.
-                                                 api("/api/notify").catch(() => null)]);
+    if (sr.__err) throw sr.__err;
+    const s = sr;
+    hostShown = hr || hostShown;                 // a box fact that does not change per tick: keep the last one
+    // The two optional rows, each swallowed on its own. /api/sidecars exists only behind the gateway and a 404
+    // means "this page is on the engine's own port"; /api/notify exists only on a build with the alert card. Neither
+    // is a fault, and letting either reach notice() would put a red line on a page that is answering everything else.
+    const [sc, nt] = await Promise.all([api("/api/sidecars").catch(() => null),
+                                        api("/api/notify").catch(() => null)]);
     notifyPay = nt;
     assetsStale((s.assets || {}).fingerprint);   // the same pairing the Monitor reports: this tab's assets vs the
                                                  // files the serve is handing out now
-    // /api/sidecars exists only behind the gateway; a 404 is "this page is on the engine's own port", not an
-    // error, so it is swallowed here rather than routed to notice().
-    status = {...s, host, sidecars: (sc && sc.sidecars) || []};
+    status = {...s, host: hostShown, sidecars: (sc && sc.sidecars) || []};
     $("api-key").value = apiKey;
     render();
     notice("");
   } catch (e) {
     notice(e.message);
-    text("updated", "Disconnected");
+    // The fields already on the page are from a real answer; say how old rather than replacing them with blanks.
+    text("updated", status ? `Stale · retrying (last answer ${clock(status.at)})` : "Disconnected");
   }
 }
 

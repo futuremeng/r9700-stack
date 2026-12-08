@@ -129,6 +129,9 @@ def asset_response(path, asked_v=None, html=True):
 # 256 KiB of retained input/output per request, like Strata's monitor: the API response is never
 # shortened, only our copy of it, and the page says so when it happened.
 CAP = 256 * 1024
+# Below this a JSON body is sent as it is: the Content-Encoding and Vary headers cost more than compressing a few
+# hundred bytes saves, and an error body stays readable in whatever log sits between here and the reader.
+MIN_GZIP = 1024
 HIST = 90                                   # sparkline points kept (poll_s * HIST of history)
 # The same four waveforms over an hour, one point every SLOW_STEP seconds. The rates in it are taken OVER THE
 # INTERVAL (deltas of the cumulative counters), not sampled at that instant: sampling a 1 s window once every 15 s
@@ -3503,6 +3506,28 @@ class H(BaseHTTPRequestHandler):
     # -- helpers
     def json(self, code, obj):
         body = json.dumps(obj).encode()
+        # Compressed when the client asked for it. Measured on this box 2026-12-08: /api/status is 284 KiB of which
+        # 79.7% is trend rings (pcie_history 82, gpus_history 75, history_slow 67) that gain at most one point per
+        # poll -- and the Monitor re-fetches all of it every second against a 4 s client deadline. gzip -6 takes the
+        # same payload to 35 KiB (88% smaller) because those field names repeat thousands of times, which is what
+        # was pushing a page load past its own timeout on anything slower than loopback.
+        #
+        # Only above MIN_GZIP: below it the header costs more than it saves, and a 401/404 body stays uncompressed
+        # so an error stays readable in a proxy log. Vary is required -- this response now depends on a request
+        # header, and a shared cache that stored one version would serve it to a client that cannot decode it.
+        enc = (self.headers.get("Accept-Encoding") or "").lower()
+        if len(body) >= MIN_GZIP and "gzip" in enc and "identity" not in enc.replace("gzip", ""):
+            import gzip
+            body = gzip.compress(body, 6)
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))

@@ -2,6 +2,9 @@
 // off vLLM's /metrics) and /api/requests (what came through this page, when it is in the path).
 "use strict";
 let records = [], status = null, selected = null, detail = null, pane = "input", stampOf = "";
+// The two fields /api/requests carries that the page prints even when that endpoint is not answering: kept and
+// mode. Remembered so a tick whose request list failed can still print them instead of blanking the row.
+let keptShown = 0, modeShown = "";
 let detailSig = "", follow = true;                    // follow: show the newest row nobody clicked on yet
 let paused = false, actionError = "";
 // Which window the four headline rates answer to, and which ring the four waveforms draw. Defaults are the
@@ -1903,9 +1906,19 @@ async function paintGate() {
 // -- one tick -------------------------------------------------------------------------------------
 async function refresh() {
   if (paused) return;
+  // Each endpoint on its own. This used to be `Promise.all([status, requests])` with renderStatus() after it, so
+  // ONE slow or failed fetch threw before a single card was painted and left the whole page on its placeholders --
+  // reported 2026-12-08 as "switching tabs empties everything, then /api/status did not answer within 4 s". The
+  // sidecar and gate strips two lines below already follow this rule ("its own fetch, its own failure: never gates
+  // the engine's numbers"); the main data now does too. A failed endpoint keeps the last good payload it had rather
+  // than clearing what is on screen, and says so in the banner.
+  const [sr, hr] = await Promise.all([api("/api/status").catch((e) => ({ __err: e })),
+                                      api("/api/requests").catch((e) => ({ __err: e }))]);
   try {
-    const [s, h] = await Promise.all([api("/api/status"), api("/api/requests")]);
+    if (sr.__err) throw sr.__err;
+    const s = sr, h = hr.__err ? { requests: records || [], kept: keptShown, mode: modeShown } : hr;
     status = s; records = h.requests;
+    keptShown = h.kept; modeShown = h.mode;
     assetsStale((s.assets || {}).fingerprint);   // "is this the new page?" answered by the page, not by a reload hunch
     brandStack(s);
     if (selected && !records.some((r) => rid(r) === selected)) {
@@ -1943,12 +1956,26 @@ async function refresh() {
     }
     text("updated", `Live · ${clock(s.at)}` + (s.mode === "observe" ? " · observing"
       : s.mode === "merged" ? " · inside the serve" : " · recording"));
-    if (!actionError && s.error) notice(`upstream not answering: ${s.error}`);
+    // A tick whose request list failed still painted the engine's cards, and that is worth saying out loud rather
+    // than printing a remembered `kept` as though it were this tick's answer.
+    if (hr.__err && !actionError) {
+      notice(`request list did not answer: ${hr.__err.message} - the cards are from "${clock(s.at)}"`
+             + ` (${Math.round(Date.now() / 1000 - s.at)} s ago)`);
+    } else if (!actionError && s.error) notice(`upstream not answering: ${s.error}`);
     else if (!actionError) notice("");
   } catch (e) {
     lastErr = e.message;
-    notice(e.message);
-    text("updated", "Disconnected · retrying");
+    // A request-list failure is not a reason to blank the engine's cards: they came from /api/status and are still
+    // true. Only when the STATUS itself failed is there nothing new to paint -- and then the numbers already on the
+    // page stay, with their age stated, instead of being wiped to placeholders.
+    if (hr.__err && !sr.__err) {
+      notice(`request list did not answer: ${hr.__err.message} - the cards below are from "${clock(status?.at)}"`
+             + (status ? ` (${Math.round(Date.now() / 1000 - status.at)} s ago)` : ""));
+      text("updated", `Live · ${clock(status?.at)} · request list stale`);
+    } else {
+      notice(e.message);
+      text("updated", status ? `Stale · retrying (last answer ${clock(status.at)})` : "Disconnected · retrying");
+    }
   }
 }
 
