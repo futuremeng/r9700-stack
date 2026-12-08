@@ -2915,11 +2915,30 @@ _REAL_CMD = rc.production_args()
 # config.json, so the family-dependent runs below pin a MODEL whose config.json is not there -- missing means the
 # Flash-Next defaults -- and whichever checkpoint this box currently serves cannot change what these assertions see.
 # The size-cap assertion itself lives below, on the family-pinned line, for exactly that reason.
-_FAM = {"MODEL": "/nonexistent/flashnext-checkpoint"}
-ck("images are ON by default in this tree (2026-11-05): the live launch carries a per-prompt count cap and no "
+# LOCAL_ENV pointed at a file that does not exist, for the same reason MODEL is pinned here, and it was missing
+# until 2026-12-08: native.sh sources
+# serve/lib/localenv.sh, which fills every name the caller did NOT export from ~/.config/r9700-stack/native.env --
+# so rc.clean_env() (which strips R9K_/R9700_ names and operator knobs) still let this box's own facts into a run
+# that is supposed to show what the TREE defaults to. This box sets MM_VIDEO=1 in that file, documented there as
+# "2026-12-06: video ON (was MM_VIDEO:=0 default)", while native.sh's default is MM_VIDEO:=0 -- so every assertion
+# below about image/video counts was comparing a tree default against a box override and failing HERE only. Ten of
+# them, all one cause.
+#
+# The value matters and the obvious one does not work: localenv.sh opens with `: "${LOCAL_ENV:=...}"`, and `:=`
+# replaces an EMPTY value too, so LOCAL_ENV="" is silently rewritten back to this box's file -- measured, it still
+# printed video 1. A path that is not a regular file does work (`[ -f "$LOCAL_ENV" ]` is false for /dev/null), which
+# is the same trick line 2660 of this file already uses with "/nonexistent-box.env": no machine-local facts, only
+# the repo's.
+_FAM = {"MODEL": "/nonexistent/flashnext-checkpoint", "LOCAL_ENV": "/dev/null"}
+# The tree's default line, from a run with no box facts in it -- NOT rc.production_args(), which is deliberately
+# this BOX's command (box facts included) because recipe comparison against the live process needs those.
+_TREE_CMD = next((l for l in subprocess.run(["bash", _LAU], env=rc.clean_env({"DRY": "1", "FORCE": "1", **_FAM}),
+                                            capture_output=True, text=True, timeout=120).stdout.splitlines()
+                  if l.startswith("launch:")), "launch:")[len("launch:"):]
+ck("images are ON by default in this tree (2026-11-05): the launch carries a per-prompt count cap and no "
    "--language-model-only, whatever family this box is serving",
-   '--limit-mm-per-prompt {"image": 4, "video": 0}' in _REAL_CMD and "--language-model-only" not in _REAL_CMD,
-   _REAL_CMD[-200:])
+   '--limit-mm-per-prompt {"image": 4, "video": 0}' in _TREE_CMD and "--language-model-only" not in _TREE_CMD,
+   _TREE_CMD[-200:])
 # MM=0 has to be a real state, not a comment: the default flipped, and the way back must be as checkable as the way
 # in -- one env name and a restart.
 _mmoff = subprocess.run(["bash", _LAU], env=rc.clean_env({"MM": "0", "DRY": "1", "FORCE": "1", "PORT": "18099",
@@ -2953,10 +2972,16 @@ ck("MM=1 swaps the text-only flag for real per-prompt limits, and MM_IMAGE is no
 # longest_edge 4,194,304 (the same number the other engine serving this base model uses) and shortest_edge
 # 1,048,576. The cap still bounds what the pictures of ONE turn cost TOGETHER, and mm_last_turn shares it ~1/k at
 # k oversized ones, which lands k=4 exactly on the floor rather than under it.
+# Compared as PARSED JSON, not as a substring of the echoed line. The launcher's ARGS array is unquoted, so these
+# values used to be matched literally -- and the day it grew `videos_kwargs` inside the same flag (2026-12-06) both
+# assertions below stopped matching a line that was still correct. Parsing says what the flag MEANS; a substring says
+# only that some spacing survived.
+_mm_kw = json.loads(rc.parse_flags(_mml).get("--mm-processor-kwargs") or "{}")
 ck("MM=1 caps the pixels one turn's images cost together AND puts a floor under each one (the model's band, not the checkpoint's default)",
-   '--mm-processor-kwargs {"size": {"longest_edge": 4194304, "shortest_edge": 1048576}}' in _mml, _mml[-200:])
+   _mm_kw.get("size") == {"longest_edge": 4194304, "shortest_edge": 1048576}, str(_mm_kw)[:200])
+_mm_kw3 = json.loads(rc.parse_flags(_mml3).get("--mm-processor-kwargs") or "{}")
 ck("MM_MAX_PIX moves the ceiling and MM_MIN_PIX the floor (both are knobs, neither a constant to remember)",
-   '{"size": {"longest_edge": 1048576, "shortest_edge": 1048576}}' in _mml3, _mml3[-200:])
+   _mm_kw3.get("size") == {"longest_edge": 1048576, "shortest_edge": 1048576}, str(_mm_kw3)[:200])
 ck("a changed size cap is a recipe deviation the gate names (it changes what every prompt token count means)",
    [f for f, _, _ in rc.compare_flags(_mmcmd, _mmcmd3)] == ["--mm-processor-kwargs"],
    str([f for f, _, _ in rc.compare_flags(_mmcmd, _mmcmd3)]))
@@ -2989,7 +3014,10 @@ for _mm, _want in (("0", "image 0, video 0 (--language-model-only)"),
                    ("1", "image 2, video 0, 4194304 px (~4096 tokens) shared by one turn, each picture at least 1048576 px (~1024 tokens)")):
     _mp = "/tmp/r9700-mm-meta-honest.json"
     Path(_mp).unlink(missing_ok=True)
-    _e = {"METAONLY": "1", "FORCE": "1", "WEBUI": "same", "WEBUI_META": _mp, "MM_IMAGE": "2"}
+    # LOCAL_ENV out for the same reason as _FAM above: without it this box's MM_VIDEO=1 lands in the recipe file and
+    # the expected strings below (which describe the TREE) ask for video 0 against a run that says video 1.
+    _e = {"METAONLY": "1", "FORCE": "1", "WEBUI": "same", "WEBUI_META": _mp, "MM_IMAGE": "2",
+          "LOCAL_ENV": "/dev/null", **_FAM}
     if _mm:
         _e["MM"] = _mm
     subprocess.run(["bash", _LAU], env=rc.clean_env(_e), capture_output=True, text=True, timeout=180)
@@ -3025,12 +3053,45 @@ def _mm_line(n_img=4, pix=4194304):
             '--mm-processor-kwargs {"size": {"longest_edge": %d, "shortest_edge": 65536}}' % (n_img, pix))
 
 
-_MM_RE = re.compile(r"--limit-mm-per-prompt \{[^}]*\} --mm-processor-kwargs \{[^}]*\}\}")
+def _drop_flag(line, flag):
+    """Remove `--flag {json}` from an echoed launch line, braces balanced.
+
+    This replaced a regex (`--limit-mm-per-prompt \{[^}]*\} --mm-processor-kwargs \{[^}]*\}\}`) that hardcoded the
+    shape of the JSON. When the launcher grew `videos_kwargs` inside --mm-processor-kwargs (2026-12-06, video ON),
+    the trailing `}}` no longer matched, the substitution silently removed NOTHING, and every flip built on it became
+    a line that carried both forms at once -- so "a multimodal flip is caught in BOTH directions" saw only
+    --language-model-only change and failed. A silent no-op in a fixture is worse than a loud failure: the check
+    above it still passed, because flipping DID add the text-only flag.
+    """
+    out, i = [], 0
+    while True:
+        j = line.find(flag + " ", i)
+        if j < 0:
+            out.append(line[i:])
+            break
+        out.append(line[i:j])
+        k = line.find("{", j)
+        if k < 0:                                     # a bare flag, no value
+            i = j + len(flag) + 1
+            continue
+        depth = 0
+        while k < len(line):
+            if line[k] == "{":
+                depth += 1
+            elif line[k] == "}":
+                depth -= 1
+                if depth == 0:
+                    k += 1
+                    break
+            k += 1
+        i = k
+    return re.sub(r"\s{2,}", " ", "".join(out)).strip()
 
 
 def _mm_set(line, on, n_img=4, pix=4194304):
     """The same launch line, with multimodal decided the given way: exactly one of the two forms is present."""
-    line = re.sub(r"\s{2,}", " ", _MM_RE.sub("", line.replace("--language-model-only", ""))).strip()
+    line = _drop_flag(_drop_flag(line.replace("--language-model-only", ""), "--limit-mm-per-prompt"),
+                      "--mm-processor-kwargs")
     return f"{line} {_mm_line(n_img, pix)}" if on else f"{line} --language-model-only"
 
 
