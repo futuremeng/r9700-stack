@@ -1,5 +1,18 @@
 # Changelog
 
+## 按 130:4000 上实际生效的注册，改了 About 页的 LiteLLM 说明（2026-12-08）
+
+两条文档位点此前都停在 2026-12-03 的「按 LiteLLM 文档核对」形态：`serve/cpu-sidecars.md` 的注册示例写的是 `sensevoice` / `r9700-tts` 两个示例名和 `<box>` 占位地址，About 页的「Registering both in LiteLLM」贴板只有 yaml、没有一个字讲**经代理调用时会发生什么**。
+
+2026-12-08 两条行实际注册到 192.168.1.130:4000（`asr-zh` → `openai/sensevoice` 带 `mode: audio_transcription`；`tts-zh` → `openai/matcha-zh` 不带 mode，`api_key: none`），并对着这个代理做了端到端：TTS 出一条 22.05 kHz 单声道 WAV，**同一条 WAV 走 ASR 转写回来是对的**（「你好这是一条测试语音」）。yaml 本身与贴板模板本来一致——名字没改，改的是另外两件此前没人写下来的事：
+
+**代理会注入自己的默认值，而盒子恰好对其中两个说不**（这是「经代理」这层独有的事，直连门的 curl 两个都不需要）：
+
+- `speech` 在 litellm 侧**强制要 `voice` 字符串**——没有它请求在门口就被拒（`'voice' is required to be passed as a string for OpenAI TTS`），根本到不了 8080。盒子单说话人，收到什么 voice 都忽略。
+- `transcriptions` 默认发 `response_format=verbose_json`，而 verbose_json 要词级时间戳、`TASK=align` 又是停着的——**400**。调用方必须显式带 `response_format=json`（或 `text`）。
+
+**改动**：`serve/cpu-sidecars.md` 的注册示例换成实际生效的 yaml（`asr-zh` / `tts-zh`、192.168.1.120:8080 实地址），新增「经代理的两条规则」段落和一对经代理的 curl 示例；`serve/lib/percept-usage.py` 的 litellm 贴板尾部追加同一事实的 8 行注释（仍在 68 列内、不引入新 marker，`mode:` 仍只出现一行）；`tests/test_webui.py` 与 `tests/render-about.mjs` 各钉一条：贴板必须点名 `voice`、`response_format` 和那个代理地址——**贴了 yaml 之后怎么调用，才是那条 400 里唯一缺的东西**。
+
 ## 先记上：**上游 2026-12-07 动了 MTP 权重，而我们的 pack 在它之前**（2026-12-07）
 
 两条独立来源，同一天：上游 `Qwen/Qwen4-35B-A3B` 推了 `Update MTP weights (1207)`（`e45bb952`，12:22:50 UTC，现为 main HEAD——从 `hf-mirror.com` 的 commits API 读到，本机连不上 huggingface.co）；`danielhanchen` 在 `unsloth/Qwen4-35B-A3B-GGUF` 的 **#66**（置顶）贴出 llama.cpp 单卡实测：**draft-2 接受率 0.49 → 0.68**、draft-3 0.16 → 0.54、平均接受长度 2.51 → 3.07、192.1 → 220.8 tok/s。

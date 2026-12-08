@@ -3719,6 +3719,13 @@ ck("the front's own address is in the audio pane only, and only when the page wa
    and any("{{FRONT}}" in _t for _i, _c, _t in _pb2 if _i == "http-audio") == bool(_front_url)
    and not any("{{FRONT}}" in _t for _i, _c, _t in _pb2 if _i == "http-litellm"),
    sorted({(_i, m) for _i, _c, _t in _pb2 for m in re.findall(r"\{\{[A-Z]+\}\}", _t)}))
+# The yaml a caller pastes is not how a call ends: litellm's audio paths inject a default of their own, and this
+# front 400s or ignores exactly two of them. Measured on 192.168.1.130:4000, 2026-12-08, with both rows live.
+ck("the litellm pane names the two fields a caller through a proxy must send by hand (voice, and response_format "
+   "=json instead of the verbose_json default) and says where the measurement came from",
+   all("voice" in _t and "response_format" in _t and "192.168.1.130:4000" in _t
+       for _i, _c, _t in _pb2 if _i == "http-litellm"),
+   [(_i, _t[-160:]) for _i, _c, _t in _pb2 if _i == "http-litellm"])
 _worst = {"{{BASE}}": "http://255.255.255.255:65535/v1", "{{FRONT}}": _front_url,
           "{{KEY}}": "os.environ/LITELLM_API_KEY"}
 ck(f"and no line is longer than {_ck_len} characters once the markers are substituted (the template clearing the "

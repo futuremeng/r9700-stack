@@ -280,6 +280,22 @@ def http_blocks(front=None):
         "      # and a mode the proxy does not know is a config",
         "      # that will not load: inventing one is worse here.",
     ]
+    # 2026-12-08, both rows are live on the 192.168.1.130:4000 proxy, and calling
+    # through that proxy taught two rules a curl to the door never meets: litellm's
+    # OpenAI paths send a default of their own -- a voice string on speech,
+    # verbose_json on transcriptions -- and this front 400s or ignores exactly
+    # those two. The pane says so, because a caller who pastes only the yaml above
+    # and then calls through the proxy gets a 400 naming neither field.
+    litellm += [
+        "",
+        "# Calling through a proxy holding these rows, two fields a",
+        "# curl to the door never meets must be sent by hand --",
+        "# measured on 192.168.1.130:4000, 2026-12-08:",
+        "#   speech requires a voice string (any); this box has one",
+        "#   speaker and ignores it, litellm refuses without it;",
+        "#   transcriptions sends response_format=verbose_json by",
+        "#   default and 400s here (align is parked) -- send json.",
+    ]
     if aliases:
         litellm += ["", "# " + aliases + " are accepted aliases, so a",
                     "# vendor's page pastes; they are not listed, because",

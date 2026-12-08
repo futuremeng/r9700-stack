@@ -278,23 +278,24 @@ ffmpeg half is this front's own dependency, not the launcher's (which falls back
 without ffmpeg -- which is what the KeSpeech note above records for this one -- a non-WAV upload gets a 415 that
 names the format, not a decode of garbage.
 
-**Registering it in LiteLLM.** Verified against LiteLLM's own docs on 2026-12-03; everything below is what those
-docs spell, and nothing about the proxy beyond them is claimed here.
+**Registering it in LiteLLM.** The shape is what LiteLLM's own docs spell (checked 2026-12-03). The names and
+addresses below are not the docs' -- they are the registration that is actually live: made 2026-12-08 on the
+proxy at **192.168.1.130:4000**, two rows called `asr-zh` and `tts-zh`, both pointed at this box's door.
 
 ```yaml
 model_list:
-  - model_name: sensevoice                    # ASR: the default row
+  - model_name: asr-zh                        # ASR: the default row
     litellm_params:
-      model: openai/sensevoice                # one of the ids the front accepts, NOT the public model_name
-      api_base: http://<box>:8080/v1          # the door; must end in /v1 for the OpenAI-SDK path
+      model: openai/sensevoice                # an id the front accepts, NOT the public model_name
+      api_base: http://192.168.1.120:8080/v1  # the door; must end in /v1 for the OpenAI-SDK path
       api_key: none
     model_info:
       mode: audio_transcription               # this is what registers an audio-transcription deployment
 
-  - model_name: r9700-tts                     # TTS
+  - model_name: tts-zh                        # TTS
     litellm_params:
-      model: openai/tts-1-1106                # an alias -> matcha-zh; "matcha-zh" works too
-      api_base: http://<box>:8080/v1
+      model: openai/matcha-zh                 # tts-1-1106 is an alias and works; the live row carries matcha-zh
+      api_base: http://192.168.1.120:8080/v1
       api_key: none
 ```
 
@@ -314,6 +315,15 @@ the same probe -- it serves two audio paths and 404s everything else -- so an AS
 for text-to-speech anywhere, so the TTS row carries only `model` / `api_base` / `api_key`, and this page does not
 invent one.
 
+**Two rules for calling through that proxy** (measured 2026-12-08 on 192.168.1.130:4000, after those rows were
+live; a curl straight to the door needs neither): litellm's audio paths send a default of their own, and this
+front 400s or ignores exactly two of them, so a caller has to spell:
+
+- `speech` requires a `voice` **string** -- litellm refuses the request before the door sees it (`'voice' is
+  required to be passed as a string for OpenAI TTS`). This box has one speaker and ignores whatever arrives.
+- `transcriptions` sends `response_format=verbose_json` by default, and 400s here -- verbose_json wants
+  per-word timestamps and TASK=align is parked. Send `response_format=json` (or `text`).
+
 ```bash
 # from the LAN, through the door
 curl -s http://<box>:8080/v1/audio/transcriptions \
@@ -326,6 +336,18 @@ curl -s http://<box>:8080/v1/audio/speech \
 
 # on the box itself, straight to the front (it is loopback; the door is the LAN path)
 curl -s http://127.0.0.1:8095/v1/models
+```
+
+```bash
+# through the proxy holding the rows above (the key is that proxy's, not this box's)
+curl -s http://192.168.1.130:4000/v1/audio/speech \
+     -H 'Authorization: Bearer <proxy key>' -H 'Content-Type: application/json' \
+     -d '{"model":"tts-zh","input":"开放时间早上九点至下午五点。","voice":"any"}' \
+     --output say.wav                                        # -> 22.05 kHz mono wav
+
+curl -s http://192.168.1.130:4000/v1/audio/transcriptions \
+     -H 'Authorization: Bearer <proxy key>' \
+     -F file=@say.wav -F model=asr-zh -F response_format=json  # -> {"text": "..."}
 ```
 
 A hand-rolled curl needs `-F file=@clip.wav` -- the endpoint takes `multipart/form-data` with a `file=` part, which

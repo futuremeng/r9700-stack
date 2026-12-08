@@ -462,6 +462,11 @@ if (!PER || !(PER.usage || []).length) {
   // Anchored on the line start on purpose: the block also carries a COMMENT saying a mode is not defined for
   // TTS, and counting the word `mode:` anywhere would read that comment as a second setting.
   if ((lite.match(/^\s*mode:/gm) || []).length !== 1) B("the litellm block sets mode: on more than one deployment -- litellm defines none for TTS");
+  // 2026-12-08, measured on 192.168.1.130:4000 with both rows live: a call through a proxy injects defaults of
+  // its own, and two of them collide with this front -- speech demands a voice string, transcriptions' default
+  // verbose_json 400s here. The yaml alone teaches the paste; without these two the caller's 400 names nothing.
+  for (const m of [/voice/, /response_format/, /192\.168\.1\.130:4000/])
+    if (!m.test(lite)) B(`the litellm block omits a proxy-calling rule (${m.source})`);
   const aud = t("http-audio");
   for (const p of ["/audio/transcriptions", "/audio/speech"])
     if (!aud.includes(ROOT + "/v1" + p)) B(`the audio block does not show ${ROOT}/v1${p} -- the address this page was served on`);
