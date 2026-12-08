@@ -842,6 +842,30 @@ CC=()
 [ -n "${CGSIZES:-}" ] && CC+=("\"cudagraph_capture_sizes\": [$CGSIZES], \"max_cudagraph_capture_size\": ${CGSIZES##*,}")
 [ ${#CC[@]} -gt 0 ] && ARGS+=(--compilation-config "{$(IFS=,; echo "${CC[*]}")}")
 
+# PROF=1: attach the torch profiler so POST /start_profile + /stop_profile exist (bench/weight_bytes.py needs them;
+# without this flag that route is not registered at all and it gets a 404 -- measured 2026-12-07 on the production
+# serve, which is why its weight_bytes rows failed with no receipt while depth_curve and probe32 came back fine).
+# serve/serve.sh has carried this since the container days; the native path had no equivalent, so every trace on
+# this box went through a hand-typed EXTRA= that nothing recorded. Same flag, same default dir.
+#
+# Two things about it are NOT obvious and both cost a window to learn:
+#   1. /start_profile's body CANNOT move the output directory. vllm/entrypoints/serve/profile/api_router.py's
+#      StartProfileRequest is `extra="ignore"` and carries only profile_prefix/delay_iterations/max_iterations, so
+#      weight_bytes.py posting {"output_dir": ...} has that key silently dropped and the trace lands in whatever
+#      torch_profiler_dir says HERE. Run the reader with PROF_DIR=<this dir> or it globs an empty directory.
+#   2. Do not narrow torch_profiler_activities on this box. The default (CPU+CUDA, vllm/profiler/wrapper.py's
+#      _DEFAULT_TORCH_PROFILER_ACTIVITIES for device_type "cuda", which is what ROCm reports) is the shape that has
+#      produced traces here before -- notes/glm53.md's eight-rank decode breakdown. The narrowed form
+#      ["CUDA"] is documented as FATAL on this hardware: notes/nemotron-super-vl.md records it starting cleanly
+#      ("Profiler started.") and then the workers stopping all progress until EngineCore dies on a sample_tokens
+#      RPC timeout with an empty trace directory. PROFACT= exists to reproduce that mistake on purpose, not to use.
+: ${PROFDIR:=$HOME/wb-prof}
+if [ "${PROF:-0}" = 1 ]; then
+  mkdir -p "$PROFDIR"
+  ARGS+=(--profiler-config "{\"profiler\": \"torch\", \"torch_profiler_dir\": \"$PROFDIR\", \"torch_profiler_with_stack\": ${PROFSTACK:-false}, \"torch_profiler_use_gzip\": false${PROFACT:+, \"torch_profiler_activities\": [\"$PROFACT\"]}}")
+  echo "r9700: PROF=1 -> torch profiler on $PROFDIR (POST /start_profile is live; read it with PROF_DIR=$PROFDIR)"
+fi
+
 # WEBUI=1: the Monitor/About pages on this same host at PORT+1 (serve/webui.py; notes/webui.md). observe mode
 # by default -- it only GETs /health, /v1/models and /metrics, so the launch itself is untouched -- plus this
 # launch's recipe as a meta file, which is what the About page shows as the recipe. Started before vllm is up
