@@ -3193,6 +3193,22 @@ else:
     # The mm-ON state of this page has never been read by a human, because reaching it means launching mm. So build
     # the payload that state produces and run the real page against it -- the harness is the only thing that catches
     # a ReferenceError leaving the card blank.
+    # Every fixture below is stamped with THIS TREE's perception blocks, because the payload it starts from was
+    # sampled off a live port and a live process only picks up serve/lib changes at START. Measured 2026-12-08: the
+    # engine on :8180 had been up since before `2bd211a` landed, so its in-process plugin still served a 27-line
+    # litellm block while the sidecar on :8181 (restarted after the pull) served 35 -- and four render-about arms
+    # failed with "the litellm block omits a proxy-calling rule" against a page that was rendering correctly.
+    # What these arms test is the PAGE plus the MODULE; whether one long-running process has reloaded is a deployment
+    # fact, and charging it to them sent me looking for a page bug that did not exist. The Python-side check further
+    # down still asserts the module's own text, so nothing about the blocks goes untested.
+    def _tree_usage(base):
+        pu = getattr(W, "PERCEPT_USAGE", None)
+        if pu is None or getattr(pu, "MODELS", None) is None:
+            return base
+        inv = pu.MODELS.model_inventory(pu.MODELS.launcher_defaults(os.path.join(ROOT, "serve", "percept.sh")))
+        blocks = [{"id": i, "caption": c, "cmd": t} for i, c, t in pu.blocks(inv)]
+        return {**(base or {}), "usage": blocks}
+
     _mfp = "/tmp/r9700-mm-page-payload.json"
     _mmfix = dict(_mm_st)
     _mmfix["argv"] = _mm_set(_mm_st.get("argv") or "", True, n_img=2)
@@ -3200,6 +3216,7 @@ else:
                       "mm_image": "2",
                       "mm_video": "0", "mm_max_pix": "4194304", "mm_min_pix": "65536", "mm_max_tok": "4096",
                       "mm_if_on": "MM_IMAGE=2 MM_VIDEO=0 MM_MAX_PIX=4194304 MM_MIN_PIX=65536"}
+    _mmfix["perception"] = _tree_usage(_mm_st.get("perception"))
     Path(_mfp).write_text(json.dumps(_mmfix))
     if __import__("shutil").which("node"):
         _nr = subprocess.run(["node", f"{ROOT}/tests/render-about.mjs", _mfp],
@@ -3216,6 +3233,7 @@ else:
         _mf3 = "/tmp/r9700-mm-page-nodefault.json"
         _mmfix3 = dict(_mm_st)
         _mmfix3["meta"] = {k: v for k, v in (_mm_st.get("meta") or {}).items() if k != "mm_default"}
+        _mmfix3["perception"] = _tree_usage(_mm_st.get("perception"))
         Path(_mf3).write_text(json.dumps(_mmfix3))
         _nr3 = subprocess.run(["node", f"{ROOT}/tests/render-about.mjs", _mf3],
                               capture_output=True, text=True, timeout=300)
@@ -3237,6 +3255,7 @@ else:
             _mmfs["meta"] = {**(_live_st.get("meta") or {}), "mm": "1", "mm_effective": "on",
                              "mm_default": _mmdef_src, "mm_image": "2", "mm_video": "0",
                              "mm_max_pix": "4194304", "mm_min_pix": "65536", "mm_max_tok": "4096"}
+            _mmfs["perception"] = _tree_usage(_live_st.get("perception"))
             Path(_mfs).write_text(json.dumps(_mmfs))
             _nrs = subprocess.run(["node", f"{ROOT}/tests/render-about.mjs", _mfs],
                                   capture_output=True, text=True, timeout=300)
