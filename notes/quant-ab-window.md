@@ -233,9 +233,27 @@ same depths, ranges 175-259 tok/s run to run -- the dense row's 258.9 at 32k sit
 its neighbours. `max_tokens=128` over one stream is too few tokens to average out MTP acceptance variance; the @32
 aggregate, three samples each, is what to quote.
 
-**Numbers 2 and 4 are still missing.** No per-kernel bandwidth: this launch carried no profiler, so `weight_bytes.py`
-drove fine and exited 3 with no receipt (§3 has why `PROF=1` cannot simply be added -- graphs). The full-window
-aggregate cell was not taken either; it is the one measurement here that would need a window of its own.
+**Number 4 came back later the same night, on the running production-shape engine -- no reboot, no downtime.**
+Receipts `bench/results/longwave-base-20261208/{longwave.json,longwave-256k.json}`, sidecar snapshot beside them
+(7 residents). Base arm only; there is no dense counterpart yet.
+
+| wave (measured, not warm-up) | wall | aggregate | per-stream median | TTFT p50 / p95 | prefill mean |
+|---|---|---|---|---|---|
+| 8 x ~148.5k tok in flight | 93.7 s | **12.5 tok/s** | 3.5 [2.9..168.2] | 56.9 / 91.4 s | 3,800 tok/s |
+| 4 x ~261k tok in flight | 110.3 s | **3.2 tok/s** | 4.1 [2.5..207.0] | 82.1 / 109.3 s | 4,894 tok/s |
+
+The cell is filled and it is brutal: 3.2 tok/s aggregate at 4x256k against probe32's ~1,570 at 32x300 -- a factor of
+~490. The shape of the collapse is visible in the TTFT column rather than hidden inside an average: 28 / 55 / 82 /
+109 s is an arithmetic series with ~27 s spacing, i.e. **the four prefills are effectively serialised** behind
+`--max-num-batched-tokens 8192`, and each stream's decode rate (2.5-4.7 tok/s) is measured while the others are still
+being prefilled. So at this depth the box is not KV-bound and not bandwidth-bound in the way §4 assumed -- it is
+prefill-pipe bound, which is what `notes/context-256k.md` measured as an arithmetic series too. Anyone quoting a
+"tok/s at 256K" number from a short-wave table is quoting a different regime.
+
+**Number 2 is still missing.** No per-kernel bandwidth: this launch carried no profiler, so `weight_bytes.py` drove
+fine and exited 3 with no receipt (§3 has why `PROF=1` cannot simply be added -- graphs). Its interpretive value has
+dropped since number 1 came back at 3%: an eager trace's GB/s is not comparable to a production shape, and the byte
+split it would confirm (3.53 GiB/step, dense 79.6%) is already known from config arithmetic.
 
 ---
 
