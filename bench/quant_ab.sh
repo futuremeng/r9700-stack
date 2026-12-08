@@ -89,8 +89,18 @@ echo "  arm env   $ARM_ENV"
 echo "  pre-flight arms $ARMS"
 
 # ----------------------------------------------------------------------------------------------- pre-flight
+# PREFLIGHT=0 is for the case this script did not have until 2026-12-08: the serve is ALREADY up and only the
+# measurements are being taken. The gate's own words are "fix the BAD lines before spending a boot", and its BAD
+# lines are about what a launch needs -- host RAM for the load-time conversion above all. Measured that night:
+# MemAvailable had fallen to 18.1 GiB under four 16.5 GiB workers plus the sidecar group, so a measurement-only run
+# against a healthy engine was refused by a gate about a boot nobody was taking.
 say "pre-flight (no GPU: pack, cache, host RAM, TP shapes, env drift)"
-if [ "$DRY" = "1" ]; then
+if [ "${PREFLIGHT:-1}" = 0 ]; then
+  echo "  PREFLIGHT=0: skipped by request. Valid when the serve is already up and no launch follows -- the gate"
+  echo "  exists to avoid spending a boot on one that would fail, and its host_ram line is about load-time"
+  echo "  conversion. It does NOT check that this engine carries the arm's env: confirm that from the launch log"
+  echo "  (grep 'dense linears to 4 bit') or the receipt will be labelled with a build it did not run."
+elif [ "$DRY" = "1" ]; then
   echo "  (DRY: pre-flight not run)"
 else
   "$PY" tools/quant_preflight.py --model "$MODEL_DIR" --arms "$ARMS" | tee "$OUT.preflight.txt"
