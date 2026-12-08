@@ -163,10 +163,14 @@ if [ "$GSM8K" = "1" ]; then
 fi
 # both concurrency points: 1 stream is dispatch-bound (~13% of the box by config arithmetic), 16 is bandwidth-bound
 # (~100%), and an arm judged on only one of them gets the verdict backwards
+# WB_DEPTH is in TOKENS the engine will accept, not words: filler() writes ~2.55 tokens a word (measured on
+# this pack's tokenizer -- 100k words = 254,960 tokens), and the default used to be 131072 WORDS = ~334k
+# tokens, which the 262,144 window refuses with a 400 before a single kernel runs. 100000 words = ~255k
+# tokens leaves headroom for max_tokens and the [wN] suffix under a 256k serve; lower it for a shorter window.
 run weight_bytes-c1 env WB_OUT="$OUT/wb-c1.json" "$PY" bench/weight_bytes.py "$BASE" \
-  --depth "${WB_DEPTH:-131072}" --conc 1 --maxout "${MAXOUT:-128}"
+  --depth "${WB_DEPTH:-100000}" --conc 1 --maxout "${MAXOUT:-128}"
 run weight_bytes-c16 env WB_OUT="$OUT/wb-c16.json" "$PY" bench/weight_bytes.py "$BASE" \
-  --depth "${WB_DEPTH:-131072}" --conc "${PROBE_NSEQ:-16}" --maxout "${MAXOUT:-128}" \
+  --depth "${WB_DEPTH:-100000}" --conc "${PROBE_NSEQ:-16}" --maxout "${MAXOUT:-128}" \
   ${COMPARE:+--compare "$COMPARE"}
 if [ "$LONGWAVE" = "1" ]; then
   # the first wave is a warm-up unless LW_W1=1, so this costs one extra wave of wall time and is worth it
