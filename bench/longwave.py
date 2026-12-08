@@ -172,6 +172,31 @@ print(f"longwave @ {BASE}  model={MODEL}  window={WINDOW or '(not reported)'}  m
 # 4x262144 through on a 262,144 serve: TOK_PER_TRIPLE is recalibrated from measured usage as rows land (3.0 assumed,
 # ~3.40 on this pack's tokenizer), so the prompt that actually goes out lands within a few dozen tokens of the depth
 # asked for -- and with max_tokens=256 on top of it, every request was over the limit. HEADROOM absorbs that drift.
+# Calibrate before the first wave, not after the first success. TOK_PER_TRIPLE starts at an ASSUMED 3.0 and ask()
+# recalibrates it from measured usage -- but usage only arrives on a request that worked, so a preset that begins too
+# deep can never calibrate itself out of it: 4x260864 sent 260864/3.0 = 86,954 triples, which this pack's tokenizer
+# turns into ~295k tokens (+13%), every request came back 400, no row ever landed, and the ratio stayed wrong for the
+# rest of the run. Measured 2026-12-08: one filler sample at max_tokens=1 costs under a second and pins the ratio.
+def calibrate():
+    global TOK_PER_TRIPLE
+    n = 4000
+    body = {"model": MODEL, "prompt": filler(n, 12345), "temperature": 0, "max_tokens": 1, "stream": False}
+    req = urllib.request.Request(BASE + "/v1/completions", data=json.dumps(body).encode(),
+                                 headers={"content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            u = json.loads(r.read()).get("usage") or {}
+        ptok = u.get("prompt_tokens") or 0
+    except Exception as e:
+        print(f"longwave: calibration request failed ({type(e).__name__}: {e}); assuming "
+              f"{TOK_PER_TRIPLE} tokens/triple, so depths may overshoot by that much", flush=True)
+        return
+    if ptok > 0:
+        TOK_PER_TRIPLE = ptok / n
+        print(f"longwave: calibrated {TOK_PER_TRIPLE:.4f} tokens per word-triple ({ptok} tokens for {n} triples); "
+              f"the assumed value was 3.0", flush=True)
+
+
 HEADROOM = int(os.environ.get("LW_HEADROOM", 1024))
 if WINDOW:
     for spec in PRESETS:
@@ -183,11 +208,15 @@ if WINDOW:
                              f"preset (or LW_HEADROOM= to shrink the margin) rather than sending it: an over-window "
                              f"request comes back 400 and the wave then reports a fraction of its concurrency.")
 
+calibrate()
 out = []
 for spec in PRESETS:
     conc, depth = parse_preset(spec)
     for wave in range(1, WAVES + 1):
         rows, wall = run_wave(conc, depth, wave)
+        if not rows:                      # every request in this wave raised; see FAILED at the end
+            print(f"  (no row completed -- nothing to summarise for this wave)", flush=True)
+            continue
         warm = wave == 1 and WAVES > 1
         label = f"{conc}x{depth} wave {wave}{' (warm-up)' if warm else ''}"
         print(f"\n== {label}: {len(rows)} requests, wall {wall:.1f} s")
