@@ -194,6 +194,51 @@ long-wave receipt exists.
 
 ---
 
+## 4b. What came back on 2026-12-08, and what it says
+
+Both arms measured the same night, same box, same script, sidecar group resident (7 processes), production recipe
+(TP4, MTP=2, 256k window, graphs on). Receipts: `bench/results/gates-base-20261208/` and
+`bench/results/gates-dense-20261208/`; the dense arm's throughput run is `quant-ab-dense-20261208-024448/`. The
+dense arm converted **120 linears per rank, 0 failures** (`~/logs/dense-arm4-1208.log`) -- confirm that line before
+quoting any of its numbers, because an earlier launch that converted 0 also came up healthy (§3).
+
+| | base | dense MXFP4 |
+|---|---|---|
+| @32 x300 aggregate (3 samples) | 1541 / 1520 / 1510 | **1563 / 1573 / 1580** |
+| @32 x1200 aggregate | 1611 / 1614 | **1672 / 1664** |
+| @16 x300 aggregate | 1361 / 1517 / 1509 | **1506 / 1504 / 1567** |
+| power, busy=100 only (median) | 249 W/card | 253 W/card |
+| prefill tok/s @9.3k -> @131k | 14400 -> 11647 | 14618 -> 11848 |
+| single-stream decode (noisy, see below) | 223 / 177 / 205 / 203 | 180 / 259 / 190 / 175 |
+| answers gate (14q x 6 reps) | agreement 1.00, identical 14/14 | agreement 1.00, identical 14/14 |
+| **GSM8K-200** | **95.00% (190)** | **94.00% (188)** |
+
+**Number 1 answered, and the answer is smaller than the model predicted.** At concurrency 32 the 4-bit dense arm is
+~3% faster (1572 vs 1523 aggregate over three samples each; +3.5% at x1200), for ~1.6% more power per card. The
+arithmetic in §4 expected "c16 moves a lot", because it puts the box at 100.8% of bandwidth at c16 and says dense is
+79.6% of weight traffic -- taking dense to 4 bit should cut a step's bytes from 3.53 GiB to about 1.5, i.e. the
+`if_dense_were_4bit_TBs_at_680_steps_s` line dropping 2.58 -> 1.07 TB/s. **Three percent is not that.** So either the
+box is not bandwidth-bound where the model thinks it is, or the W4A8 path spends what it saves on dequantisation and
+fp8 activation quantisation. That is the finding: `notes/quant-headroom-research.md` §4's premise does not survive
+contact with a measurement, and per §4's own words that is worth as much as a win.
+
+**Number 3 answered: no measurable quality loss.** 188 vs 190 of 200. At n=200 the standard error on each is ~1.5pp,
+so a 1-question-per-200 gap is noise; nothing here supports "4-bit dense costs accuracy" on this pack, and nothing
+supports it being free either -- 200 questions cannot resolve a 1pp difference. The answers gate is identical on both
+arms (agreement 1.00, 14/14 replies byte-identical across 6 reps), which says the two builds agree with *themselves*
+equally well; it does not compare them to each other.
+
+**Single-stream decode from `depth_curve.py` is not a signal on this box and should not be quoted.** The same arm,
+same depths, ranges 175-259 tok/s run to run -- the dense row's 258.9 at 32k sits between base's 176.5 and 204.9 at
+its neighbours. `max_tokens=128` over one stream is too few tokens to average out MTP acceptance variance; the @32
+aggregate, three samples each, is what to quote.
+
+**Numbers 2 and 4 are still missing.** No per-kernel bandwidth: this launch carried no profiler, so `weight_bytes.py`
+drove fine and exited 3 with no receipt (§3 has why `PROF=1` cannot simply be added -- graphs). The full-window
+aggregate cell was not taken either; it is the one measurement here that would need a window of its own.
+
+---
+
 ## 5. Where to stop if the window closes
 
 Everything above writes a receipt as it goes, under `bench/results/quant-ab-<label>-<ts>/`. An arm that died at
