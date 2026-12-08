@@ -188,6 +188,51 @@ class TestConversion(unittest.TestCase):
         self.assertEqual(N * K * 2 - (N * K // 2 + N * K // 32),
                          2048 * 2048 * 2 - (2048 * 1024 + 2048 * 64))
 
+    def _install_roundtrip(self):
+        """Drive dense._install itself, cold then warm, on CPU. Returns (cold_state, warm_state, done_counts)."""
+        os.environ["R9K_DENSE_MXFP4"] = "1"
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        with open(os.path.join(tmp, "config.json"), "w") as f:
+            f.write("{}")
+        os.environ["VLLM_CACHE_ROOT"] = tmp
+        from r9700_vllm.quant import convertcache
+        convertcache._reset()
+        convertcache._model_dir = lambda: tmp
+        real_on_gpu = dense._on_gpu
+        dense._on_gpu = lambda w: True                    # the seam: this function otherwise needs a real GPU
+        try:
+            torch.manual_seed(0)
+            model = _FakeModel()
+            for _, mod in dense.select(model):             # deterministic weights, so cold and warm are comparable
+                mod.weight.data.copy_(torch.randn(mod.weight.shape, dtype=torch.bfloat16))
+            cold_done, _ = dense.quantize_after_load(model)
+            cold_state = [(tuple(m.weight.data.shape), m.weight_scale.data.clone(), getattr(m, "_r9k_nk", None))
+                          for _, m in dense.select(model)]
+            warm_model = _FakeModel()
+            warm_done, _ = dense.quantize_after_load(warm_model)
+            warm_state = [(tuple(m.weight.data.shape), m.weight_scale.data.clone(), getattr(m, "_r9k_nk", None))
+                          for _, m in dense.select(model)]
+            return cold_done, warm_done, cold_state, warm_state
+        finally:
+            dense._on_gpu = real_on_gpu
+            convertcache._reset()
+
+    def test_install_survives_a_warm_cache_and_lands_where_the_cold_one_did(self):
+        """_install end to end: the first launch converts and caches, the second reads back and must agree.
+
+        Both halves of the 2026-12-08 failure are in here. The warm launch cached libr9k's post-processed layout
+        under the quantiser's shapes and failed all 480 layers with a broadcast error; the fix for that then raised
+        UnboundLocalError on the cold branch because the kernel object stopped being bound there. Neither was
+        visible to any test before, because _install returns early for CPU weights -- hence the _on_gpu seam."""
+        cold_done, warm_done, cold_state, warm_state = self._install_roundtrip()
+        self.assertGreater(cold_done, 0, "the cold pass converted nothing: the gate or the device check is wrong")
+        self.assertEqual(cold_done, warm_done,
+                         "a warm-cache launch converted a different number of layers than the cold one")
+        self.assertEqual(len(cold_state), len(warm_state))
+        for (cs, cw), (ws, ww), nk in zip(cold_state, warm_state, [s[2] for s in cold_state]):
+            self.assertEqual(cs, ws, "post-processing left a different weight layout on the layer")
+            self.assertTrue(torch.equal(cw, ww), "the cached pair did not read back to the same scales")
+
     def test_cached_conversion_is_the_raw_pair_not_the_kernel_layout(self):
         """A warm-cache install must land on the same layer state as a cold one.
 

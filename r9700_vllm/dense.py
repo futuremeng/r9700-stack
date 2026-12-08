@@ -125,6 +125,14 @@ def select(model: nn.Module) -> list[tuple[str, nn.Module]]:
     return out
 
 
+def _on_gpu(w: torch.Tensor) -> bool:
+    """Whether this weight is on a device the pass serves. A seam, not a policy: tests/test_dense_mxfp4.py
+    replaces it to drive _install itself on CPU. Without that seam the only way to exercise this function was a
+    real launch, which is how an UnboundLocalError on the cache-miss branch reached a box (2026-12-08) -- every
+    layer raised, the pass swallowed it, and no test could have said otherwise."""
+    return w.device.type == "cuda"
+
+
 def _install(name: str, m: nn.Module) -> int:
     """Swap the layer onto the MXFP4 method and convert it. Returns bytes freed, 0 on a skip."""
     from .quant import convertcache
@@ -134,7 +142,7 @@ def _install(name: str, m: nn.Module) -> int:
     from vllm.model_executor.kernels.linear.mxfp4.base import MxFp4LinearLayerConfig
 
     w = m.weight.data
-    if w.device.type != "cuda":
+    if not _on_gpu(w):
         # The pass serves GPUs. A CPU weight means a unit-test fake or a misconfigured load: converting it
         # would write convert-cache entries under names no real model has.
         return 0
@@ -166,8 +174,8 @@ def _install(name: str, m: nn.Module) -> int:
         # One implementation of the quantisation, and it owns the assignment: mxfp4_linearize packs, hands the raw
         # pair to on_raw for the cache, then assigns and processes. Processing happens exactly once per layer here,
         # in whichever branch ran -- process_weights_after_loading consumes the raw pair and is not idempotent.
-        mxfp4_linearize(m, w.float(),
-                        on_raw=lambda p, s: convertcache.put(tag, {"packed": p, "e8": s}, shapes))
+        kern = mxfp4_linearize(m, w.float(),
+                               on_raw=lambda p, s: convertcache.put(tag, {"packed": p, "e8": s}, shapes))
     m.quant_method = R9kMx4UnquantMethod()
     m._r9k_mx = kern
     return N * Kd * 2 - (N * Kd // 2 + N * Kd // 32)
