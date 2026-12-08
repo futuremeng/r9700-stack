@@ -374,7 +374,7 @@ def api_blocks(front=None):
     if FRONT is None:
         return []
     out = []
-    for route, block in (("asr", _api_asr()), ("tts", _api_tts())):
+    for route, block in (("asr", _api_asr(front)), ("tts", _api_tts())):
         if block:
             out.append(block)
     return out
@@ -430,7 +430,8 @@ def _param(name, where, req, why):
     return "\n".join([head] + [" " * DESC_INDENT + r for r in rows])
 
 
-def _api_asr():
+def _api_asr(front=None):
+    """The ASR reference. `front` decides whether the past-the-door example may be printed at all -- see below."""
     ids = _ids("asr")
     aliases = sorted(k for k, v in FRONT.ALIASES.items() if v in ids)
     ign = FRONT.IGNORED["/v1/audio/transcriptions"]
@@ -477,10 +478,16 @@ def _api_asr():
         "EXAMPLE",
         "  curl {{BASE}}/audio/transcriptions \\",
         "    -F file=@clip.wav -F model=" + ids[0],
-        "  # the door routes /audio/* here; past the door it is",
-        "  curl {{FRONT}}/v1/audio/transcriptions \\",
-        "    -F file=@clip.wav -F model=" + ids[0],
     ]
+    # The past-the-door pair is guarded, and it was not until 2026-12-08. about.js substitutes {{FRONT}} with
+    # `(phttp && phttp.front) || ""`, so on a payload that never declared the front this printed:
+    #     curl /v1/audio/transcriptions -F file=@clip.wav ...
+    # -- a curl with no host, offered as an example. The sibling http block above has always guarded this exact
+    # line (`if (front or "").strip():`); the API reference was written later and did not inherit the rule.
+    if (front or "").strip():
+        lines += ["  # the door routes /audio/* here; past the door it is",
+                  "  curl {{FRONT}}/v1/audio/transcriptions \\",
+                  "    -F file=@clip.wav -F model=" + ids[0]]
     return ("api-asr", "POST /v1/audio/transcriptions — reference", _wrap("\n".join(lines)))
 
 
