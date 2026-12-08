@@ -152,7 +152,10 @@ run depth_curve "$PY" bench/depth_curve.py "$BASE" "$DEPTH" "${MAXOUT:-128}"
 run probe32 env PROBE_OUT="$OUT/probe32.txt" bash bench/probe32.sh
 run greedy "$PY" bench/greedy_stability.py "$BASE" "${N:-16}" "${GDEPTHS:-1,8,64,192}"
 if [ "$QUALITY" = "1" ]; then
-  run quality MODE=answers REPS="${REPS:-6}" EFFORT="${EFFORT:-low}" \
+  # `env` is not optional here: run() execs its arguments, so without it the assignments below are commands and
+  # the whole step dies with "MODE=answers: command not found" (exit 127) -- which is how QUALITY=1 behaved until
+  # 2026-12-08, on a run whose receipt directory then carried an empty quality.log.
+  run quality env MODE=answers REPS="${REPS:-6}" EFFORT="${EFFORT:-low}" \
     "$PY" bench/greedy_stability.py "$BASE" 14 "${GDEPTHS:-1,8,64,192}"
 fi
 if [ "$GSM8K" = "1" ]; then
