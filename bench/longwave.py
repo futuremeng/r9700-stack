@@ -120,13 +120,25 @@ def ask(depth, seed, max_tokens):
             "text": "".join(text)[:48]}
 
 
+# A request that raises is recorded, not swallowed. Measured 2026-12-08: the 4x262144 preset sent prompts of
+# 261,942-262,097 tokens -- right at this serve's 262,144 window -- so prompt + max_tokens overflowed and most
+# requests came back 400. run_wave used to keep whichever ones survived and print an aggregate over them, which is
+# how a wave that ran ONE of four streams reported "aggregate 1.7 tok/s" as if it were a measurement.
+FAILED = []
+
+
 def run_wave(conc, depth, wave):
     t0 = time.time()
     rows = []
     lock = threading.Lock()
 
     def worker(i):
-        r = ask(depth, seed=pid_seed(i, wave), max_tokens=MAXOUT)
+        try:
+            r = ask(depth, seed=pid_seed(i, wave), max_tokens=MAXOUT)
+        except Exception as e:
+            with lock:
+                FAILED.append((wave, i, f"{type(e).__name__}: {e}"))
+            return
         r["worker"] = i
         with lock:
             rows.append(r)
@@ -156,12 +168,20 @@ def pct(xs, p):
 
 print(f"longwave @ {BASE}  model={MODEL}  window={WINDOW or '(not reported)'}  max_tokens={MAXOUT}  "
       f"waves={WAVES}  effort={EFFORT or '(unset)'}")
+# The window has to hold the prompt AND the reply. Comparing the requested depth against WINDOW alone is what let
+# 4x262144 through on a 262,144 serve: TOK_PER_TRIPLE is recalibrated from measured usage as rows land (3.0 assumed,
+# ~3.40 on this pack's tokenizer), so the prompt that actually goes out lands within a few dozen tokens of the depth
+# asked for -- and with max_tokens=256 on top of it, every request was over the limit. HEADROOM absorbs that drift.
+HEADROOM = int(os.environ.get("LW_HEADROOM", 1024))
 if WINDOW:
     for spec in PRESETS:
         conc, depth = parse_preset(spec)
-        if depth > WINDOW:
-            raise SystemExit(f"preset {spec} asks for a {depth}-token prompt and this serve runs a {WINDOW}-token "
-                             f"window -- raise CTX or pick a shallower preset")
+        if depth + MAXOUT + HEADROOM > WINDOW:
+            fit = max(1, WINDOW - MAXOUT - HEADROOM)
+            raise SystemExit(f"preset {spec} asks for a {depth}-token prompt plus {MAXOUT} out and this serve runs "
+                             f"a {WINDOW}-token window; the largest depth that fits is about {fit}. Pick a shallower "
+                             f"preset (or LW_HEADROOM= to shrink the margin) rather than sending it: an over-window "
+                             f"request comes back 400 and the wave then reports a fraction of its concurrency.")
 
 out = []
 for spec in PRESETS:
@@ -200,8 +220,20 @@ for spec in PRESETS:
                     "ttft_p50": pct(ttfts, .5), "ttft_p95": pct(ttfts, .95), "ttft_spacing_median": ser,
                     "prefill_mean_tok_s": statistics.mean(r["prefill"] for r in rows)})
 
+# The failures go INTO the receipt as well as to stdout: a JSON that lists only the rows which worked is how the
+# 2026-12-08 run came to hold one 4-stream wave's worth of data under a 4x262144 label with nothing marking it.
+if FAILED:
+    print(f"\n{len(FAILED)} request(s) never completed -- these waves are NOT measurements of the concurrency "
+          f"they were labelled with:", flush=True)
+    for wave, i, err in FAILED[:6]:
+        print(f"  wave {wave} worker {i}: {err}", flush=True)
+
 if LW_OUT:
     with open(LW_OUT, "w") as f:
         json.dump({"base": BASE, "model": MODEL, "window": WINDOW, "max_tokens": MAXOUT, "effort": EFFORT,
+                   "failed": [{"wave": w, "worker": i, "error": e} for w, i, e in FAILED],
                    "rows": out}, f, indent=2)
     print(f"\nreceipt: {LW_OUT}")
+
+if FAILED:
+    raise SystemExit(4)
