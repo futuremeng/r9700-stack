@@ -143,8 +143,15 @@ def _install(name: str, m: nn.Module) -> int:
         logger.info_once("r9700: R9K_DENSE_MXFP4 skip %s -- [%d, %d] is not [%d]%16 x [%d]%32",
                          name, N, Kd, 16, 32)
         return 0
+    # The cache stores the tensors AS QUANTIZED -- [N, K/2] u8 and [N, K/32] e8m0 -- because that is what both
+    # branches below start from. It used to store whatever mxfp4_linearize left on the layer, which by then was
+    # libr9k's post-processed layout (K.permute_fragments -> [1, N*K/8], K.pack_scales -> [1, K/32+1, N]) filed
+    # under these pre-processing shapes. Measured 2026-12-08: a warm-cache launch read all 480 entries back and
+    # failed every one of them with "size of tensor a (1024) must match tensor b (786432)", the pass swallowed 480
+    # warnings, and the engine came up serving as base while labelled dense. The tag carries -v2 so no entry ever
+    # written by that bug can be read again, on any box.
     shapes = ((N, Kd // 2), (N, Kd // 32))
-    tag = name + "/bf16-mxfp4"
+    tag = name + "/bf16-mxfp4-v2"
     hit = convertcache.load(tag, shapes, keys=("packed", "e8"))
     if hit is not None:
         packed = torch.empty(shapes[0], dtype=torch.uint8, device=w.device)
@@ -156,8 +163,11 @@ def _install(name: str, m: nn.Module) -> int:
         m.weight_scale = Parameter(e8, requires_grad=False)
         kern.process_weights_after_loading(m)
     else:
-        kern = mxfp4_linearize(m, w.float())
-        convertcache.put(tag, {"packed": m.weight.data, "e8": m.weight_scale.data}, shapes)
+        # One implementation of the quantisation, and it owns the assignment: mxfp4_linearize packs, hands the raw
+        # pair to on_raw for the cache, then assigns and processes. Processing happens exactly once per layer here,
+        # in whichever branch ran -- process_weights_after_loading consumes the raw pair and is not idempotent.
+        mxfp4_linearize(m, w.float(),
+                        on_raw=lambda p, s: convertcache.put(tag, {"packed": p, "e8": s}, shapes))
     m.quant_method = R9kMx4UnquantMethod()
     m._r9k_mx = kern
     return N * Kd * 2 - (N * Kd // 2 + N * Kd // 32)
@@ -168,7 +178,8 @@ def quantize_after_load(model: nn.Module) -> tuple[int, float]:
     pat = pattern()
     if not pat:
         return 0, 0.0
-    done = freed = 0
+    done = freed = failed = 0
+    first_err = ""
     try:
         for name, m in select(model):
             try:
@@ -177,10 +188,21 @@ def quantize_after_load(model: nn.Module) -> tuple[int, float]:
                     freed += got
                     done += 1
             except Exception as e:
+                failed += 1
+                first_err = first_err or f"{name}: {e}"
                 logger.warning("r9700: R9K_DENSE_MXFP4 failed on %s: %s", name, e)
     except Exception as e:
         logger.warning("r9700: R9K_DENSE_MXFP4 pass aborted: %s", e)
         return done, freed / 2**30
+    # Loud on purpose. The per-layer except above is right -- a plugin must not break a load -- but it made the
+    # 2026-12-08 warm-cache failure look like a healthy launch: 480 warnings scrolled past and the summary line
+    # read "0 dense linears to 4 bit", so an arm measured under that label was really measuring base. Anything
+    # that failed is now stated at ERROR level with the first cause, next to the number that converted.
+    if failed:
+        logger.error("r9700: R9K_DENSE_MXFP4 -- %d of %d selected dense linears FAILED (%d converted). "
+                     "This engine is NOT running the 4-bit dense arm; do not label its numbers dense. "
+                     "First cause: %s", failed, done + failed, done, first_err)
     logger.info("r9700: R9K_DENSE_MXFP4=%s -- %d dense linears to 4 bit, %.2f GiB freed box-wide "
-                "(per token: dense reads dropped the same factor)", pat, done, freed / 2**30)
+                "(per token: dense reads dropped the same factor)%s", pat, done, freed / 2**30,
+                f" [{failed} FAILED]" if failed else "")
     return done, freed / 2**30

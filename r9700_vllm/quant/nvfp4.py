@@ -92,9 +92,16 @@ def nvfp4_to_mxfp4(packed, scale16, row_div, rows_per_chunk: int = 2048):
     return out_p, out_s
 
 
-def mxfp4_linearize(layer, W: torch.Tensor, rows_per_chunk: int = 4096):
+def mxfp4_linearize(layer, W: torch.Tensor, rows_per_chunk: int = 4096, on_raw=None):
     """Serve `layer` (a LinearBase) from the dequantized weight W [N, K] (fp32/bf16) as MXFP4 on libr9k: MSE-searched
-    E8M0 per 32, dense MXFP4 kernel. Returns the kernel object (its apply_weights(layer, x, bias) is the forward)."""
+    E8M0 per 32, dense MXFP4 kernel. Returns the kernel object (its apply_weights(layer, x, bias) is the forward).
+
+    `on_raw(packed, e8)` is called with the two tensors AS QUANTIZED and BEFORE the kernel takes them, for a caller
+    that wants to cache the conversion. It has to be this hook and not "read layer.weight afterwards":
+    R9700Mxfp4LinearKernel.process_weights_after_loading REPLACES weight/weight_scale with libr9k's own layout
+    (K.permute_fragments / K.pack_scales), which is neither the shape nor the byte order of what was quantized and
+    is not idempotent. dense.py cached the post-processed tensors under pre-processing shapes for exactly this
+    reason until 2026-12-08, and every warm-cache launch then failed all 480 layers at once."""
     from ..linear.mxfp4 import R9700Mxfp4LinearKernel
     from vllm.model_executor.kernels.linear.mxfp4.base import MxFp4LinearLayerConfig
     N, Kd = W.shape
@@ -104,6 +111,8 @@ def mxfp4_linearize(layer, W: torch.Tensor, rows_per_chunk: int = 4096):
         p, s = quantize_mxfp4_search(W[r0:r0 + rows_per_chunk].float())
         packed[r0:r0 + rows_per_chunk].copy_(p)
         e8[r0:r0 + rows_per_chunk].copy_(s)
+    if on_raw is not None:
+        on_raw(packed, e8)
     kern = R9700Mxfp4LinearKernel(MxFp4LinearLayerConfig(activation_quant_key=None))
     layer.weight = Parameter(packed, requires_grad=False)
     layer.weight_scale = Parameter(e8, requires_grad=False)

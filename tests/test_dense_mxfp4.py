@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -186,6 +187,65 @@ class TestConversion(unittest.TestCase):
         N = K = 2048
         self.assertEqual(N * K * 2 - (N * K // 2 + N * K // 32),
                          2048 * 2048 * 2 - (2048 * 1024 + 2048 * 64))
+
+    def test_cached_conversion_is_the_raw_pair_not_the_kernel_layout(self):
+        """A warm-cache install must land on the same layer state as a cold one.
+
+        Measured broken on 2026-12-08: _install cached whatever mxfp4_linearize left on the layer, which by then was
+        libr9k's post-processed layout -- [1, N*K/8] and [1, K/32+1, N] -- filed under the pre-processing shapes
+        ((N, K/2), (N, K/32)). convertcache validates the recorded shapes against the key, so every entry passed
+        validation and then failed to copy: 480 of 480 layers on a real TP4 launch, each swallowed by the pass's
+        per-layer except, engine up and serving as base while labelled dense. So this asserts the two halves that
+        matter -- what goes ON DISK is the raw pair, and a second install off that disk reads back to the same
+        bytes the first one computed."""
+        os.environ["R9K_DENSE_MXFP4"] = "1"
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        os.environ["VLLM_CACHE_ROOT"] = tmp
+        from r9700_vllm.quant import convertcache
+        convertcache._reset()
+        # a fingerprint needs a model dir with the two json files; _path() returns None without one and the cache
+        # goes inert, which would make this test pass for the wrong reason
+        for name in ("config.json",):
+            with open(os.path.join(tmp, name), "w") as f:
+                f.write("{}")
+        convertcache._model_dir = lambda: tmp
+        try:
+            torch.manual_seed(0)
+            N, K = 64, 256
+            cold = _StockLinear(N, K)
+            cold.weight.data.copy_(torch.randn(N, K, dtype=torch.bfloat16))
+            w = cold.weight.data
+            from r9700_vllm.quant.nvfp4 import mxfp4_linearize
+            raw = {}
+            kern = mxfp4_linearize(cold, w.float(), on_raw=lambda p, s: raw.update(packed=p.clone(), e8=s.clone()))
+            self.assertEqual(tuple(raw["packed"].shape), (N, K // 2))          # 2 values per byte
+            self.assertEqual(tuple(raw["e8"].shape), (N, K // 32))             # one e8m0 per 32 values
+            # what the kernel left on the layer is NOT that: it is libr9k's layout, and caching it was the bug
+            self.assertNotEqual(tuple(cold.weight.data.shape), (N, K // 2))
+
+            shapes = ((N, K // 2), (N, K // 32))
+            convertcache.put("t/bf16-mxfp4-v2", {"packed": raw["packed"], "e8": raw["e8"]}, shapes)
+            hit = convertcache.load("t/bf16-mxfp4-v2", shapes, keys=("packed", "e8"))
+            self.assertIsNotNone(hit, "the entry this test just wrote did not read back")
+            self.assertEqual(tuple(hit["packed"].shape), (N, K // 2))
+            self.assertTrue(torch.equal(hit["packed"], raw["packed"]))
+            self.assertTrue(torch.equal(hit["e8"], raw["e8"]))
+
+            # and the cold layer's post-processing is reproducible from the cached pair, byte for byte
+            warm = _StockLinear(N, K)
+            packed = torch.empty(shapes[0], dtype=torch.uint8)
+            e8 = torch.empty(shapes[1], dtype=torch.uint8)
+            packed.copy_(hit["packed"])
+            e8.copy_(hit["e8"])
+            from r9700_vllm.linear.mxfp4 import R9700Mxfp4LinearKernel
+            from vllm.model_executor.kernels.linear.mxfp4.base import MxFp4LinearLayerConfig
+            warm.weight = torch.nn.Parameter(packed, requires_grad=False)
+            warm.weight_scale = torch.nn.Parameter(e8, requires_grad=False)
+            R9700Mxfp4LinearKernel(MxFp4LinearLayerConfig(activation_quant_key=None)).process_weights_after_loading(warm)
+            self.assertEqual(tuple(warm.weight.data.shape), tuple(cold.weight.data.shape))
+            self.assertTrue(torch.equal(warm.weight_scale.data, cold.weight_scale.data))
+        finally:
+            convertcache._reset()
 
 
 if __name__ == "__main__":
