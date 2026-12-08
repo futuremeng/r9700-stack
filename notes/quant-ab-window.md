@@ -148,6 +148,16 @@ buys nothing there and 255k tokens of profiled prefill is pure risk; ~2k words e
 but an eager arm's tok/s and GB/s are not production numbers, only its byte split is; or leave number 2 as config
 arithmetic and say so in the article. Do NOT retry `PROF=1` on a graphs launch expecting a different answer.
 
+**The dense arm dies at `profile_run` with an `assert_size_stride` on `(3072, 2048)`.** Not a kernel bug -- a cache
+bug. `R9K_DENSE_MXFP4` repacks weights *after* load, and vLLM's standalone AOT compile cache does not see that: the
+dense launch loaded the same artifact hash as production (`torch_aot_compile/0ffa2afb...`, last written Dec 6) and
+ran a graph compiled against bf16 weights. `(3072, 2048)` is the per-rank merged GDN `in_proj_qkvz`
+(`(8192+4096)/TP4` rows x K=2048); the packed tensor arrived where the cached graph wanted bf16. Fixed by construction
+in `serve/native.sh`: when `R9K_DENSE_MXFP4` is set it exports `VLLM_DISABLE_COMPILE_CACHE=1`, which gates both the
+disk load and the write-back (`vllm/compilation/decorators.py`), so an arm cannot read another arm's graph or poison
+production's. Cost: one cold compile, and the dense arm's tok/s is then measured on a freshly compiled build -- say so
+when quoting it next to a base number that came off a warm cache.
+
 **The two arms' acceptance differs by more than the quantisation should explain.** Check the MTP head before
 blaming the arm: upstream moved the drafter's weights on 2026-12-07 ([notes/qwen4-mtp-head-2026-12-07.md](qwen4-mtp-head-2026-12-07.md)),
 and a pack pulled before 12:22 UTC drafts against an older head than one pulled after it. Both receipts carry the

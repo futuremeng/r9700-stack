@@ -842,6 +842,21 @@ CC=()
 [ -n "${CGSIZES:-}" ] && CC+=("\"cudagraph_capture_sizes\": [$CGSIZES], \"max_cudagraph_capture_size\": ${CGSIZES##*,}")
 [ ${#CC[@]} -gt 0 ] && ARGS+=(--compilation-config "{$(IFS=,; echo "${CC[*]}")}")
 
+# R9K_DENSE_MXFP4 changes weight dtypes AFTER load (r9700_vllm/dense.py::quantize_after_load swaps linears onto
+# packed MXFP4 parameters), and vLLM's standalone AOT compile cache does not know that happened: its key covers the
+# model, the shapes and the rank, not which modules carry a quant method. Measured 2026-12-08 -- the dense arm loaded
+# the SAME artifact hash as production (torch_aot_compile/0ffa2afb...), i.e. a graph compiled against bf16 weights,
+# and died in profile_run's dummy pass on `assert_size_stride(arg9_1, (3072, 2048), ...)` -- the per-rank merged GDN
+# in_proj_qkvz ([8192+4096]/TP4 = 3072 rows x K=2048) handed a packed tensor where the cached graph wanted bf16.
+# So: an arm that repacks weights must not read another arm's compiled graph. VLLM_DISABLE_COMPILE_CACHE=1 is the
+# switch (vllm/compilation/decorators.py gates _try_load_aot_compiled_fn on it, and save_aot_compiled_function on
+# the same flag, so nothing of this arm's is written back into production's cache either). Cost is one cold compile.
+if [ -n "${R9K_DENSE_MXFP4:-}" ] && [ "${VLLM_DISABLE_COMPILE_CACHE:-0}" != 1 ]; then
+  export VLLM_DISABLE_COMPILE_CACHE=1
+  echo "r9700: R9K_DENSE_MXFP4 set -> VLLM_DISABLE_COMPILE_CACHE=1 for this launch (the AOT cache key ignores"
+  echo "       post-load dtype swaps; reusing production's graph crashes at profile_run -- measured 2026-12-08)"
+fi
+
 # PROF=1: attach the torch profiler so POST /start_profile + /stop_profile exist (bench/weight_bytes.py needs them;
 # without this flag that route is not registered at all and it gets a 404 -- measured 2026-12-07 on the production
 # serve, which is why its weight_bytes rows failed with no receipt while depth_curve and probe32 came back fine).
