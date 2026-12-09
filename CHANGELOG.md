@@ -1,5 +1,27 @@
 # Changelog
 
+## 评估 `haiquanlu/LoopMax`：**不是能落地的东西，但给了我们一个没量过的单位**（2026-12-09）
+
+`LoopMax: Aggressive Speculative Decoding for Looped Transformers`（arXiv 2612.11533，2026-12-07，NUS，Apache-2.0，43★，12-04 建仓 / 12-08 最后推送——**四天新且仍在动**）。82 个文件，70 个在 `loopmax/` 下。从仓库树、两份 README、arXiv 记录与 `pyproject.toml` 读出来，**没有 clone、没有 GPU、没有训练**：这是一次阅读，每句话都标了来源。
+
+**它是什么**：给**环式（looped）transformer**做的投机解码——把同一叠层反复应用几次的模型（Ouro-1.4B/2.6B、Huginn-3.5B）。两招都冲着「缩短被接受前缀」那个失配去：**目标替自己起草**（drafter 复用目标的**冻结权重**与 **final-loop 前缀 KV 缓存**，只训练自己的注意力投影，损失 0.1 CE + 0.9 概率 L1，语料是目标自己重生成的回复），一次浅层并行给出 **16 token 的块**；**验证也是投机的**（浅层过一遍目标并允许 drafter 续写，一次全深度过一遍验证多个块）。单请求路径把整个窗口做成**一次 CUDA graph 启动**，≥8/16 一致就继续长。H200 上 greedy 的 τ：**13.04 / 14.82 / 21.17**（对 DFlash 4.53–6.92×、LoopSpec 3.38–3.69×）。serving 是 **SGLang 0.5.23 插件**（走 `sglang.srt.plugins`，「no SGLang file is modified」）；训练按 8 卡 / 全局 batch 64 写，4 卡路径有文档。
+
+**为什么仍然跟我们有关（三条）**
+
+1. **它用的正是我们立论的那个工程主张**：「注册进引擎自己的扩展点，不改引擎文件」。我们走 vLLM 的 `vllm.general_plugins`，它走 SGLang 的 `sglang.srt.plugins`。两边都是 Apache-2.0，**移植没有许可问题**——与 [dmtp-port.md] 的结论同形。
+2. **它的计量单位是我们从没量过的单位**：我们的天花板是 `num_speculative_tokens=2` 加一个 bonus → **每次引擎步 2.21 个被接受 token**，而这台机器的瓶颈是 graph 节点数（~2.3 µs/节点、数百节点、单是 HyperConnection 一条链就 ~400 个），单流解码只用到本机带宽的 13.3%。LoopMax 的**每次 graph 启动**能出 13–21 个被接受 token。**「每次 graph 启动被接受的 token 数」才是节点数受限机器上的那个数，而这个仓库里没人给过我们自己栈的这个数。**
+3. **如果环式 Flash-Next adapter 哪天真落下来，这是第一个该移植的东西**——`looped-qwen38-flash-next.md` 的结论是那个 adapter 花掉了我们最缺的资源（解码算力）、丢掉了 MTP，而「目标自己在浅层起草」正好是那条反对意见的答案。
+
+**为什么今天帮不上（四条）**
+
+- **模型家族不对**：LoopMax 的目标**是**环式的；Qwen4-35B-A3B 不是（40 层 = 10 `full_attention` + 30 GDN，间隔 4，没有反复应用的共享叠层）→ **没有 final-loop 前缀 KV 缓存可复用**，它的核心机制在这份权重上无处附着。
+- **没有我们模型的 drafter**，且训练是**一个窗口而不是一根旋钮**：4×32 GB 对 8 卡 / 全局 64 的配方，还要冻结目标常驻。
+- **只有 SGLang**：82 个文件里 `vllm` 命中 **0 次**。表达成 vLLM 的 spec-decode 算法是**真移植**（有先例：`spec/dmtp_draft.py`），不是开 flag。
+- **没有任何 AMD 痕迹**：root 与 SGLang README 里 `rocm|amd|hip|gfx` 命中 0；一个 `.cu`（`solo_window.cu`）+ `triton>=3.7,<4` 只钉 `x86_64` Linux。与 `looped-qwen38-flash-next.md` 在另一个项目上发现的缺口同形：ROCm 路径写了、没有实测、只有 H200 数。
+
+**判决与最便宜的一步**：**不是 drop-in，这个季度也不是候选。** 记它有两理由——**每次 graph 启动的被接受 token 数**这个标尺，以及环式 adapter 成真时的第一移植对象。下一步不花 GPU 也不训练：读 `loopmax/sglang/runtime/rounds.py`（25 KB）、`drafter.py`（5 KB）、`target.py`（15 KB），只回答一个问题——**块+续写的协议能不能走 vLLM 自己的投机接口而不需要新 kernel？** 能，它就变成与 `R9K_DENSE_MXFP4` 同类的 opt-in 候选臂；第一个测量就是 LoopMax 让比较变便宜的那个：我们 MTP 头与 `spec/dmtp_draft.py` 的**每次启动被接受 token 数**。
+
+**不管移植与否，真正的行动项不是 LoopMax**：我们自己的 drafter **在这个仓库里没有任何 per-launch yield 数字**，而所有对外比较都在引 tok/s。`bench/` 用回执里已有的计数器（`spec_decode_num_accepted_tokens_total / vllm:iteration_tokens_total`）就能算出来，**不需要新的 boot**。
 ## 文章：那格空白的 256K 满窗口吞吐**写进去了**，中英两侧同步（2026-12-09）
 
 `~/Documents/r9700-outreach/2026-12-07-qwen4-35b-a3b-4x-r9700.md`（126 行，仍在仓库外——编辑向素材不进仓库）。改了三处，每处都是「同一个句子在三种地方说三遍」的收口：
