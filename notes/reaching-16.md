@@ -159,11 +159,34 @@ drafts for other Qwen sizes.
 | 2 | same, `EAGER=0` | whether DFlash2 can run under graphs at all | one boot |
 | 3 | [r9700_vllm/spec/prefix_stage.py](../r9700_vllm/spec/prefix_stage.py): a layer-prefix shallow stage, written and tested off-box; measure prefix verdict against full-depth at equal width | whether extension is affordable | one boot, `python3 -m r9700_vllm.spec.prefix_stage` prints the plan it boots |
 | 4 | [r9700_vllm/spec/round_gate.py](../r9700_vllm/spec/round_gate.py): chain 2-4 blocks per round (`LOOPMAX_BLOCKS` semantics), gate written and tested off-box | **8 x 2 = 16 tokens per round**; 4 x 8 = 32 | port of `rounds.py`, `python3 -m r9700_vllm.spec.round_gate` prints the plan it boots |
-| 5 | a 16-wide drafter, trained | the only route that needs training | a SpecForge window |
+| 5 | a 16-wide drafter, trained — priced by [tools/draft_budget.py](../tools/draft_budget.py): 395M params is 5.2 GiB resident with fp32 Adam, 25 GiB free per 32 GiB card, 491.5M target tokens at 4 GPUs, 17.1 h at 8,000 tok/s prefill (11.9 h at the 7,000-step size) | 16 tokens per STEP, 32-64 per round at depth 2-4 | a soak, not a window, and it depends on rung 4 |
 
 **Expectations, so this is not oversold**: it moves single-stream (node-bound, 13.3% of bandwidth) the most and
 mid-concurrency less — and it does **nothing** for the 4x256k cell at 3.2 tok/s, which is prefill serialisation and not
 dispatch at all ([quant-ab-window.md](quant-ab-window.md) §4).
+
+## 6b. What rung 5 actually costs, and what it buys
+
+[tools/draft_budget.py](../tools/draft_budget.py) prices it, because "is a 16-wide drafter a window or a soak" is a
+question about constants plus one measurement, and answering it inside a window that cannot be undone is how a weekend
+goes.
+
+* **16 is this family's default, not our ask.** DFlash's own reference preset for Qwen3-8B is `block_size: 16`, 5 draft
+  layers, `num_anchors: 512`. Our pack is the *narrower* one at 8. So rung 5 is not exotic; it is the reference
+  configuration with our taps.
+* **The drafter fits.** 395,158,784 params = 0.736 GiB of BF16 weights plus 4.416 GiB of fp32 Adam states — 5.2 GiB
+  resident, 6.9 with an activation margin, on a 32 GiB card. And SpecForge runs DFlash **disaggregated**: the target is
+  served while the drafter trains, so the trainer's memory is the drafter's and not the 35B's. 4× R9700 is not the
+  constraint the target is.
+* **The cost is target forwards.** 10,000 steps × 4 per GPU × 4 GPUs × 3072 tokens = 491.5M tokens of target forward.
+  At 8,000 tok/s that is 17.1 h; at the 7,000-step size this family has exported and checked before, 11.9 h. **At
+  4,000 tok/s it doubles.** So: a soak, not a window — and the honest answer has one measurement in it that nobody has
+  taken here, our own prefill throughput at 3072 tokens, which the tool names along with
+  `bench/prefill.py 2000 8000` rather than guessing to two decimal places.
+* **What width does and does not buy.** Block width is a preset field and a property of the objective's mask slots, not
+  a layer or parameter count: a 16-wide Qwen4 drafter is the *same* ~395M network. And 16-wide at depth 1 is 16 tokens
+  per **step** — which is what rung 4 already reaches at 8-wide **depth 2**. **So rung 5 buys a wider block, not a
+  different ceiling; it depends on rung 4 succeeding rather than replacing it.**
 
 ## 7. The rung-1 window, and what it prints
 

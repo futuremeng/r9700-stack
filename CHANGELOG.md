@@ -1,5 +1,34 @@
 # Changelog
 
+## 阶梯第 5 格的价签：**`tools/draft_budget.py`** —— 是 soak 不是 window，而且**它依赖 rung 4**（2026-12-09）
+
+「16 宽的 drafter 是一个窗口还是一场浸泡？」这个问题是**一堆常量加一个测量**，而在一个撤不回的窗口里回答它，是周末消失的标准方式。
+
+**常量（SpecForge main，2026-12-09 抓的，出处写进常量本身）**：
+
+- **16 是这个家族的默认值，不是我们的请求**：DFlash 给 Qwen3-8B 的参考 preset 就是 **`block_size: 16`**、5 层草稿、`num_anchors: 512`。**我们的包才是窄的那个（8）。**
+- 配方：**10,000 步 × 每卡 4 × 8 卡 × 3072 序列 × 6 epoch**（ShareGPT），而且是 **disaggregated** —— 目标在服务、drafter 在训练。
+- 同仓一条 DMTP 发布说明提到 **step-7000 的导出过了 artifact 检查** → 7,000 步是这个家族**已知可用**的尺寸（0.7×）。
+
+**算出来的价**：
+
+| | |
+|---|---|
+| drafter 显存 | 395,158,784 参数 = 0.736 GiB 权重 + **4.416 GiB fp32 Adam** = 5.152 GiB 常驻 / 6.94 GiB 带余量 |
+| 余量 | 每张 32 GiB 卡剩 **25.06 GiB**——而且 **trainer 的显存是 drafter 的，不是 35B 的** |
+| 目标侧工作量 | 10,000 步 × 4 × 4 卡 × 3072 = **4.915 亿 token 的目标前向** |
+| 墙钟 | 8,000 tok/s → **17.1 h**；7,000 步 → **11.9 h**；**4,000 tok/s 直接翻倍** |
+| 缺的那一个数 | **我们自己在 3072 长度上的 prefill 吞吐**——工具把它连同 `bench/prefill.py 2000 8000` 一起点名，而不是**猜两位小数** |
+
+**判决：soak，不是 window。**
+
+**宽度买到什么、买不到什么**（这条最要紧）：块宽是 preset 的字段 + 目标函数 mask 槽的属性，**不是层数也不是参数量**——16 宽的 Qwen4 drafter 是**同一个** ~395M 网络。而 16 宽 depth 1 = **每步 16 个 token**，**那正是 rung 4 在 8 宽 depth 2 已经能到的数**。所以：
+
+> **rung 5 买到的是更宽的块，不是另一个天花板；它依赖 rung 4 成功，而不是取代它。**
+
+`tests/test_draft_budget.py` **18 项 OK**：常量必须带出处与日期 · preset 是 16 而我们是 8 · 宽度不改变参数量 · **Adam 12 B/参数（不算状态就只是推理的预算）** · 余量是算出来的不是「感觉」 · drafter 放得下且**理由是 disaggregated** · token 数算术 · 墙钟随吞吐线性 · 天花板 = 宽 × 深度 · 无吞吐时**点名缺口与命令** · 有吞吐时打印小时数与它假设的速率 · 7,000 步是**数字形式的选项而不是建议** · `--dry` 也列出缺的那个数 · 计划的天花板两栏都在（rung 4 与 5 可比）· 以及**它说出 rung 4 得先成功**。
+
+**回归**：`test_round_gate` 22 · `test_prefix_stage` 30 · `test_spec_ab` 17 · `test_spec_yield` 16 · `test_sidecars` 全过 · `test_render_pages` / `test_quant_ab` / `test_readme`(60 路径) / `test_weight_bytes` / `test_percept_api_doc` 全 OK。
 ## 阶梯第 4 格的**门**也写完了：`r9700_vllm/spec/round_gate.py` —— 8 × 2 = **16**，而且它是策略不是 kernel（2026-12-09）
 
 rung 4 是 `rounds.py` 的移植，而它冒险的部分是**一条关于计数的规则**——多少 lane、多少匹配草稿、多少块——**而计数规则不需要 GPU 就能检查**。Kernel 不是墙；**门是**，而一个没人跑过的门会在窗口中间被「调」。
