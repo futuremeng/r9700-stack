@@ -111,6 +111,27 @@ layer-prefix pass**, and it has to coexist with three things this repo has alrea
 **Unknown, and the only real question**: does a prefix pass keep enough of the full-depth verdict to be a usable
 checker? One boot answers it.
 
+**The shape is [r9700_vllm/spec/prefix_stage.py](../r9700_vllm/spec/prefix_stage.py)**, written before the window
+opens because a decision that can be checked on a laptop should not be checked on a box. Three of its decisions are
+the ones a boot would otherwise get wrong:
+
+* **Which layer to cut at is not a free parameter.** The engine already stops at a set of layer ids to emit the
+  hidden states its drafter is trained on — `[19, 23, 27, 31, 35]` for the DFlash2 pack, `[0, 10, 20, 30, 39]` for
+  DMTP. A boundary it already captures needs no second capture path through `qwen4_exp/amd`, and that capture path is
+  the expensive half of this rung. So `choose()` takes a captured boundary first and **says which kind it took**.
+* **The packs' taps are not attention boundaries**, and that is fine: 19 % 4 == 3 is a `linear_attention` layer and
+  capturing a hidden state does not require an attention layer to have finished. What is worth preferring is a cut
+  that follows a `full_attention` layer, because QSA's indexer bookkeeping is complete there — a preference the module
+  states and prints, not a fence it enforces.
+* **A shallow pass that writes corrupts the block it judges, silently.** A corrupted block still emits tokens; they
+  are just the wrong ones and the acceptance figure looks plausible. So isolation is the default
+  (`R9K_SHALLOW_ISOLATE=1`) and `=0` is labelled a measurement switch rather than a production one.
+
+And the agreement figure has a bar attached before anyone measures against it — `MIN_USABLE = 0.60`, marked "Not
+tuned" in the source, with the failure verdict saying that rung 4 would not be affordable rather than inviting the
+threshold to be raised to fit. The speed question is deliberately left out: a 20-layer prefix is not half a step,
+because the 0.90 ms replay floor is per graph and not per layer.
+
 ## 5. The kernels and the engine are not the wall
 
 Two findings that make this cheaper than [loopmax-drafter.md](loopmax-drafter.md) assumed:
@@ -136,7 +157,7 @@ drafts for other Qwen sizes.
 | 0 | [bench/spec_yield.py](../bench/spec_yield.py): two `/metrics` snapshots around a greedy request, printing accepted/round **and** MAL | our baseline in the unit DFlash2 and LoopMax publish | **no boot** |
 | 1 | [bench/spec_ab.sh](../bench/spec_ab.sh) `dflash7` then `dflash5`, both `EAGER=1` | our box's AL at width 8; whether PixelML's optimum holds on gfx1201 | two boots, one flag each |
 | 2 | same, `EAGER=0` | whether DFlash2 can run under graphs at all | one boot |
-| 3 | invent a layer-prefix shallow stage; measure prefix verdict against full-depth at equal width | whether extension is affordable | one boot, one new module |
+| 3 | [r9700_vllm/spec/prefix_stage.py](../r9700_vllm/spec/prefix_stage.py): a layer-prefix shallow stage, written and tested off-box; measure prefix verdict against full-depth at equal width | whether extension is affordable | one boot, `python3 -m r9700_vllm.spec.prefix_stage` prints the plan it boots |
 | 4 | chain 2-4 blocks per round (`LOOPMAX_BLOCKS` semantics) | **16-64 tokens per round** | port of `rounds.py` |
 | 5 | a 16-wide drafter, trained | the only route that needs training | a SpecForge window |
 

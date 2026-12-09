@@ -1,5 +1,30 @@
 # Changelog
 
+## 阶梯第 3 格的代码**在没有 GPU 的情况下写完了**：`r9700_vllm/spec/prefix_stage.py`（2026-12-09）
+
+rung 3 是第一个**花代码而不是花旋钮**的格子，所以它的决定在笔记本上检查，不在机器上检查。**`r9700_vllm/spec/prefix_stage.py`**：把「浅层验证」变成 Qwen4-35B-A3B 上可能的东西——**一层前缀**。
+
+**三个决定，都是 boot 会在中途做错的那种**：
+
+1. **切在哪一层不是自由参数。** 引擎**已经**在若干层 id 上停下、发出 drafter 训练时用的隐状态——DFlash2 包 `[19, 23, 27, 31, 35]`、DMTP 草稿 `[0, 10, 20, 30, 39]`。**已经被捕获的边界不需要第二条 capture 路径**（穿过 `qwen4_exp/amd`），而那条路径正是这格贵的那一半。所以 `choose()` 先取被捕获的边界，**并且说它取的是哪一种**。
+2. **那两个包的 tap 不在注意力层上，而这没关系**：19 % 4 == 3 是 `linear_attention`，捕获隐状态并不要求某个注意力层跑完。真正值得偏好的是**紧跟 `full_attention` 的切点**（QSA 的 indexer 记账在那里是完整的）——**这是它打印出来的偏好，不是它强加的围栏**：DFlash2 的 19 照样被 honour，只是同时列出 `clean cuts are [0, 4, 8, 12]`。
+3. **一个会写的浅层趟会「静悄悄」污染它要判决的那个块**：被污染的块**照样产出 token**，只是错的，而接受率数字**看起来合理**。所以隔离是默认（`R9K_SHALLOW_ISOLATE=1`），`=0` 被写成**测量开关而非生产开关**。
+
+**判决带标尺**：`MIN_USABLE = 0.60`，源码里注明「Not tuned」；低于它的判决输出的是「**rung 4 在这一层上不划算**」，而不是诱导你把阈值调到能过。`agreement()` 按**块**算而不是按 token——**丢一个 token 的块仍然提交七个**。`accepted_prefix()` 停在第一个分歧处。
+
+**故意不算的部分**：前缀趟是否**够快**。20 层前缀不是半趟——**0.90 ms 的 graph 重放下限是按图算的，不是按层算的**（`g15-findings.md`）。所以 rung 3 先量 agreement，速度问题留给 rung 4。
+
+**上机命令**（窗口从此开在一份计划上，不开在一条注释上）：
+
+```bash
+python3 -m r9700_vllm.spec.prefix_stage
+```
+
+它打印：切点 19 与它的理由 · 50% 的栈 / 39 个合法切点 / 其中 10 个 clean · 隔离规则原文 · 标尺 · 重放下限的警告 · 计划 JSON · **以及这一格必须产出的两个数、按顺序**：先 agreement（`usable()` 当裁判），再**每次 graph 启动的被接受 token 数**（`bench/spec_yield.py` 已经在印这个单位）——「**在 agreement 上赢、在成本上输的前缀趟，就是 rung 4 的答案是『不』**，而这值得带着回执路径写下来，不是留着不说」。切点非法时**退出 2** 并给出 `R9K_SHALLOW_CUT`。
+
+**本机**：`tests/test_prefix_stage.py` **30 项 OK**——层模式（40 层 / 间隔 4 / 10 个 `full_attention`；换间隔不假设）、合法切点 vs clean 子集（**子集永不是超集**）、无模式时降级而不崩、切点来源（dflash2 / dmtp / first-legal / requested / refused 各带理由）、**tap 在 GDN 层上要列出 clean 切点**、太小的模型要给出路、meter（按块、`accepted_prefix` 停在分歧、无全深度是**点名的缺口不是 0**、`usable` 带标尺与理由）、knob 默认值 + 垃圾值被忽略而非抛出、隔离方向、计划（`clean_cuts` 长度、refused 不带 `shallow_share`）、**CLI 打印与退出码**、以及**出处**：两个包的 tap 若在源码里移动了而 `CAPTURED` 没跟上 → 测试失败；LoopMax 那句 `shallow_steps` 拒绝必须在场。
+
+**回归**：`test_spec_ab` 17 · `test_spec_yield` 16 · `test_sidecars` 全过 · `test_render_pages` / `test_quant_ab` / `test_readme`(60 路径) / `test_weight_bytes` / `test_percept_api_doc` 全 OK。
 ## 阶梯第 1 格的窗口：**`bench/spec_ab.sh`** —— 三臂、拒绝式预检、差值自己打印（2026-12-09）
 
 [reaching-16.md] 的 rung 1 是「一个下载加一根旋钮」，但旋钮背后是一个窗口。它现在与 `quant_ab.sh` 同形：**能在没有 GPU 的情况下检查的都先检查，能以后比较的都带环境落盘。**
