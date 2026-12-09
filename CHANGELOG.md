@@ -1,5 +1,40 @@
 # Changelog
 
+## 阶梯第 4 格的**门**也写完了：`r9700_vllm/spec/round_gate.py` —— 8 × 2 = **16**，而且它是策略不是 kernel（2026-12-09）
+
+rung 4 是 `rounds.py` 的移植，而它冒险的部分是**一条关于计数的规则**——多少 lane、多少匹配草稿、多少块——**而计数规则不需要 GPU 就能检查**。Kernel 不是墙；**门是**，而一个没人跑过的门会在窗口中间被「调」。
+
+**三个决定**：
+
+1. **一趟在我们这台机器上值多少**——用**引擎报告的宽度**与 **rung 1 量到的 MAL**，不用 LoopMax 的表。`plan()` 给天花板、`from_receipt()` 读 rung 1 的回执（**这一臂自己的数字胜过别的机器的公开数字**）：`8 宽 × depth 2 = 16 token/轮`——**正是这整个问题在问的 16**；`4 × 8 = 32`。
+2. **什么时候可以再给一块**——门是**按轮、跨 lane** 的：`at_gate = 有多少 lane 持有 ≥ min_match 个匹配`，`need = ceil(lanes/2)`。**数 lane 而不是数 token**：一条扛着整块的 lane 不能把 8 条的一轮拖过门。`c=1` 退化成「那条 lane 有半块」= 他们 `=1` 关掉的那条单请求路径；**两种都写明**，而不是从比较里掉出来。`R9K_ROUND_BLOCKS=1` 是**条件不是缺席**（「这就是 MTP 今天做的事，而且是一个可以拿来比的合法臂」）。
+3. **什么可以先提交**——续写块是从 finish 尚未确认的浅层边界起草的，所以**它的 KV 行是临时的**：front 的判决最多提交第一块。**把临时行写进下一步要读的缓存，是那个「看起来合理却错」的失败模式。**
+
+**一条被抓出来的逻辑错**：`honest` 原本无条件写「would clear LoopMax's tau of 13.04」——而 4.664 × 2 = **9.33 并不 clear**。现在它**被求值而不是被断言**：clear 时说「这是 rung-4 的结果，属于回执路径旁边」；不 clear 时说「**这正是 depth 2 × 8 宽所预测的**；下一档是 depth 3，天花板 24 —— 量其中一档并说是哪一档，**不要两档都报**」。**一个对照是断言，就不是对照。**
+
+**上机命令**：
+
+```bash
+R9K_RECEIPT=bench/results/spec-ab-dflash7-<ts>/spec-yield.json \
+  python3 -m r9700_vllm.spec.round_gate
+```
+
+```
+receipt      ...  (arm dflash7, git abc1234)
+depth        2 blocks per verification (max 4; R9K_ROUND_BLOCKS=1 is off)
+gate         a lane is at the gate with 4+ of 8 matched drafts
+ceiling      16 tokens per round if every block is fully accepted
+expectation  9.33 at this box's MAL of 4.664
+shallow      cut at layer 19 (dflash2)          ← rung 3 的切点，rung 4 靠它才能续写
+comparator   LoopMax's rounds are 16-wide; ours are narrower, so its tau is a ceiling and not a target
+commit       ... provisional until the round's full-depth finish ...
+```
+
+**没有回执 → 点名 SKIP 并回落到环境**；**没有宽度 → 退出 2 且不打天花板**；**没有浅层切点 → 拒绝并给出操作顺序**（「rung 3 先——**没人能到达的天花板不是目标**」）；**有天花板没期望 → 「一个在上限上瞄准空气的界」**，并点名 `spec_yield.py`。
+
+**本机**：`tests/test_round_gate.py` **22 项 OK**——min_match（16→8 是他们的 / 8→4 是 DFlash2 的 / 3→2 是我们的 / 0→0 是「没有 drafter 就没有门槛」而不是 1）、depth 的默认与夹取（`0`/`-3`→1、`four`/空→默认 2、`9`→4）、depth 1 的自我描述、**数 lane 与数 token 不是同一个门**（一条 8 的 lane 在 8 条里是 1/8）、`c=1` 的退化、无块无 lane 不崩、天花板 = depth × width 且 **8×2 恰好是 16**、无浅层/无宽度的拒绝、**对照被求值**、回执供数与零轮次的情况、CLI 的四种输出与退出码、以及出处（`LOOPMAX_BLOCKS` / `MAX_DEPTH = 4` / `rounds.py` 必须在场；**docstring 的换行不许藏掉一个依赖**）。
+
+**回归**：`test_prefix_stage` 30 · `test_spec_ab` 17 · `test_spec_yield` 16 · `test_sidecars` 全过 · `test_render_pages` / `test_quant_ab` / `test_readme`(60 路径) / `test_weight_bytes` / `test_percept_api_doc` 全 OK。
 ## 阶梯第 3 格的代码**在没有 GPU 的情况下写完了**：`r9700_vllm/spec/prefix_stage.py`（2026-12-09）
 
 rung 3 是第一个**花代码而不是花旋钮**的格子，所以它的决定在笔记本上检查，不在机器上检查。**`r9700_vllm/spec/prefix_stage.py`**：把「浅层验证」变成 Qwen4-35B-A3B 上可能的东西——**一层前缀**。

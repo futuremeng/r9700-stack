@@ -158,7 +158,7 @@ drafts for other Qwen sizes.
 | 1 | [bench/spec_ab.sh](../bench/spec_ab.sh) `dflash7` then `dflash5`, both `EAGER=1` | our box's AL at width 8; whether PixelML's optimum holds on gfx1201 | two boots, one flag each |
 | 2 | same, `EAGER=0` | whether DFlash2 can run under graphs at all | one boot |
 | 3 | [r9700_vllm/spec/prefix_stage.py](../r9700_vllm/spec/prefix_stage.py): a layer-prefix shallow stage, written and tested off-box; measure prefix verdict against full-depth at equal width | whether extension is affordable | one boot, `python3 -m r9700_vllm.spec.prefix_stage` prints the plan it boots |
-| 4 | chain 2-4 blocks per round (`LOOPMAX_BLOCKS` semantics) | **16-64 tokens per round** | port of `rounds.py` |
+| 4 | [r9700_vllm/spec/round_gate.py](../r9700_vllm/spec/round_gate.py): chain 2-4 blocks per round (`LOOPMAX_BLOCKS` semantics), gate written and tested off-box | **8 x 2 = 16 tokens per round**; 4 x 8 = 32 | port of `rounds.py`, `python3 -m r9700_vllm.spec.round_gate` prints the plan it boots |
 | 5 | a 16-wide drafter, trained | the only route that needs training | a SpecForge window |
 
 **Expectations, so this is not oversold**: it moves single-stream (node-bound, 13.3% of bandwidth) the most and
