@@ -261,3 +261,11 @@ the G8 `--chat-template` workaround become deletable rather than load-bearing, a
 migration. Also on the 0.35 checklist from the same sweep: AMD QSA on main accepts `fp8/fp8_e4m3` natively (which would retire
 `R9K_QSA_KVF8`) and ships Octave 3-4 bit KV with RDNA4 kernels (`octave_k3v3_compact` 196 B, `octave_k3v3` 216 B, `octave_k3v4`
 248 B per K+V token) -- see gate G17/G18 in `notes/qwen4-35b-a3b.md`.
+
+**Update 2026-12-09 -- v0.35.0 was cut 2026-12-08 and this re-ask fired; both premises moved. Full write-up:
+`notes/vllm-0.35.md`.** In brief: (a) #71659 is 267 commits *ahead* of the v0.35.0 tag -- the native Qwen4 MoE
+tree did **not** make it in, so the shim and the `--chat-template` workaround stay load-bearing and the
+retirement waits for 0.36; (b) the AMD QSA `fp8/fp8_e4m3` acceptance this checklist attributes to 0.35 is
+already in **0.34.0's** source (`amd/qsa.py:111-127` at the tag), so `compat/qsa_kvfp8.py` retires one release
+earlier than recorded. 0.35 itself adds Python 3.14-only, rocm101-only wheels on top of the 0.34 migration --
+the recommendation is to hold 0.32 and pay the platform move once, at 0.36.
