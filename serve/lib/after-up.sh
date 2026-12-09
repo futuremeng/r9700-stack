@@ -32,6 +32,8 @@
 #                                 the engine's own startup for CPU while the checkpoint is still loading
 #   AFTER_UP_LOG=path             where the group's output goes (default $HOME/logs/sidecars-<label>.log)
 #   AFTER_UP_LOCKDIR=path         where the one-waiter-per-box lock lives
+#   AFTER_UP_SPECYIELD=0          do not measure the drafter afterwards (default 1: bench/spec_yield.py takes two
+#                                 /metrics snapshots around one greedy request and prints what one engine step buys)
 #   AFTER_UP_PAGES=0              do not render the pages afterwards (default 1: both pages get rendered against
 #                                 whatever just came up, into the same log)
 #
@@ -47,7 +49,16 @@
 # THE LOCK. Four ranks, one box, and a launcher that can be run twice by hand: two waiters both answering
 # /health would each start the group and the second would fight the first for the same core ranges. The lock is
 # a mkdir, which is atomic on every filesystem this repo runs on and needs no daemon to clean up after itself;
-# a stale lock older than AFTER_UP_STALE (default 900 s) is taken over rather than honoured, because a box that
+# WHY THE YIELD MEASUREMENT COMES ALONG. A launch is also the only moment an acceptance figure can be taken
+# honestly against THIS configuration: every number this repo publishes about its drafter is tok/s, while the unit
+# that decides whether a wider block pays on a node-count-bound box is accepted tokens per verification round
+# (notes/reaching-16.md). bench/spec_yield.py differs /metrics around a 200-token greedy request and prints
+# accepted/round AND MAL, because DFlash2's published AL and LoopMax's tau are the latter and equating the two
+# meters has already cost us once. Same shape as the pages: two seconds of work, a printed SKIP instead of silence
+# when there is no drafter or no server, and never a gate -- a launch that dies because its own measurement failed
+# teaches people to skip the measurement.
+#
+# A stale lock older than AFTER_UP_STALE (default 900 s) is taken over rather than honoured, because a box that
 # hard-reset mid-launch has no other way out.
 set -uo pipefail
 
@@ -80,16 +91,41 @@ pages() {
   return 0
 }
 
+# What one engine step buys, taken while this launch's configuration is the thing answering. Exit 4 is the tool's
+# own "no drafter here, or a workload died" and its wording says which; an unreachable engine is not a failure of a
+# launch whose engine may still be warming up.
+spec_yield() {
+  if [ "${AFTER_UP_SPECYIELD:-1}" = 0 ]; then
+    say "spec-yield: skipped (AFTER_UP_SPECYIELD=0); by hand: python3 bench/spec_yield.py"
+    return 0
+  fi
+  if [ ! -f "$ROOT/bench/spec_yield.py" ]; then
+    say "spec-yield: skipped (no bench/spec_yield.py under $ROOT; a partial checkout)"
+    return 0
+  fi
+  echo "-- what one engine step buys: accepted/round and MAL, against DFlash2's AL and LoopMax's tau"
+  python3 "$ROOT/bench/spec_yield.py" "http://127.0.0.1:${PORT:-8180}" 2>&1
+  rc=$?
+  case "$rc" in
+    0) echo "-- yield measured; receipt if you want it: python3 bench/spec_yield.py --out bench/results/spec-yield-<ts>.json" ;;
+    4) echo "-- no drafter on this launch, or a workload died: the SKIP above says which" ;;
+    *) echo "-- the engine did not answer (${rc}); a launch still warming up is not a failure" ;;
+  esac
+  return 0
+}
+
 # ---- should this launch bring the group up at all?
 if [ "${DRY:-0}" = 1 ] || [ "${METAONLY:-0}" = 1 ]; then
   say "skipped: a preview (${DRY:+DRY}${METAONLY:+METAONLY}) starts nothing -- nothing to render against, and "
   say "         the group's own plan is serve/sidecars.sh DRY=1. By hand afterwards: bash tests/render-pages.sh"
+  say "         and python3 bench/spec_yield.py -- a preview starts no engine, so there is nothing to measure"
   exit 0
 fi
 if [ "${SIDECARS:-auto}" = off ] || [ "${NOSIDECARS:-0}" = 1 ]; then
   say "skipped: ${NOSIDECARS:+NOSIDECARS=1}${NOSIDECARS:-}SIDECARS=${SIDECARS:-off}. By hand: bash serve/sidecars.sh"
-  # No group does not mean no engine: a launch on SIDECARS=off still has two pages to prove.
-  { echo "-- SIDECARS=off: no group, but the pages still owe a render"; pages; } >>"$LOG" 2>&1
+  # No group does not mean no engine: a launch on SIDECARS=off still has two pages to prove and a yield to take.
+  { echo "-- SIDECARS=off: no group, but the pages still owe a render and the drafter still owes a number"
+    pages; spec_yield; } >>"$LOG" 2>&1
   exit 0
 fi
 if [ ! -f "$ROOT/serve/sidecars.sh" ]; then
@@ -120,8 +156,9 @@ trap 'rmdir "$LOCK" 2>/dev/null' EXIT
 if [ "${AFTER_UP_FOREGROUND:-0}" = 1 ]; then
   bash "$ROOT/serve/sidecars.sh" 2>&1 | tee -a "$LOG"
   rc=${PIPESTATUS[0]}
-  { echo "-- the group is up (exit $rc); now the pages"; pages; } 2>&1 | tee -a "$LOG"
-  say "group bring-up finished (exit $rc), pages rendered, log $LOG"
+  { echo "-- the group is up (exit $rc); now the pages"; pages
+    echo "-- and what one engine step buys"; spec_yield; } 2>&1 | tee -a "$LOG"
+  say "group bring-up finished (exit $rc), pages rendered, yield measured, log $LOG"
   exit "$rc"
 fi
 
@@ -136,6 +173,8 @@ fi
   [ "$rc" != 0 ] && echo "-- the group is not fully up; STATUS: bash serve/sidecars.sh STATUS  (fix: $LOG)"
   echo "-- the group's turn is done; the pages render against what is now answering"
   pages
+  echo "-- and what one engine step buys, on this launch's configuration"
+  spec_yield
   rmdir "$LOCK" 2>/dev/null
 ) >>"$LOG" 2>&1 &
 waiter=$!

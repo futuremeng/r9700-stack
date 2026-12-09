@@ -1,5 +1,22 @@
 # Changelog
 
+## 阶梯第 0 格落地：**每次验证被接受多少 token**，而且它跟着每次 launch 一起走（2026-12-09）
+
+[reaching-16.md] 的 rung 0 不是「回去算一下」——它需要有人叫它，否则它就是上一次那样：没人量。**`bench/spec_yield.py`**：两次 `/metrics` 快照夹住一个贪心请求，打印**两列**。
+
+**为什么是两列，而不是一列**：vLLM 0.33.0 自己的 docstring（`vllm/v1/spec_decode/metrics.py`）把平均接受长度定义成 `1 + accepted/drafts`，「conventionally including bonus tokens」；而 DFlash2 卡片的 AL 与 LoopMax 的 τ 都是**这个**表。但 `accepted/round`（不含 bonus）是**另一列**，而 `notes/` 里那个 2.21 **当初写下时从没说清是否含 bonus**。所以两列都在，注释里写明「不要拿一列去比另一列的公开数字」——**这个仓库已经犯过一次把两个表当同一个的错**（llama.cpp 的 mean accepted length 对 vLLM 的 accepted tok/step）。
+
+**引擎可以自己说自己的话**：`spec_decode_num_accepted_tokens_per_pos` 的**标签个数就是 `num_speculative_tokens`** → 打出来的块宽是**引擎的报告，不是这个脚本的假设**。而且它是在**所有快照的并集**上算的：一个还没服务过任何东西的引擎不会发出 per-position 计数器，冷启动的 `/metrics` 上读宽度会报 0。
+
+**三个 SKIP，三句不同的话**：端口不答 → 退出 2，给出**能产出它的两条命令**；引擎在答但没有任何 spec 计数器 → 退出 4，**什么都不当 yield 打印**（「空窗口读成 1.0 会看起来像健康测量」），并给出 `MTP=2` / `DFLASH=...` 两条起法；某个 workload 零轮次 → 逐条点名说原因。**`--dry` 打印计划且不碰网络**（测试里断言「服务端看到的请求数没变」），`--out` 写回执，把两列 + 每个对照的出处一起存。
+
+**对照表带着配置和硬件出现**（「一个不带配置的对照是谣言」）：DFlash2 汇总 AL 4.354/4.664 标着 40,960 上下文 / **GB300 TP1** / 2,430 次调用；LoopMax τ 13.04/14.82/21.17 标着**一张 H200**、环式目标、**不是我们的模型家族**；我们自己那格标着「bonus 是否含入从未确定」；以及 `MTP=0` 的 1.0 一行——**没有这一行的 yield 数字不是一个测量。**
+
+**它有人叫**：`serve/lib/after-up.sh` 长出 `spec_yield()`，和 `pages()` 同一个形状——**在两种模式里都跑**、`AFTER_UP_SPECYIELD=0` 点名 by-hand 命令、`SIDECARS=off` 仍然量（没有组不等于没有引擎）、`DRY/METAONLY` 什么都不量、**引擎还在预热不是失败**、判决落在**同一个** `$HOME/logs/sidecars-<label>.log`。`tests/test_sidecars.py` 47 → 51（检查 55-58）。
+
+**文档只命名代码，不重述策略**：`serve/cpu-sidecars.md` 新增一段（为什么是 accepted tokens per verification round 归 [reaching-16.md] 所有，块宽归工具所有，**这一页只拥有「什么时候跑」**），README 的渲染段落指过去。`tests/test_readme.py` 仍然过 60 条路径。
+
+**本机验证**：`tests/test_spec_yield.py` 16 项（算术 / 解析 / 三个 SKIP / 回执 / `--dry` 不发包 / 提示词与 `drafter_selftest.py` 同源 / 计数器名与 0.33 pin 同源 / 对照必须有出处）；`test_sidecars` 全过、`test_render_pages` / `test_quant_ab` / `test_weight_bytes` / `test_percept_api_doc` OK；`test_webui` 441 ok / 10 FAIL + 同一个 UnicodeDecodeError，**与 HEAD 的失败集逐行相同**。真实输出形状：`prose 201 tok 100 rounds width 2.00 accepted/round 1.190 MAL 2.190 per-pos 0.59 0.59`。
 ## 调研「怎么干到 16」：**加宽是错的杠杆，续写才是**（2026-12-09）
 
 接着 [loopmax-drafter.md] 的问题：我们是 2.21 / 步（`MTP=2`），LoopMax 是每次 graph 启动 13-21。**全部有出处**：LoopMax 的 runtime 真代码、vLLM 0.33.0 的 `spec_decode` 目录、DFlash2 检查点的模型卡、我们自己的 `serve/native.sh`、以及本仓已记下的两个测量。没有 GPU、没有 boot。

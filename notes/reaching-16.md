@@ -16,6 +16,14 @@ card, our own `serve/native.sh`, and two measurements this repo already recorded
 
 So per accepted token we pay ~0.41 ms of pure dispatch. That is the number a wider block has to beat.
 
+**Rung 0 is [bench/spec_yield.py](../bench/spec_yield.py)** — two `/metrics` snapshots around one greedy request, and
+it prints **two columns on purpose**: `accepted/round` with no bonus, and `MAL = 1 + accepted/rounds`, which is vLLM
+0.33.0's own definition of mean acceptance length (`spec_decode/metrics.py`) and therefore the meter DFlash2's AL and
+LoopMax's τ are published in. Whether the 2.21 above included the bonus was never established when it was written
+down; the two columns exist so the next measurement cannot repeat that ambiguity. The engine is also allowed to tell
+on itself: the count of `spec_decode_num_accepted_tokens_per_pos` labels *is* `num_speculative_tokens`, so the width
+printed is its report and not this tool's assumption.
+
 ## 1. Widening 8 to 16 is the wrong lever — and someone measured the optimum
 
 [serve/native.sh](../serve/native.sh) line ~803 carries it, from PixelML, about this exact drafter:
@@ -122,7 +130,7 @@ drafts for other Qwen sizes.
 
 | rung | what | gives | cost |
 |---|---|---|---|
-| 0 | compute AL per graph launch from counters the receipt already carries | our baseline in the unit LoopMax publishes | **no boot** |
+| 0 | [bench/spec_yield.py](../bench/spec_yield.py): two `/metrics` snapshots around a greedy request, printing accepted/round **and** MAL | our baseline in the unit DFlash2 and LoopMax publish | **no boot** |
 | 1 | `DFLASH=... DFLASH_N=7`, then `DFLASH_N=5`, `EAGER=1` | our box's AL at width 8; whether PixelML's optimum holds on gfx1201 | two boots, one flag each |
 | 2 | same, `EAGER=0` | whether DFlash2 can run under graphs at all | one boot |
 | 3 | invent a layer-prefix shallow stage; measure prefix verdict against full-depth at equal width | whether extension is affordable | one boot, one new module |

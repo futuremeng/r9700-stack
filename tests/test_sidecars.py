@@ -47,7 +47,7 @@ def sh(script, env=None, timeout=60):
               "PERCEPT_WATCH_PORT", "PERCEPT_PORT", "WATCH_PORT", "WEBUI_PORT", "GATEWAY_PORT", "ENGINE_PORT",
               "SIDECARS", "CORES", "CTX", "LLAMA_SERVER", "LOCAL_ENV", "SIDECARS_WAIT", "MEM_FLOOR", "TASK",
               "PAGES", "AFTER_UP_LABEL", "AFTER_UP_LOG", "AFTER_UP_LOCKDIR", "AFTER_UP_FOREGROUND",
-              "NOSIDECARS", "AFTER_UP_DELAY", "AFTER_UP_PAGES"):
+              "NOSIDECARS", "AFTER_UP_DELAY", "AFTER_UP_PAGES", "AFTER_UP_SPECYIELD"):
         e.pop(k, None)
     if env:
         e.update(env)
@@ -329,6 +329,44 @@ _dry = open(os.path.join(tmp, "au-dry.log"), encoding="utf-8", errors="replace")
     if os.path.exists(os.path.join(tmp, "au-dry.log")) else ""
 ck("(47) a preview renders nothing: nothing came up, so there is nothing to render against",
    rc == 0 and "render" not in _dry and "tests/render-pages.sh" in out, out[:300])
+
+print("serve/lib/after-up.sh -- and what one engine step buys, taken on THIS launch's configuration")
+# A launch is also the only moment an acceptance figure can be attributed to a configuration: bench/spec_yield.py
+# differs /metrics around one greedy request and prints accepted/round AND MAL, because DFlash2's published AL and
+# LoopMax's tau are the latter. Same discipline as the pages: a printed SKIP, never silence, and never a gate.
+_lk4 = os.path.join(tmp, "au-spec-lock")
+rc, out = sh(f'AFTER_UP_LOCKDIR="{_lk4}" AFTER_UP_LOG="{tmp}/au-spec.log" AFTER_UP_DELAY=0 SIDECARS=off '
+             'bash serve/lib/after-up.sh spec', env=FREE)
+_spec = ""
+for _ in range(40):
+    _spec = open(os.path.join(tmp, "au-spec.log"), encoding="utf-8", errors="replace").read() \
+        if os.path.exists(os.path.join(tmp, "au-spec.log")) else ""
+    if "engine step" in _spec or "spec-yield" in _spec:
+        break
+    time.sleep(0.5)
+ck("(55) the launch takes the yield figure too -- the measurement and the render share one receipt",
+   "spec_yield()" in _au and "bench/spec_yield.py" in _au and "engine step" in _spec,
+   f"rc={rc} log={_spec[-300:]}")
+ck("(56) it is a tail again: a dead engine or a missing drafter cannot fail the launch",
+   'case "$rc" in' in _au and "warming up is not a failure" in _au and "SKIP above says which" in _au)
+_lk5 = os.path.join(tmp, "au-spec0-lock")
+rc, out = sh(f'AFTER_UP_LOCKDIR="{_lk5}" AFTER_UP_LOG="{tmp}/au-spec0.log" AFTER_UP_DELAY=0 SIDECARS=off '
+             'AFTER_UP_SPECYIELD=0 bash serve/lib/after-up.sh spec0', env=FREE)
+_s0 = ""
+for _ in range(20):
+    _s0 = open(os.path.join(tmp, "au-spec0.log"), encoding="utf-8", errors="replace").read() \
+        if os.path.exists(os.path.join(tmp, "au-spec0.log")) else ""
+    if "AFTER_UP_SPECYIELD" in _s0 or "spec-yield" in _s0:
+        break
+    time.sleep(0.5)
+ck("(57) AFTER_UP_SPECYIELD=0 prints the skip with the by-hand command instead of going quiet",
+   rc == 0 and "AFTER_UP_SPECYIELD=0" in (_s0 + out) and "bench/spec_yield.py" in (_s0 + out),
+   f"rc={rc} log={_s0[-200:]}")
+_lk6 = os.path.join(tmp, "au-spec-dry-lock")
+rc, out = sh(f'AFTER_UP_LOCKDIR="{_lk6}" AFTER_UP_LOG="{tmp}/au-spec-dry.log" DRY=1 '
+             'bash serve/lib/after-up.sh specd', env=FREE)
+ck("(58) a preview measures nothing, and says what would have produced the number",
+   rc == 0 and "engine step" not in _dry and "spec_yield.py" in out, out[:400])
 
 print("serve/lib/sidecar-count.awk -- what STATUS's own rows mean, in one place")
 # bench/quant_ab.sh writes the sidecar state into its receipt: a tok/s number needs a witness for what shared the

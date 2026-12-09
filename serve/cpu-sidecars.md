@@ -94,9 +94,18 @@ people to skip the monitor. `AFTER_UP_PAGES=0` declines it, naming the by-hand c
 because nothing came up; `SIDECARS=off` still renders, because no group is not no engine. The verdict lands in
 `$HOME/logs/sidecars-<label>.log` beside the group's own bring-up, so one `tail` answers both questions.
 
+**The same hook takes the drafter's yield figure, into the same file.** A launch is also the only moment an
+acceptance number can be attributed to a configuration -- and `bench/spec_yield.py` is what takes it, two `/metrics`
+snapshots around one greedy request, printing `accepted/round` and `MAL` because DFlash2's published AL and LoopMax's
+tau are the latter and equating the two meters has already cost this repo once. [notes/reaching-16.md](../notes/
+reaching-16.md) owns why the unit is accepted tokens per verification round rather than tok/s, and the tool owns what
+the engine says about its own block width; this page owns only *when* it runs. `AFTER_UP_SPECYIELD=0` declines it,
+naming the by-hand command; a preview measures nothing; `SIDECARS=off` still measures, because no group is not no
+engine; and a launch whose engine is still warming up prints that it did not answer rather than failing.
+
 `tests/test_sidecars.py` holds this table: checks 26–33 pin the hook into all four entry points and the lock,
-41–47 pin the render tail, its knob, and the three skips that are printed instead of silent, and 34–36 pin the
-counter's arithmetic and the snapshot's place in the receipt.
+41–47 pin the render tail, its knob, and the three skips that are printed instead of silent, 55–58 pin the yield
+tail the same way, and 34–36 pin the counter's arithmetic and the snapshot's place in the receipt.
 
 ## Guards
 
