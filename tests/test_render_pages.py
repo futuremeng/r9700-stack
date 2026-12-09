@@ -105,8 +105,15 @@ class ItDegradesInsteadOfFailing(unittest.TestCase):
         # HOME moved to an empty dir: the saved-fixture default ($HOME/logs/...) is gone with it, and so is
         # anywhere for --synth to write. What remains is the live door, if this box has one.
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        if "SKIP" in r.stdout:
-            self.assertIn("tools/monitor-fixture.py", r.stdout)   # the skip names how to make a fixture
+        # Three SKIPs exist and they are not the same SKIP: no node, nothing to render against, and a fixture
+        # for the wrong page. Matching the bare word conflated the first two on 2026-12-07 -- node lives under
+        # ~/.nvm on this laptop, so a stripped PATH takes the node branch and this assertion demanded a line
+        # that branch never prints. A skip has to be identifiable by its own words, which is the whole rule
+        # tests/render-pages.sh states about itself.
+        if "nothing to render against" in r.stdout:
+            self.assertIn("tools/monitor-fixture.py", r.stdout)   # it names how to make a fixture
+        elif "no node on this box" in r.stdout:
+            self.assertRegex(r.stdout, r"nodejs|install node|node 18")   # it names how to get one
         else:
             self.assertIn("rendering against:", r.stdout)         # or it rendered the live door, cleanly
 
