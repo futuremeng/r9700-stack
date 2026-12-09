@@ -1,5 +1,39 @@
 # Changelog
 
+## 调研「怎么干到 16」：**加宽是错的杠杆，续写才是**（2026-12-09）
+
+接着 [loopmax-drafter.md] 的问题：我们是 2.21 / 步（`MTP=2`），LoopMax 是每次 graph 启动 13-21。**全部有出处**：LoopMax 的 runtime 真代码、vLLM 0.33.0 的 `spec_decode` 目录、DFlash2 检查点的模型卡、我们自己的 `serve/native.sh`、以及本仓已记下的两个测量。没有 GPU、没有 boot。
+
+**§0 我们在哪（有回执）**：2.21 被接受 / 步 · 派发下限 0.90 ms @ ~400 节点（2.1-2.4 µs/节点，50-800 稳定）· eager 对照 66 ms/步 / 1,990 launches → **每被接受 token 付掉约 0.41 ms 纯派发**，这就是加宽要赢的数。
+
+**§1 把 8 加宽到 16 是错的杠杆——而且有人量过最优点**（就在 `serve/native.sh` 第 ~803 行，来自 PixelML，说的是**这个** drafter）：**「N=5 最快，尽管 N=7 每步接受更多。」** 块的边际 token 要花更宽的 drafter 一趟 + 更宽的验证一趟 → **16 宽已经过了这个 drafter 家族被证明存在的最优点**。
+
+**§2 8 宽那一格：能下载、是给我们这个模型的、而且已经接好但从没 boot**
+
+`RadixArk/Qwen4-35B-A3B-Dflash2`（208★ · 69.5k 下载 · Apache-2.0 · 12-07 修改 · 单个 BF16 safetensors）：`DFlash2DraftModel` 5 层因果 GQA / 395,158,784 参数 / hidden 2048 / 16 query 头 / 2 KV 头 / 滑窗 2048 / 草稿 KV 5,120 B/token · **验证宽 8 = 锚 + 7 提案** · selector rank 256 top-k 16 · aux 层 `[19,23,27,31,35]` · 需要目标提供 embedding / head / tokenizer / 模板。
+
+它的发布接受长度（40,960 上下文 · **GB300 TP1** · NVFP4 目标 · `--speculative-use-block-verification` · 并发 64 · SpecForge `9d585d67`）：GSM8K 5.535/5.800 · MATH-500 5.017/5.385 · AIME 3.982/4.329 · HumanEval 4.519/4.933 · MBPP 4.521/4.817 · MT-Bench 2.785/3.008 · **汇总 4.354 / 4.664**（2,430 次调用）。**汇总 4.35-4.66 对我们的 2.21。**
+
+而这一格已经在仓里：`DFLASH=$HOME/models/Qwen4-35B-A3B-Dflash2 DFLASH_N=7 bash serve/native.sh`（快的那格是 `=5`），两条它自己写下的注意事项：`TRITON_ATTN` 是**强制**的（默认后端死在 KV 布局协商：QSA 声明 `BLNHC/BLHNC`、ROCM_ATTN 声明 `LHBNC/LBHNC`），以及**第一趟必须 `EAGER=1`**（aux capture 在编译区里往 Python dict 追加）。原话：「Nothing here has been BOOTED yet -- the first boot is G22 S2.」→ **第一格是一个下载加一根旋钮，不是一个项目。**
+
+**§3 16 来自续写而不是宽度——这才是 LoopMax 的真机制**（`rounds.py` 真代码）：`BLOCK_WIDTH=16` 行 / lane / 块 · 一趟 = **front** 图（drafter + 浅层 + 每块判决），**最多 `depth-1` 次 extend**（≥ 半数 lane 拿到 ≥ `MIN_MATCH` 个匹配草稿就继续给块），然后 **finish**（一次全深度过所有块）· `LOOPMAX_BLOCKS` 默认 **2**、`MAX_DEPTH=4` → **每轮 16-64 个 token**，`=1` 关掉分层验证 · 按 lane 数（1/2/4/8/12/16）和 prompt slab 尺寸分别捕获图。**我们的 2.21 是「每步一块」的构造；LoopMax 的 13-21 是「每轮几块」。**
+
+**§4 唯一要我们自己发明的东西**（`target.py` 原话）：`raise ValueError("LoopMax requires a looped target with a shallow verification depth")` —— 环式模型上「浅」是免费的（同一叠层少跑几轮），**Qwen4-35B-A3B 没有这个概念**（40 层 = 10 `full_attention` + 30 GDN 间隔 4，无反复叠层）→ 它的浅层得**发明成一个层前缀趟**，而且要和三件我们已经打过的仗共存：QSA 的布局对（就是上面强制 `TRITON_ATTN` 的原因）、drafter 训练所依赖的 HyperConnection aux capture、以及 KV 池定尺寸之后才捕获图（而这台机器的瓶颈就是节点数）。**唯一的未知：前缀趟能不能保住足够的判决——一次 boot 能回答。**
+
+**§5 两条让移植比我们昨天估计的更便宜的发现**：(a) **LoopMax 的 runtime 是 Python + Triton**——整个仓库只有一个 `.cu`，而判决逻辑本身是 10 行 Triton；我们的插件已经在发 Triton speculator。(b) **vLLM 0.33.0 三个钩子都已经在**：`num_speculative_tokens` **决定块宽**（`draft_token_ids.view(-1, self.num_speculative_tokens)`）· **`parallel_drafting`**（「Parallel drafting (e.g. DFlash) samples num_speculative_tokens rows」一趟出 N 行）· **`custom_class_proposer.py`**（`speculative_config.model = "module.MyProposer"`，实例化后直接交给 runner，只要一个 `propose()`）。同目录已经发着 `dflash.py` / `eagle.py` / `gemma4.py` / `step3p5.py` / `fly.py` / `ngram_proposer*`。**所以 16 个提案在 vLLM 里是不需要动引擎就能表达的——墙在 drafter 和 verifier，不在接口。** 真要训练更宽的 drafter，SpecForge（DFlash2 卡片自己引的那个 harness）支持 DFlash / DMTP / P-EAGLE / DSpine 且有公开配置。
+
+**§6 阶梯（最便宜的一格在前）**
+
+| 格 | 做什么 | 得到什么 | 花多少 |
+|---|---|---|---|
+| 0 | 用回执已有计数器算 AL / graph 启动 | 我们自己在这个单位上的基线 | **不 boot** |
+| 1 | `DFLASH_N=7` 然后 `=5`，`EAGER=1` | 我们机器上宽 8 的 AL；PixelML 的最优点在 gfx1201 上成不成立 | 两次 boot，各一根旋钮 |
+| 2 | 同样但 `EAGER=0` | DFlash2 到底能不能在 graph 下跑 | 一次 boot |
+| 3 | 发明层前缀浅层；等宽下比前缀判决与全深度 | 续写到底划不划得来 | 一次 boot + 一个新模块 |
+| 4 | 每轮串 2-4 块（`LOOPMAX_BLOCKS` 语义） | **每轮 16-64 个 token** | `rounds.py` 的移植 |
+| 5 | 训练 16 宽的 drafter | 唯一需要训练的路 | 一个 SpecForge 窗口 |
+
+**预期管理（别夸大）**：动单流（节点受限、13.3% 带宽）最多，中等并发次之——而对 4×256k 那格 3.2 tok/s **一点用都没有**，那格是 prefill 串行化，根本不是派发（[quant-ab-window.md] §4）。
 ## 评估 `haiquanlu/LoopMax`：**不是能落地的东西，但给了我们一个没量过的单位**（2026-12-09）
 
 `LoopMax: Aggressive Speculative Decoding for Looped Transformers`（arXiv 2612.11533，2026-12-07，NUS，Apache-2.0，43★，12-04 建仓 / 12-08 最后推送——**四天新且仍在动**）。82 个文件，70 个在 `loopmax/` 下。从仓库树、两份 README、arXiv 记录与 `pyproject.toml` 读出来，**没有 clone、没有 GPU、没有训练**：这是一次阅读，每句话都标了来源。

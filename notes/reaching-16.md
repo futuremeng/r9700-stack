@@ -1,0 +1,134 @@
+# Reaching 16: width is the wrong lever, extension is the right one
+
+Question put 2026-12-09 after [loopmax-drafter.md](loopmax-drafter.md): our ceiling is 2.21 accepted tokens per engine
+step at `MTP=2`, LoopMax reports 13-21 per graph launch — **how do we get to 16?**
+
+Everything below is sourced: LoopMax's own runtime, vLLM 0.33.0's `spec_decode` directory, the DFlash2 drafter's model
+card, our own `serve/native.sh`, and two measurements this repo already recorded. No GPU, no boot.
+
+## 0. Where we are, with receipts
+
+| | accepted per step | source |
+|---|---|---|
+| production, `MTP=2` (2 drafts + bonus) | **2.21** | engine counters on this box |
+| per-launch dispatch floor | 0.90 ms at ~400 nodes; 2.1-2.4 us/node stable 50-800 | [g15-findings.md](g15-findings.md) |
+| eager control | 66 ms/step, 1,990 launches/step with the sampler | [decode-nodes.md](decode-nodes.md) |
+
+So per accepted token we pay ~0.41 ms of pure dispatch. That is the number a wider block has to beat.
+
+## 1. Widening 8 to 16 is the wrong lever — and someone measured the optimum
+
+[serve/native.sh](../serve/native.sh) line ~803 carries it, from PixelML, about this exact drafter:
+
+> `DFLASH_N` is the pack's block minus one: it ships block_size 8 = 1 anchor + 7 proposals. PixelML's own measurement
+> is that **N=5 is the fastest even though N=7 accepts more per step**, so the default follows the pack and the cheaper
+> arm is one flag away: `DFLASH_N=5`.
+
+**Acceptance keeps rising past the point where tokens/s do.** A block's marginal token costs a wider drafter forward
+and a wider verification forward, so a 16-wide block is past the optimum this drafter family has already been shown to
+have. Going to 16 by widening the block is spending the currency we are short of.
+
+## 2. The 8-wide rung exists, is downloadable for our model, and is wired here but never booted
+
+`RadixArk/Qwen4-35B-A3B-Dflash2` — 208 likes, 69.5k downloads, Apache-2.0, modified 2026-12-07, one BF16 safetensors:
+
+* `DFlash2DraftModel`, 5 causal GQA layers, 395,158,784 params over 81 BF16 tensors
+* hidden 2,048, 16 query heads / 2 KV heads, sliding window 2,048, draft KV 5,120 B/token at BF16
+* **verification width 8 = anchor + 7 proposals**; selector rank 256, top-k 16; aux target layers `[19, 23, 27, 31, 35]`
+* needs the target for embedding, head, tokenizer, chat template
+
+Its published acceptance length (`AL` = output tokens / verification steps), 40,960-token serving context, **TP1 on a
+GB300**, NVFP4 target, `--speculative-use-block-verification`, concurrency 64, SpecForge `9d585d67`:
+
+| dataset | calls | AL @ T=1.0 | AL greedy |
+|---|---:|---:|---:|
+| GSM8K | 1,319 | 5.535 | 5.800 |
+| MATH-500 | 500 | 5.017 | 5.385 |
+| AIME 2026 | 30 | 3.982 | 4.329 |
+| HumanEval | 164 | 4.519 | 4.933 |
+| MBPP | 257 | 4.521 | 4.817 |
+| MT-Bench | 160 turns | 2.785 | 3.008 |
+| **pooled** | 2,430 | **4.354** | **4.664** |
+
+**Pooled AL 4.35-4.66 against our 2.21.** And the arm is already here — [serve/native.sh](../serve/native.sh):
+
+```bash
+DFLASH=$HOME/models/Qwen4-35B-A3B-Dflash2 DFLASH_N=7 bash serve/native.sh   # 5 for PixelML's fast arm
+```
+
+with two caveats the file states from its own history: `TRITON_ATTN` is forced because the default backend dies at KV
+layout negotiation (target QSA declares `BLNHC/BLHNC`, ROCM_ATTN declares `LHBNC/LBHNC`), and **the first arm must be
+`EAGER=1`** because the aux capture appends to a Python dict inside the compiled region. The comment says plainly:
+*"Nothing here has been BOOTED yet -- the first boot is G22 S2."*
+
+**So rung one is a download and one flag, not a project.**
+
+## 3. 16 comes from extension, not width — and that is LoopMax's actual mechanism
+
+From `loopmax/sglang/runtime/rounds.py`, the real code, not the abstract:
+
+* `BLOCK_WIDTH = 16` rows per lane per block; `MIN_MATCH` = half the block
+* a round = **front** graph (drafter + shallow stage + verdict for every block), then **up to `depth - 1` extend**
+  steps while at least half the lanes have `MIN_MATCH` or more matched drafts, then **finish** (one full-depth stage
+  over every block)
+* `LOOPMAX_BLOCKS` defaults to **2**, `MAX_DEPTH = 4` — so 16-64 tokens per round, and `=1` turns hierarchical
+  verification off entirely
+* captured per lane count (`LANES = (1, 2, 4, 8, 12, 16)`) and per prompt-slab size; "the host reads one integer
+  between two graphs: how many lanes are at the gate"
+
+**This is the shape that reaches 16 without a 16-wide drafter: 8-16 proposals per block, chained two to four times,
+with a cheap verification between and one full-depth pass at the end.** Our 2.21 is one block per step by
+construction; LoopMax's 13-21 is several blocks per *round*.
+
+## 4. The one thing we would have to invent
+
+`loopmax/sglang/runtime/target.py`, verbatim:
+
+```python
+if not hasattr(self.model, "run_stage") or not self.model.shallow_steps:
+    raise ValueError("LoopMax requires a looped target with a shallow verification depth")
+```
+
+On a looped model "shallow" is free: fewer loops of the same stack. **Qwen4-35B-A3B has no such notion** — 40 layers,
+10 `full_attention` + 30 GDN at interval 4, no repeated stack. Its shallow stage would have to be **invented as a
+layer-prefix pass**, and it has to coexist with three things this repo has already fought:
+
+1. the QSA attention layout pair (`BLNHC`/`BLHNC`) — the reason `TRITON_ATTN` is forced above
+2. the HyperConnection aux capture at the layer entry, which the DFlash2 drafter is trained against (`[19, 23, 27, 31, 35]`)
+3. graph capture after KV-pool sizing, on a box where node count is the bound
+
+**Unknown, and the only real question**: does a prefix pass keep enough of the full-depth verdict to be a usable
+checker? One boot answers it.
+
+## 5. The kernels and the engine are not the wall
+
+Two findings that make this cheaper than [loopmax-drafter.md](loopmax-drafter.md) assumed:
+
+* **LoopMax's runtime is Python + Triton.** One `.cu` file in the whole repo (`solo_window.cu`), and the gate logic
+  itself is a 10-line Triton kernel. `pyproject.toml` pins `triton>=3.7,<4`. Our plugin already ships Triton speculators.
+* **vLLM 0.33.0 already has all three hooks** in `vllm/v1/spec_decode/`:
+  1. `num_speculative_tokens` **sizes the block** — the base proposer ends in `draft_token_ids.view(-1, self.num_speculative_tokens)`
+  2. **`parallel_drafting`** — "Parallel drafting (e.g. DFlash) samples num_speculative_tokens rows" in one drafter forward
+  3. **`custom_class_proposer.py`** — `speculative_config.model = "module.MyProposer"`, instantiated and returned to the
+     runner directly, needing only a `propose()` method
+  Same directory ships `dflash.py`, `eagle.py`, `gemma4.py`, `step3p5.py`, `fly.py`, `ngram_proposer*.py`.
+
+**So a 16-token proposal is expressible in vLLM without engine surgery** — the wall is the drafter and the verifier, not
+the interface. And if a wider drafter ever has to be trained, [SpecForge](https://github.com/sgl-project/SpecForge) —
+the harness DFlash2's own card cites — supports DFlash, DMTP, P-EAGLE, DSpine with public configs, and has released
+drafts for other Qwen sizes.
+
+## 6. The ladder, cheapest rung first
+
+| rung | what | gives | cost |
+|---|---|---|---|
+| 0 | compute AL per graph launch from counters the receipt already carries | our baseline in the unit LoopMax publishes | **no boot** |
+| 1 | `DFLASH=... DFLASH_N=7`, then `DFLASH_N=5`, `EAGER=1` | our box's AL at width 8; whether PixelML's optimum holds on gfx1201 | two boots, one flag each |
+| 2 | same, `EAGER=0` | whether DFlash2 can run under graphs at all | one boot |
+| 3 | invent a layer-prefix shallow stage; measure prefix verdict against full-depth at equal width | whether extension is affordable | one boot, one new module |
+| 4 | chain 2-4 blocks per round (`LOOPMAX_BLOCKS` semantics) | **16-64 tokens per round** | port of `rounds.py` |
+| 5 | a 16-wide drafter, trained | the only route that needs training | a SpecForge window |
+
+**Expectations, so this is not oversold**: it moves single-stream (node-bound, 13.3% of bandwidth) the most and
+mid-concurrency less — and it does **nothing** for the 4x256k cell at 3.2 tok/s, which is prefill serialisation and not
+dispatch at all ([quant-ab-window.md](quant-ab-window.md) §4).
