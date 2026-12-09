@@ -1,5 +1,26 @@
 # Changelog
 
+## 阶梯第 1 格的窗口：**`bench/spec_ab.sh`** —— 三臂、拒绝式预检、差值自己打印（2026-12-09）
+
+[reaching-16.md] 的 rung 1 是「一个下载加一根旋钮」，但旋钮背后是一个窗口。它现在与 `quant_ab.sh` 同形：**能在没有 GPU 的情况下检查的都先检查，能以后比较的都带环境落盘。**
+
+**三臂**：`mtp2`（生产基线，唯一不是「boot 新东西」的臂）· `dflash7`（DFlash2 自己的块：锚 + 7 提案 = 8 行，**这台机器上从没 boot 过**）· `dflash5`（同一份包窄一个提案，因为 **PixelML 量过 N=5 最快而 N=7 接受更多**，`serve/native.sh` ~803——**如果这在我们机器上也成立，成立的理由就是「验证比多出来的 token 更贵」，而那正是反对加宽到 16 的整条论证**）。臂的身份**从环境读出**，不从谁敲的 label 读。
+
+**boot 之前的拒绝，每条都带修法**：包里没有 `config.json` 或没有 `model.safetensors`（并给出该拉哪个仓库）· 两个 drafter 同时存在 · **第一趟开图的 dflash 臂**（aux capture 往编译区里的 Python dict 追加，dynamo 可能 graph-break）——它不只拒绝，还说**哪一趟才是图的臂**：「graphs 那趟是**第二**趟，第一趟没过之前它的结果没有意义」。
+
+**不猜的部分**：包的 `config.json` 里**自己的块宽**被读出来，并对照 `DFLASH_N`；包若用别的名字声明块宽，就打印「没找到宽度键，`DFLASH_N` 跟随 native.sh 的默认」——**这是 note 不是 failure**。故意收窄的宽度（N=5）打印「legitimate arm (PixelML's N=5), not a mistake」。
+
+**差值自己打印**（`COMPARE=`，与 `longwave.py --compare` 同一条规则）：`MAL 2.190 -> 4.660 (+2.470, +112.8%)`，两列并排、**两次的宽度都标出来**；若引擎报告的宽度不同，它说**「这是两个不同的 drafter，不是同一台机器的 before/after」**。零轮次的一边是**点名的 SKIP**：「a zero is not a 1.0」。结尾固定两行：「**compare MAL against MAL**；某个臂若在别处被引成 tok/s，那是另一个工具的数字，需要自己的回执——这个文件不带吞吐。」
+
+**`PREONLY=1`** 回答「这一臂能不能 boot」而不花掉 boot。**`DRY=1`** 把整个脚本连它要写的 `index.json` 一起演练，然后删掉 tempfile——**DRY 的意思是「这台机器上什么都不写」，不是「哪里都不写」**。
+
+**回执带出身**：`arm_env` / `git` / `plugin_version` / `drafter` / `draft_tokens_per_step` / 侧车见证（走**共享的** `serve/lib/sidecar-count.awk`，所以回执与 `STATUS` 不能对「up」有第二种解释）。
+
+**DRY 演练当场抓到两个真缺陷**：(1) `drafter   (width: 2)` —— `DFLASH` 为空时打印成空白，现在写 `<none: the native MTP head>`；(2) **label 与环境不符**（`dflash7` 而 `DFLASH` 未设）会产出一张**贴了没跑过的 drafter 的标签**的回执 → 现在是回执旁边的 NOTE。附带一条 bash 陷阱写进注释：**`${var:-<...the target's...>}` 里的 `'` 会开启一个属于展开本身的引号段**，解析器接着找到文件末尾——所以那句话里没有所有格。
+
+**窗口落在笔记里**（第 7 节），不在对话里：拉包、两趟命令、`tail -40 ~/logs/sidecars-launch.log`。`tests/test_spec_ab.py` 17 项：三臂身份、label 不符、缺包、两 drafter、首趟图、无宽度键、故意收窄、**把 heredoc 里的比较程序原文抽出来跑**（真实配对 → `+112.8%` 与「two different drafters」；零轮次 → 点名 SKIP 且**不出现 `+nan`**）、回执字段、它调用的工具存在、路径存在、以及**笔记里有这套 runbook**。
+
+**本机**：`test_spec_ab` 17 OK · `test_spec_yield` 16 OK · `test_sidecars` 全过 · `test_render_pages` / `test_quant_ab` / `test_readme`（60 路径）/ `test_weight_bytes` OK。
 ## 阶梯第 0 格落地：**每次验证被接受多少 token**，而且它跟着每次 launch 一起走（2026-12-09）
 
 [reaching-16.md] 的 rung 0 不是「回去算一下」——它需要有人叫它，否则它就是上一次那样：没人量。**`bench/spec_yield.py`**：两次 `/metrics` 快照夹住一个贪心请求，打印**两列**。

@@ -1,0 +1,17 @@
+{
+  "label": "dflash7",
+  "arm": "dflash",
+  "ts": "20261209-183412",
+  "base": "http://127.0.0.1:8180",
+  "model_dir": "/Users/futuremeng/models/Qwen4-35B-A3B-FP8-MXFP4",
+  "drafter": "/var/folders/7m/8b1k_v9j7rvdx36wtp4smqth0000gn/T/tmp99gfc8bw",
+  "draft_tokens_per_step": 7,
+  "arm_env": "MTP=<unset, native.sh default 2> DFLASH=/var/folders/7m/8b1k_v9j7rvdx36wtp4smqth0000gn/T/tmp99gfc8bw DFLASH_N=7 EAGER=1 SPEC_EXTRA=<unset> CTX=<unset> NSEQ=<unset>",
+  "plugin_version": "0.4.5",
+  "git": "ce2a0ac",
+  "sidecars": {"status_file": "sidecars-status.txt", "requested": "auto",
+                "residents": 0, "names": ""},
+  "files": [
+    {"name": "index.json", "bytes": 641}
+  ]
+}

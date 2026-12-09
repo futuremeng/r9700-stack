@@ -69,7 +69,10 @@ layout negotiation (target QSA declares `BLNHC/BLHNC`, ROCM_ATTN declares `LHBNC
 `EAGER=1`** because the aux capture appends to a Python dict inside the compiled region. The comment says plainly:
 *"Nothing here has been BOOTED yet -- the first boot is G22 S2."*
 
-**So rung one is a download and one flag, not a project.**
+**So rung one is a download and one flag, not a project** — and the window around it is
+[bench/spec_ab.sh](../bench/spec_ab.sh), which refuses a missing pack, two drafters at once, and a first arm run
+with graphs on before any of it costs a boot, then prints `MAL 2.19 -> 4.66` against a saved baseline receipt instead
+of leaving two terminals to copy a delta by hand.
 
 ## 3. 16 comes from extension, not width — and that is LoopMax's actual mechanism
 
@@ -131,7 +134,7 @@ drafts for other Qwen sizes.
 | rung | what | gives | cost |
 |---|---|---|---|
 | 0 | [bench/spec_yield.py](../bench/spec_yield.py): two `/metrics` snapshots around a greedy request, printing accepted/round **and** MAL | our baseline in the unit DFlash2 and LoopMax publish | **no boot** |
-| 1 | `DFLASH=... DFLASH_N=7`, then `DFLASH_N=5`, `EAGER=1` | our box's AL at width 8; whether PixelML's optimum holds on gfx1201 | two boots, one flag each |
+| 1 | [bench/spec_ab.sh](../bench/spec_ab.sh) `dflash7` then `dflash5`, both `EAGER=1` | our box's AL at width 8; whether PixelML's optimum holds on gfx1201 | two boots, one flag each |
 | 2 | same, `EAGER=0` | whether DFlash2 can run under graphs at all | one boot |
 | 3 | invent a layer-prefix shallow stage; measure prefix verdict against full-depth at equal width | whether extension is affordable | one boot, one new module |
 | 4 | chain 2-4 blocks per round (`LOOPMAX_BLOCKS` semantics) | **16-64 tokens per round** | port of `rounds.py` |
@@ -140,3 +143,40 @@ drafts for other Qwen sizes.
 **Expectations, so this is not oversold**: it moves single-stream (node-bound, 13.3% of bandwidth) the most and
 mid-concurrency less — and it does **nothing** for the 4x256k cell at 3.2 tok/s, which is prefill serialisation and not
 dispatch at all ([quant-ab-window.md](quant-ab-window.md) §4).
+
+## 7. The rung-1 window, and what it prints
+
+[bench/spec_ab.sh](../bench/spec_ab.sh) is the window; it is shaped like [quant_ab.sh](../bench/quant_ab.sh) for the
+reason quant_ab is: everything checkable without a GPU is checked first, and everything comparable later is written to
+disk with the arm's own environment beside it.
+
+```bash
+cd ~/r9700-stack && git pull
+# 1  is the pack there?  (the only prerequisite a boot cannot tell you about for free)
+ls ~/models/Qwen4-35B-A3B-Dflash2/config.json      # or: DRY=1 bash bench/spec_ab.sh dflash7  -> pre-flight
+
+# 2  arm 1: DFlash2's own block, graphs OFF because the aux capture graph-breaks
+DFLASH=$HOME/models/Qwen4-35B-A3B-Dflash2 DFLASH_N=7 EAGER=1 \
+  bash bench/spec_ab.sh dflash7 LAUNCH=1 COMPARE=<mtp2 receipt index.json>
+
+# 3  arm 2: one proposal narrower, because PixelML measured N=5 as the faster arm
+DFLASH=$HOME/models/Qwen4-35B-A3B-Dflash2 DFLASH_N=5 EAGER=1 \
+  bash bench/spec_ab.sh dflash5 LAUNCH=1 COMPARE=<dflash7 receipt index.json>
+
+# 4  what else was running, both pages, and this arm's yield -- one file
+tail -40 ~/logs/sidecars-launch.log
+```
+
+What it refuses before spending a boot, and each refusal names its fix: a pack with no `config.json` or no
+`model.safetensors` (with the repository name to fetch), two drafters at once, and a first arm under graphs. What it
+prints instead of guessing: the pack's own block width read out of its `config.json`, or — when the pack names its
+block some other way — that no width key was found and `DFLASH_N` is following native.sh's default, which is a note
+and not a failure. And a label the environment does not back (`dflash7` with `DFLASH` unset) is a NOTE beside the
+receipt rather than a receipt labelled with a drafter it did not run.
+
+`COMPARE=` prints the delta instead of leaving two terminals to copy it: `MAL 2.19 -> 4.66 (+112.8%)` with the width on
+both sides, and when the engine reports different widths it says **these are two different drafters, not the same box
+before and after a change**. A side that counted no round is a named SKIP, because a zero is not a 1.0.
+
+`PREONLY=1` answers "will this arm boot?" without the boot. `DRY=1` rehearses the whole script including the
+`index.json` it would write, then removes the tempfile — DRY means nothing on this box, not nothing anywhere.
