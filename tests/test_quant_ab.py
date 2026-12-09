@@ -200,5 +200,61 @@ class TheDrafterIsASingleHead(unittest.TestCase):
         self.assertIn("not a measurement", low)
 
 
+class TheDenseArmOwesTheCell(unittest.TestCase):
+    """notes/quant-ab-window.md §4b: base has the 4x256k receipt, dense does not, and the gap is one command."""
+
+    def setUp(self):
+        self.doc = read("notes", "quant-ab-window.md")
+        self.lw = read("bench", "longwave.py")
+        self.ab = read("bench", "quant_ab.sh")
+        i = self.doc.index("### 4b.")
+        self.sec = self.doc[i:i + self.doc.index("**Number 2 is still missing.**", i)]
+
+    def test_the_command_names_every_knob_it_sets(self):
+        for knob in ("R9K_DENSE_MXFP4", "LW_COMPARE"):
+            self.assertIn(knob, self.sec)
+            self.assertIn(knob, self.ab, f"{knob} is run with but no script reads it")
+        self.assertIn("quant_ab.sh dense LONGWAVE=1", self.sec)
+
+    def test_the_receipt_it_compares_against_is_the_one_it_names(self):
+        """A --compare path nobody produced is a flag that exits nonzero 10 minutes into a window."""
+        self.assertIn("longwave-base-20261208/longwave-256k.json", self.sec)
+        self.assertIn("longwave-base-20261208", self.doc, "the base receipt is cited in §4 as well")
+
+    def test_the_compare_flag_exists_and_is_wired_from_the_arm(self):
+        self.assertIn("--compare", self.lw)
+        self.assertIn("LW_COMPARE", self.ab)
+        self.assertRegex(self.ab, r"longwave\.py.*LW_COMPARE|LW_COMPARE.*--compare",
+                         "the arm's longwave call must pass it through")
+
+    def test_it_refuses_to_compare_two_regimes_quietly(self):
+        """e44ceec was 334k of words in a 262k window; a delta across a window change is not an arm difference."""
+        # "different regimes" is a SENTENCE, not a token: the warning is an f-string split across two lines, so the
+        # contiguous phrase never appears in the source. Assert what the script must contain to print it.
+        for needle in ("window differs", "max_tokens differs", "regimes, not a before and after"):
+            self.assertIn(needle, self.lw, f"longwave.py will not say: {needle}")
+
+    def test_it_names_a_receipt_whose_waves_lost_workers(self):
+        """A 4-worker wave that ran 3 has an aggregate for a box that was never there."""
+        self.assertIn("failed request", self.lw)
+
+    def test_a_missing_wave_pair_falls_back_instead_of_going_silent(self):
+        """Two runs need not take the same number of waves; the fallback has to say it did fall back."""
+        self.assertIn("latest", self.lw)
+        self.assertIn("wave_label", self.lw)
+        self.assertIn("one arm lost this wave", self.lw)
+
+    def test_the_runbook_prices_the_step(self):
+        self.assertIn("dense + LONGWAVE=1", self.doc)
+        # [^|] would be wrong here: the cost sits in the NEXT column of the row it prices.
+        self.assertRegex(self.doc, r"dense \+ LONGWAVE=1.{0,60}\+10 min",
+                         "no cost row for the step it schedules")
+
+    def test_it_states_what_settles_the_question(self):
+        """A measurement with no verdict attached is a number waiting to be re-litigated."""
+        self.assertIn("max-num-batched-tokens", self.sec)
+        self.assertIn("memory", self.sec, "the two ways the cell can come out must both be named")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

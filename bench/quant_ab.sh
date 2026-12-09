@@ -9,6 +9,7 @@
 #          LAUNCH=1 ...                               # bring the serve up yourself (relaunch.sh), else it must be up
 #          QUALITY=1 ...                              # add MODE=answers to the greedy pass
 #          COMPARE=bench/results/<other>/wb-c1.json   # diff weight_bytes against the other arm
+#          LW_COMPARE=bench/results/<other>/longwave.json  # same, for the long-wave cell (dense owes base's)
 #          GSM8K=1 LONGWAVE=1 ARMS=base,dense          # the opt-in extras, and a pre-flight arm list override
 #
 # What it runs, and why each one:
@@ -44,6 +45,9 @@ WAVES=${WAVES:-1}
 DRY=${DRY:-0}; LAUNCH=${LAUNCH:-0}; QUALITY=${QUALITY:-0}; GSM8K=${GSM8K:-0}; LONGWAVE=${LONGWAVE:-0}
 GSM8K_LOCAL=${GSM8K_LOCAL:-$HOME/cache/gsm8k-test.jsonl}
 LW_PRESETS=${LW_PRESETS:-8x131072,4x262144}
+# The dense arm's long-wave receipt owes a diff against the base arm's, printed rather than transcribed: two
+# terminals' worth of numbers copied into a note is a delta nobody can re-derive. Same presets, same MAXOUT.
+LW_COMPARE=${LW_COMPARE:-}
 TS=$(date +%Y%m%d-%H%M%S)
 OUT=${OUT:-$HERE/results/quant-ab-$LABEL-$TS}
 PROF_DIR=${PROF_DIR:-/tmp/quant_ab_prof}
@@ -188,7 +192,8 @@ run weight_bytes-c16 env WB_OUT="$OUT/wb-c16.json" "$PY" bench/weight_bytes.py "
 if [ "$LONGWAVE" = "1" ]; then
   # the first wave is a warm-up unless LW_W1=1, so this costs one extra wave of wall time and is worth it
   run longwave env LW_OUT="$OUT/longwave.json" "$PY" bench/longwave.py "$BASE" \
-    "$LW_PRESETS" "${LW_MAXOUT:-256}" "${LW_WAVES:-3}"
+    "$LW_PRESETS" "${LW_MAXOUT:-256}" "${LW_WAVES:-3}" \
+    ${LW_COMPARE:+--compare "$LW_COMPARE"}
 fi
 
 # ------------------------------------------------------------------------------------------------ receipt

@@ -1,5 +1,32 @@
 # Changelog
 
+## dense 那臂欠的那格：`longwave.py --compare` 把差值**打印**在测量旁边，`LW_COMPARE` 一条命令走完（2026-12-09）
+
+base 的 4×256K 全窗格已经有了（**3.2 tok/s 聚合**，TTFT 28/55/82/109 s 的等差级数 = 四个 prefill 实质串行化），**dense 没有对应的一格**。于是「4-bit dense 要不要成为默认」这一个问题仍然是半张表。
+
+`bench/longwave.py` 新增 `--compare <receipt>`，`bench/quant_ab.sh` 新增 `LW_COMPARE=`（默认空），于是机器上是一条命令：
+
+```bash
+R9K_DENSE_MXFP4=1 MODEL_DIR=$HOME/models/<pack> \
+LW_COMPARE=bench/results/longwave-base-20261208/longwave-256k.json \
+bash bench/quant_ab.sh dense LONGWAVE=1
+```
+
+**为什么是打印而不是抄表**：两个终端里各跑一次、再人工把数字抄进笔记，是**没人能重算的差值**。现在差值就在测量旁边打印。
+
+三条设计取舍：
+
+| 情形 | 行为 |
+|---|---|
+| 两边波数不同（base 三波，dense 可能只有两波） | 按 `(preset, wave)` 精确配对优先；配不上时**回落到两边各自最新的已测波**，并标注是回落——**手抄的表会默默拿第 2 波比第 3 波** |
+| 窗口或 `max_tokens` 不同 | 打印 WARNING：「256k 的数与 131k 的数是**不同区**，不是前后」——`e44ceec` 犯的就是 262k 窗口里塞 334k 词 |
+| 某臂那一波有失败请求 | 点名：「4 worker 的波实际只跑了 3 个，它的聚合数是**一台不存在的机器**的数」 |
+
+**它要判决什么**：若 dense 在 4×256K 的变动**超过**它在并发处的 ~3%，则崩塌不纯粹是 prefill 串行化，`--max-num-batched-tokens` 不是全部故事；若不动（c32 的 3% 与 188 vs 190 都指向不动），则 4-bit dense 在这里是**显存**决策而不是吞吐决策，文章里诚实的那句话是：**主干占 78% 权重字节换来的带宽余量，是这个区花不掉的**。
+
+**演练**：`DRY=1 R9K_DENSE_MXFP4=1 LONGWAVE=1 LW_COMPARE=… bash bench/quant_ab.sh dense` 打印的正是 `… longwave.py … 8x131072,4x262144 256 3 --compare bench/results/longwave-base-20261208/longwave-256k.json`。**真机验证**：桩 serve 上跑通，两条 WARNING 与两行差值都按设计打印。
+
+**测试**：`tests/test_quant_ab.py` 18 → **26 条**（命令点名的 knob 两边都存在；`--compare` 指向的那份 base 回执确实被文中引用；差值不许**安静**地跨区比较；失败请求要点名；缺波要回落而不是静默；步骤有成本行；**判决的两种可能都要写明**）。写测试时自己抓到两处：`"different regimes"` 是**句子不是 token**（warning 是跨行 f-string，源码里没有这个连续串），以及成本行的差值在**下一列**，`[^|]*` 永远匹配不到。
 ## 按 130:4000 上实际生效的注册，改了 About 页的 LiteLLM 说明（2026-12-08）
 
 两条文档位点此前都停在 2026-12-03 的「按 LiteLLM 文档核对」形态：`serve/cpu-sidecars.md` 的注册示例写的是 `sensevoice` / `r9700-tts` 两个示例名和 `<box>` 占位地址，About 页的「Registering both in LiteLLM」贴板只有 yaml、没有一个字讲**经代理调用时会发生什么**。

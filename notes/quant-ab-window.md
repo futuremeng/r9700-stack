@@ -97,6 +97,7 @@ another model; treat 20 min as the planning figure (`notes/quant-headroom-resear
 | `quant_ab.sh dense` + QUALITY | ~15 min | 14 Q × 6 reps, effort=low: does 4-bit dense move answers |
 | → GSM8K=1 | +20 min | 200 questions, the gate neither 4-bit arm has |
 | → LONGWAVE=1 | +10 min | 48 waves, 4 workers, 256K full-window aggregate — the empty cell on both sides |
+| dense + LONGWAVE=1 with `LW_COMPARE` | +10 min, one boot | the same cell for the dense arm, diffed as it runs (§4b) |
 | MTP head check + re-pull + c=1 re-measure | ~5 min + one boot | upstream moved the drafter's weights on 2026-12-07; acceptance is what the A/B is read against |
 | total, everything on | **~65–80 min**, two or three boots | one per arm, plus one if the head changes |
 
@@ -249,6 +250,34 @@ The cell is filled and it is brutal: 3.2 tok/s aggregate at 4x256k against probe
 being prefilled. So at this depth the box is not KV-bound and not bandwidth-bound in the way §4 assumed -- it is
 prefill-pipe bound, which is what `notes/context-256k.md` measured as an arithmetic series too. Anyone quoting a
 "tok/s at 256K" number from a short-wave table is quoting a different regime.
+
+### 4b. The dense arm owes the 4x256k cell — one command, and the delta is printed
+
+The base cell above is measured; **there is no dense counterpart**, so the one comparison that would settle whether
+4-bit dense is a default is still half a table. This is what it costs on a box that is already up, no reboot:
+
+```bash
+cd ~/r9700-stack && git pull
+
+# the dense arm's long-wave, diffed against base's receipt as it runs. Same presets and same MAXOUT, or the two
+# numbers are two regimes rather than two arms -- longwave.py refuses quietly on neither and says so loudly.
+R9K_DENSE_MXFP4=1 MODEL_DIR=$HOME/models/<pack> \
+LW_COMPARE=bench/results/longwave-base-20261208/longwave-256k.json \
+bash bench/quant_ab.sh dense LONGWAVE=1
+```
+
+`LW_COMPARE` is why this is one command instead of two terminals: `bench/longwave.py --compare` prints the delta
+**next to the measurement**, matches on `(preset, wave)` and falls back to each side's latest measured wave when
+the two runs took different wave counts (labelled, because a hand-copied table would have compared wave 2 against
+wave 3 silently). It warns on a differing window or `max_tokens` — the mistake `e44ceec` made was 334k of words in
+a 262k window — and names a receipt whose waves carry failed requests, because a 4-worker wave that ran 3 workers
+has an aggregate for a box that was never there.
+
+**What settles the question.** If dense moves 4x256k by more than the ~3% it moved at concurrency, the collapse is
+not purely prefill-serialisation and `--max-num-batched-tokens` is not the whole story. If it does not move — and
+the 3% at c32 plus number 3's 188 vs 190 both point that way — then 4-bit dense is a **memory** decision here, not
+a throughput one, and the honest sentence for the article is that the trunk's 78% share of weight bytes buys
+bandwidth headroom this regime cannot spend.
 
 **Number 2 is still missing.** No per-kernel bandwidth: this launch carried no profiler, so `weight_bytes.py` drove
 fine and exited 3 with no receipt (§3 has why `PROF=1` cannot simply be added -- graphs). Its interpretive value has

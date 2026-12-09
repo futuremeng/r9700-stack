@@ -48,6 +48,16 @@ MAXOUT = int(sys.argv[3]) if len(sys.argv) > 3 else int(os.environ.get("MAXOUT",
 WAVES = int(sys.argv[4]) if len(sys.argv) > 4 else int(os.environ.get("WAVES", 2))
 EFFORT = os.environ.get("EFFORT", "")
 LW_OUT = os.environ.get("LW_OUT", "")
+# --compare is the reason this file exists beside a receipt instead of inside a note: the 4x256k cell was taken on
+# the base arm and the dense arm owes the same measurement, and a delta transcribed by hand from two terminals is
+# a delta nobody can re-derive. Match on (preset, wave) -- NOT on array position, because an arm that lost a wave
+# still writes its rows and would shift every later index.
+COMPARE = None
+if "--compare" in sys.argv:
+    COMPARE = sys.argv[sys.argv.index("--compare") + 1]
+    _argv = [a for i, a in enumerate(sys.argv) if i not in
+             (sys.argv.index("--compare"), sys.argv.index("--compare") + 1)]
+    sys.argv = _argv
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from served_model import resolve, window_of  # noqa: E402
@@ -256,6 +266,75 @@ if FAILED:
           f"they were labelled with:", flush=True)
     for wave, i, err in FAILED[:6]:
         print(f"  wave {wave} worker {i}: {err}", flush=True)
+
+if COMPARE:
+    # A comparison is only a comparison if both sides agree on what they measured: same presets, same max_tokens,
+    # same window. Printed before the numbers, not after -- a delta read against a receipt from a different depth
+    # is the mistake this whole file exists to prevent (e44ceec was 334k of words in a 262k window).
+    try:
+        with open(COMPARE) as f:
+            other = json.load(f)
+    except (OSError, ValueError) as e:
+        print(f"\n--compare {COMPARE}: {type(e).__name__}: {e} -- no comparison printed")
+    else:
+        mine = {(r.get("preset"), r.get("wave")): r for r in out if r.get("summary")}
+        theirs = {(r.get("preset"), r.get("wave")): r for r in (other.get("rows") or []) if r.get("summary")}
+        # Two runs need not have taken the same number of waves -- the base cell was three and the dense arm may
+        # be two if the window closes -- so a missing (preset, wave) pair falls back to each side's LATEST
+        # measured wave for that preset, labelled. Exact pairing still wins when it exists; the fallback is only
+        # for the case where a hand-copied table would have silently compared wave 2 against wave 3.
+        keys = set(mine) | set(theirs)
+        bypreset = {}
+        for k in keys:
+            bypreset.setdefault(k[0], {"mine": [], "theirs": []})
+            if k in mine:
+                bypreset[k[0]]["mine"].append(k)
+            if k in theirs:
+                bypreset[k[0]]["theirs"].append(k)
+        for preset, sides in bypreset.items():
+            if not sides["mine"] or not sides["theirs"]:
+                continue                                   # genuinely one-sided: reported below
+            mk = max(sides["mine"], key=lambda k: k[1] or 0)
+            tk = max(sides["theirs"], key=lambda k: k[1] or 0)
+            if mk != tk and mk in mine and tk in theirs:
+                mine[("latest", preset)] = mine.pop(mk)
+                theirs[("latest", preset)] = theirs.pop(tk)
+                mine[("latest", preset)]["wave_label"] = f"wave {mk[1]}"
+                theirs[("latest", preset)]["wave_label"] = f"wave {tk[1]}"
+                mine[("latest", preset)]["preset"] = theirs[("latest", preset)]["preset"] = preset
+        print(f"\n== against {COMPARE}")
+        if other.get("window") != WINDOW:
+            print(f"   WARNING window differs: this run {WINDOW or '(not reported)'}, receipt "
+                  f"{other.get('window') or '(not reported)'} -- a 256k figure and a 131k figure are different "
+                  f"regimes, not a before and after")
+        if other.get("max_tokens") != MAXOUT:
+            print(f"   WARNING max_tokens differs: {MAXOUT} vs {other.get('max_tokens')}")
+        if not theirs:
+            print("   the receipt carries no summary rows -- nothing to compare against")
+        for key in sorted(set(mine) | set(theirs), key=lambda k: (str(k[0]), k[1] or 0)):
+            a, b = mine.get(key), theirs.get(key)
+            if not a or not b:
+                print(f"   {key}: {'this run' if a else 'the receipt'} only -- one arm lost this wave")
+                continue
+            da, db = a["aggregate_tok_s"], b["aggregate_tok_s"]
+            delta = (da - db) / db * 100 if db else float("nan")
+            same = "same" if abs(delta) < 2.0 else ("dense faster" if delta > 0 else "dense slower")
+            wl = a.get("wave_label") or b.get("wave_label") or f"wave {key[1]}"
+            # the row's own preset, not the pairing key: a fallback pair is keyed on a placeholder, and printing
+            # the placeholder made two different presets print an identical-looking line.
+            print(f"   {a.get('preset') or key[0]} {wl}: aggregate {da:.1f} vs {db:.1f} tok/s "
+                  f"({delta:+.1f}%, {same}) | per-stream median {a['per_stream_median']:.1f} vs "
+                  f"{b['per_stream_median']:.1f} | TTFT p50 {a['ttft_p50']:.1f} vs {b['ttft_p50']:.1f} s | "
+                  f"prefill {a['prefill_mean_tok_s']:.0f} vs {b['prefill_mean_tok_s']:.0f} tok/s")
+            if a.get("failed") or len(a.get("_rows") or []) != len(b.get("_rows") or []):
+                pass
+        # A wave one arm never completed is a concurrency label nothing measured, and quoting the aggregate of a
+        # 4-worker wave that ran 3 workers is quoting a number for a box that was never there.
+        for receipt, tag in ((out, "this run"), (other.get("rows") or [], "the receipt")):
+            n_fail = len([r for r in receipt if not r.get("summary") and r.get("error")])
+            if n_fail:
+                print(f"   {tag} carries {n_fail} failed request(s): its aggregate counts fewer streams than its "
+                      f"label says")
 
 if LW_OUT:
     with open(LW_OUT, "w") as f:
