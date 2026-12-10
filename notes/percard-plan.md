@@ -1,0 +1,80 @@
+# The per-card plan: three tests in ranked order, 2 hours of GPU downtime, no more (2026-12-10)
+
+**The situation it answers.** [r9700-4card-competitive-review.md](r9700-4card-competitive-review.md) §4, revised
+2026-12-10: per-card, one 4-bit card decodes 434-922 tok/s where our four cards read 24-50 single-stream and 377
+at c32. The gap decomposes into two levers the review already named -- weight width (their ~4.25 bits on routed
+experts, our 8, first slice taken with MXFP4) and drafter depth (their DFlash2 K7/16-wide windows, our MTP=2 at
+2.21 accepted/step) -- plus one shape fact: per-card efficiency falls as TP widens, and the 2-card point is the
+sweet spot every 2-card report lands on (~88-100/card, machddev/magiccodingman; radeonrun 2026-12-10 added 76.4
+and 82.0 at C1 on two cards). The levers that need code (MXFP4 full slice, rung 4/5's 16-wide drafter) are weeks;
+this plan spends **at most 2 hours of stopped GPU** buying the three measurements that decide whether those weeks
+are worth it, in value order.
+
+## The ladder
+
+| # | test | reboots | stopped GPU | what it buys | what it costs if it fails |
+|---|---|---|---|---|---|
+| T1 | DFlash2 on 4 cards, vLLM | 2 | ~40 min | the depth half of the gap, measured on our engine | one boot, findings recorded |
+| T2 | 2x TP2 dual instance | 2 | ~60 min | the per-card shape question, answered with our own box | production engine restored, verdict = "keep TP4" |
+| T3 | longwave on the production shape | 0 | 0 min (runs on a live engine) | the concurrency x depth cell nobody has filled | none; elapsed ~40 min off-peak |
+
+**Budget: 40 + 60 + 20 reserve = 2 h 00 min.** T3 spends elapsed time, not downtime -- it runs against the engine
+the ladder hands back. If T1 or T2 overruns, the reserve absorbs it and T3 moves to the next quiet window.
+
+## T1 -- DFlash2 on 4 cards (~40 min, two boots)
+
+Why it is first: the pack's license barrier is gone ([tensorfold-rc3o-qwen4-35b-a3b.md](tensorfold-rc3o-qwen4-35b-a3b.md)
+§3 -- RadixArk added Apache-2.0 in `e2d5734`, 2026-12-07, and our [reaching-16.md](reaching-16.md) already priced
+this pack: 395M params, width 8, aux layers [19, 23, 27, 31, 35]); `serve/native.sh` is wired for it
+(`DFLASH=... DFLASH_N=7`); [bench/spec_ab.sh](../bench/spec_ab.sh) refuses before it spends a boot and prints the
+delta itself; and there is no training -- rung 5's 11.9 h soak stays unspent until T1 says the 16-wide is worth it.
+
+1. Preflight (no GPU): pack present on the box or `fetch` it; `git pull` the repo; `spec_ab.sh` dry refusal.
+2. Boot 1: `DFLASH=$HOME/models/Qwen4-35B-A3B-Dflash2 DFLASH_N=7 bash serve/native.sh` (256k, graphs, as
+   production). Gates: [bench/spec_yield.py](../bench/spec_yield.py) accepted/round against the MTP=2 baseline
+   2.21; `quality.py 300 8` inside the 95.0-96.0% band; greedy SHA-256 parity on the canary prompt set (the
+   receipt discipline from rc3o, new here).
+3. Boot 2: same, `DFLASH_N=5` (PixelML's fast arm), same gates.
+4. Verdict: DFlash2's AL on four cards vs 2.21 -- this is the number rung 4's gate and rung 5's price tag were
+   written against. If vLLM's allowlist still refuses DFlash2 at MTP>2 (G22's 1.21 accepted/step was the old
+   number), **stop after boot 1** and record the refusal; the 40-minute cap holds.
+
+## T2 -- 2x TP2 on the same box (~60 min, two boots, one engine each way)
+
+Why: per-card at TP2 is arithmetic-free -- two replicas, each measured whole. Every 2-card report in the review
+says ~88-100/card at depth and our TP4 says 24-50; if our own box reproduces that, the shape answer is "replicate,
+don't widen" for anything that does not need 256k, and TP4 stays reserved for the capacity cases.
+
+1. Stop the production engine (downtime clock starts). Note: cards 0/1 sit on different PCIe switches
+   ([qwen4-35b-a3b.md](qwen4-35b-a3b.md)) -- the replica pair must be (0,1) and (2,3), and the TP2 pair inside a
+   replica eats the switch penalty on one of them; measured, not assumed.
+2. Boot replica A (cards 0,1) and replica B (cards 2,3), TP2, same FP8+MXFP4 pack, MTP=2, 256k each. Host RAM is
+   the abort line: two engines double the graph and PLE-pinning footprint against the 75.5 GiB-used baseline; if
+   the box cannot hold both, record it and restore TP4 -- that IS the finding.
+3. Bench each replica: [bench/probe32.sh](../bench/probe32.sh) for the c32 cell, one depth probe for the per-card
+   number at depth. One replica runs `quality.py 300 8` as the band gate; the other is left untouched as the
+   control.
+4. Restore TP4 production (downtime clock ends). Verdict table: per-card aggregate and per-card single-stream,
+   replicas vs TP4, same prompts.
+
+## T3 -- longwave, zero downtime
+
+Runs on whatever 256k engine the ladder hands back, off-peak, ~40 min elapsed:
+`PRESETS=8x131072,4x262144 WAVES=2 LW_OUT=bench/longwave-2026-12-10.json python3 bench/longwave.py`.
+This fills the cell [the review](r9700-4card-competitive-review.md) named as the actionable part -- aggregate
+throughput at a full 128k/256k prompt -- and the JSON commits beside the claim instead of being described in prose.
+No reboot, no downtime, no risk beyond capacity contention with live traffic.
+
+## What the ladder does NOT buy (and why that is the point)
+
+* No MXFP4 full slice, no head screen, no rung 4/5 training: those are the weeks-long levers, and T1/T2's verdicts
+  decide their funding. If DFlash2's AL on our box lands near 16-wide's promise, rung 5's 11.9 h soak is bought;
+  if replicas beat TP4 per-card by the arithmetic the community shows, the 4-card shape for <256k traffic changes.
+* No new kernels. Everything here runs stock vLLM 0.33 + the existing plugin -- the plan is spendable in an
+  afternoon and reversible by one `serve/native.sh` call.
+
+## Access note (2026-12-10, from the dev Mac)
+
+The 4-card box has no route from the 192.168.1.x LAN this Mac sits on: 192.168.0.155 (production) and 192.168.0.123
+(VM100) both time out on :22, 192.168.1.160 (last-seen in known_hosts) is down, 192.168.1.100 is the 3090 box and
+192.168.1.150 is db-server. T1/T2 need the box; T3's script and the preflight checks do not.
