@@ -73,8 +73,15 @@ No reboot, no downtime, no risk beyond capacity contention with live traffic.
 * No new kernels. Everything here runs stock vLLM 0.33 + the existing plugin -- the plan is spendable in an
   afternoon and reversible by one `serve/native.sh` call.
 
-## Access note (2026-12-10, from the dev Mac)
+## Access note (2026-12-10, from the dev Mac; corrected same day)
 
-The 4-card box has no route from the 192.168.1.x LAN this Mac sits on: 192.168.0.155 (production) and 192.168.0.123
-(VM100) both time out on :22, 192.168.1.160 (last-seen in known_hosts) is down, 192.168.1.100 is the 3090 box and
-192.168.1.150 is db-server. T1/T2 need the box; T3's script and the preflight checks do not.
+**The 4-card box is 192.168.1.120** -- on this Mac's LAN and answering on :22 (the `notes/qwen4-35b-a3b.md`-era
+addresses 192.168.0.155/0.123 are the other-subnet pair and have no route from 192.168.1.x; 192.168.1.100 is the
+3090 box, 192.168.1.150 db-server). Key auth from the dev Mac is not yet working -- jiulu/futuremeng/root/devops
+against the stored keys all refuse -- so **the ladder runs from the box itself** (console or an existing session),
+not from here. Owner executes T1 tomorrow (2026-12-11); preflight step 1 and T3's command are the only pieces that
+need nothing from the box beforehand.
+
+Downtime clock rules for the run: start it at `serve/native.sh`'s kill, stop it when production answers `/health`
+again; T1's two boots and T2's two boots each count against their row above; if the box comes up warm (graphs
+cached, pack resident), the reserve is real slack and T3 can run the same evening.
