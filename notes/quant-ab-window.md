@@ -261,10 +261,23 @@ cd ~/r9700-stack && git pull
 
 # the dense arm's long-wave, diffed against base's receipt as it runs. Same presets and same MAXOUT, or the two
 # numbers are two regimes rather than two arms -- longwave.py refuses quietly on neither and says so loudly.
+#
+# LW_PRESETS is written out rather than inherited: the receipt named below carries exactly one preset, 4x260864,
+# and --compare matches on (preset, wave), so a default of `8x131072,4x262144` yields zero pairs -- the whole table
+# comes back "this run only" against "the receipt only", 30 minutes of window spent on two regimes side by side.
+# (It was worse than useless before 2026-12-11, when that default's deep preset was 4x262144: 262144 + 256 out +
+# 1024 headroom over a 262144 window is refused before any request is sent. The largest depth that fits is
+# 262144 - 256 - 1024 = 260864, which is where that receipt's number comes from.)
 R9K_DENSE_MXFP4=1 MODEL_DIR=$HOME/models/<pack> \
+LW_PRESETS=4x260864 \
 LW_COMPARE=bench/results/longwave-base-20261208/longwave-256k.json \
 bash bench/quant_ab.sh dense LONGWAVE=1
 ```
+
+For the other cell, pair `LW_PRESETS=8x131072` with `longwave.json` (it carries both `8x131072` and the refused-era
+`4x262144`, whose wave lost most of its workers). **Both receipts are box-local -- only `bench/results/*/index.json`
+is committed** -- so on another machine `LW_COMPARE` points at a path that does not exist until the receipt is copied
+across; the delta is printed here because the two arms were measured on one box, one night, one window.
 
 `LW_COMPARE` is why this is one command instead of two terminals: `bench/longwave.py --compare` prints the delta
 **next to the measurement**, matches on `(preset, wave)` and falls back to each side's latest measured wave when

@@ -25,7 +25,7 @@
 #   GSM8K=1     bench/gsm8k_prod.py 200 8 -- the answer-level gate neither 4-bit arm has yet. It downloads the
 #               dataset from raw.githubusercontent, which is not reachable from every network, so point
 #               GSM8K_LOCAL at a cached copy and the first run caches it there for the next one.
-#   LONGWAVE=1  bench/longwave.py 8x131072,4x262144 -- the full-window aggregate cell, which is the empty cell
+#   LONGWAVE=1  bench/longwave.py 8x131072,4x260864 -- the full-window aggregate cell, which is the empty cell
 #               in every published table on both sides (notes/r9700-4card-competitive-review.md).
 #
 # Receipts land in bench/results/quant-ab-<label>-<ts>/ with an index.json carrying the arm's env, so a number
@@ -44,7 +44,14 @@ DEPTH=${DEPTH:-8192,32768,65536,131072}
 WAVES=${WAVES:-1}
 DRY=${DRY:-0}; LAUNCH=${LAUNCH:-0}; QUALITY=${QUALITY:-0}; GSM8K=${GSM8K:-0}; LONGWAVE=${LONGWAVE:-0}
 GSM8K_LOCAL=${GSM8K_LOCAL:-$HOME/cache/gsm8k-test.jsonl}
-LW_PRESETS=${LW_PRESETS:-8x131072,4x262144}
+# The deep preset is 260864, not the window's own 262144, and the difference is arithmetic rather than taste:
+# longwave must hold the prompt AND the reply AND a margin, so the largest depth that fits is
+# WINDOW - MAXOUT - HEADROOM = 262144 - 256 - 1024 = 260864. Asking for 4x262144 is refused before a single request
+# is sent (longwave.py's pre-flight), which is loud -- but it was the DEFAULT here until 2026-12-11, so a plain
+# `LONGWAVE=1` on this window died at the gate instead of measuring, and 4x262144 does not even match the receipt
+# it owes a diff against (longwave-256k.json's only preset is 4x260864, and "4x262144" != "4x260864" as strings).
+# Re-derive it if MAXLEN, LW_MAXOUT or LW_HEADROOM moves; tests/test_quant_ab.py holds the arithmetic.
+LW_PRESETS=${LW_PRESETS:-8x131072,4x260864}
 # The dense arm's long-wave receipt owes a diff against the base arm's, printed rather than transcribed: two
 # terminals' worth of numbers copied into a note is a delta nobody can re-derive. Same presets, same MAXOUT.
 LW_COMPARE=${LW_COMPARE:-}

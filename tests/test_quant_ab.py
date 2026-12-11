@@ -216,6 +216,58 @@ class TheDenseArmOwesTheCell(unittest.TestCase):
             self.assertIn(knob, self.ab, f"{knob} is run with but no script reads it")
         self.assertIn("quant_ab.sh dense LONGWAVE=1", self.sec)
 
+    def test_the_presets_it_runs_with_are_the_ones_the_receipt_it_names_carries(self):
+        """The hole in the knob-existence check above: §4b never set LW_PRESETS, so it inherited a default, and the
+        default's deep preset matched nothing in the receipt named beside it. --compare pairs on (preset, wave),
+        so the table came back entirely "this run only" / "the receipt only" -- two regimes side by side, 30 minutes
+        of window, and no failure anywhere to say so. Measured 2026-12-11 against the receipt on disk:
+
+            bench/results/longwave-base-20261208/longwave-256k.json  presets=['4x260864']
+            default LW_PRESETS                                      8x131072,4x262144
+
+        "4x262144" != "4x260864" as strings, and the receipt is uncommitted, so the pair is checked here against the
+        preset the runbook NAMES, not against a file that may only exist on the box that measured it.
+        """
+        # \S+ cannot be used for the value: the line ends "4x260864 \", so a greedy \S+ stops at the space and
+        # the backslash it wants is one character later. Lazy value, whitespace before the continuation.
+        run = re.search(r"LW_PRESETS=(\S+?)\s*\\\nLW_COMPARE=", self.sec)
+        self.assertIsNotNone(run, "§4b sets LW_PRESETS beside LW_COMPARE, or the default decides the pairing")
+        named = run.group(1)
+        self.assertIn("longwave-base-20261208/longwave-256k.json", self.sec)
+        receipt = os.path.join(ROOT, "bench", "results", "longwave-base-20261208", "longwave-256k.json")
+        if os.path.exists(receipt):
+            with open(receipt, encoding="utf-8") as f:
+                have = {r.get("preset") for r in json.load(f).get("rows", [])}
+            self.assertIn(named, have, f"the receipt carries {sorted(have)}; --compare would pair nothing")
+        else:
+            self.assertIn("box-local", self.sec,
+                          "the receipt is not on this box, so §4b must say so -- LW_COMPARE points at a path that "
+                          "does not exist after a clone")
+
+    def test_the_deep_preset_fits_the_window_the_tree_launches(self):
+        """260864 is not a round number because it is not a guess: WINDOW - MAXOUT - HEADROOM. The window is a fact
+        of the tree (serve/native.sh's MAXLEN default, which is the checkpoint's max_position_embeddings), not of the
+        box, so this check runs anywhere. Put 4x262144 back and longwave refuses the run before it sends anything.
+        """
+        native = read("serve", "native.sh")
+        # Anchored at line start on purpose: native.sh's CTX case arms set MAXLEN to 32768 / 262144 / 1048576 and an
+        # unanchored search found the 32k arm first -- a check that reads the wrong line and still passes is worse
+        # than none. The unconditional default below them is what a bare launch gets.
+        window = int(re.search(r"(?m)^:\s*\$\{MAXLEN:=([0-9]+)\}", native).group(1))
+        self.assertEqual(window, 262144, "the window moved; re-derive the presets and the receipts' names")
+        maxout = int(re.search(r"LW_MAXOUT:-(\d+)", self.ab).group(1))
+        headroom = int(re.search(r'LW_HEADROOM",\s*(\d+)', read("bench", "longwave.py")).group(1))
+        presets = re.search(r"LW_PRESETS=\$\{LW_PRESETS:-([^}]+)\}", self.ab).group(1)
+        for spec in presets.split(","):
+            conc, depth = (int(x) for x in spec.split("x"))
+            with self.subTest(preset=spec):
+                self.assertGreater(conc, 0)
+                self.assertLessEqual(depth + maxout + headroom, window,
+                                     f"{spec} needs {depth}+{maxout}+{headroom} = {depth + maxout + headroom} "
+                                     f"of {window}; longwave refuses it before sending")
+        # and the number the receipts and the runbook quote is the fit, not a rounder-looking neighbour of it
+        self.assertIn(f"{window - maxout - headroom}", self.sec, "§4b should show the arithmetic it quotes")
+
     def test_the_receipt_it_compares_against_is_the_one_it_names(self):
         """A --compare path nobody produced is a flag that exits nonzero 10 minutes into a window."""
         self.assertIn("longwave-base-20261208/longwave-256k.json", self.sec)
