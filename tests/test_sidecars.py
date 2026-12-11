@@ -19,6 +19,7 @@ uses on purpose -- a refused bring-up is the safe one to exercise.
 
 Run: ./.venv/bin/python3 tests/test_sidecars.py     (stdlib only)
 """
+import atexit
 import os
 import re
 import subprocess
@@ -111,6 +112,18 @@ env = {"LOCAL_ENV": BOXENV}
 FREE = dict(env)
 FREE.update(EMBED_PORT="8390", EMBED_WATCH_PORT="8391", RERANK_PORT="8392", RERANK_WATCH_PORT="8393",
             PERCEPT_WATCH_PORT="8394", PERCEPT_PORT="8395", WEBUI_PORT="8381", PAGES="http://127.0.0.1:8381")
+
+# Checks (53) and (54) run serve/lib/after-up.sh FOR REAL, and after-up's whole job is to bring this group up -- so
+# one suite run leaves five residents on the free band: embed-watch 8391/8393, percept-watch 8394, percept-api 8395,
+# webui 8381. They are inert until the NEXT run, because sidecars.sh decides "already up" by PROCESS PATTERN rather
+# than by port: the strays answer (19)'s plan with two "would start" instead of five and take percept-api's row away
+# from (32). Measured 2026-12-10 -- this suite passed once, leaked, and every run after it failed on a box that had
+# not changed, which is the worst kind of red: it points at whatever you just edited.
+#
+# Stopping under FREE touches only the band. Every STOP pattern in these launchers carries its port --
+# `llama-server.*--port $PORT` (serve/embed.sh ~112), `embed-watch.py --port $WPORT`, `percept-api.py --port $p`
+# (serve/sidecars.sh ~270) -- so production's 8090/8092/8095 and the door's monitor are not in any pattern.
+atexit.register(lambda: sh("STOP=1 bash serve/sidecars.sh", env=FREE))
 rc, out = sh(f'DRY=1 TASK=embed  bash serve/embed.sh', env=env)
 rc2, out2 = sh(f'DRY=1 TASK=rerank bash serve/embed.sh', env=env)
 ck("(6) with the box file present, the embedder is on 8090 and the reranker on 8092 (not the engine's 8180)",
