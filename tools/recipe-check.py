@@ -130,14 +130,22 @@ def parse_args(cmd):
     return out, flags
 
 
-def compare(cmd, config, meta):
+def compare(cmd, config, meta, live_cmd=""):
     """-> [{key, production, engine, meta}] for every measured-config knob that disagrees.
 
     Two sources on purpose: the engine reports what it ENDED UP with (README records the trap where a requested
     context comes back silently smaller), while the recipe file says what the operator asked for. A knob either of
     them disagrees with the launcher on is a deviation.
+
+    `live_cmd` is the RUNNING process's own argv, when something published one. It exists for the LoRA caps and for
+    no other reason: those three flags can only ever appear on a launch line that was made by LORA=1 or
+    LORA_MODULES=..., and both names are in OPERATOR_KNOBS -- so clean_env() strips them, production_args() never
+    carries them, and comparing the recipe's caps against the tree's line compared them against nothing. Measured
+    2026-12-11: a recipe recording max_loras 9 beside a serve launched with --max-loras 2 printed no cap deviation
+    at all. The running process is the only face that knows what it was booted with.
     """
     args, flags = parse_args(cmd)
+    largs, lflags = parse_args(live_cmd) if live_cmd else ({}, set())
     dev = []
     for key, (flag, metakey, cast, engkey) in TRUTH.items():
         want = cast(args[flag]) if flag in args else None
@@ -171,8 +179,11 @@ def compare(cmd, config, meta):
             dev.append({"key": "enable_lora", "production": want_lora, "engine": None, "meta": lora_meta.get("enable_lora")})
         for flag, mk in (("--max-loras", "max_loras"), ("--max-lora-rank", "max_lora_rank"),
                          ("--max-cpu-loras", "max_cpu_loras")):
-            if flag in args and mk in lora_meta and str(lora_meta[mk]) != str(args[flag]):
-                dev.append({"key": mk, "production": args[flag], "engine": None, "meta": lora_meta[mk]})
+            # The live process first: it is the only face that can carry these flags at all (see the docstring).
+            seen, src = (largs[flag], f"the live process's own {flag}") if flag in largs else \
+                        ((args[flag], "this tree's launch line") if flag in args else (None, ""))
+            if seen is not None and mk in lora_meta and str(lora_meta[mk]) != str(seen):
+                dev.append({"key": mk, "production": seen, "engine": None, "meta": lora_meta[mk], "src": src})
     # What a request may COMMIT is the fourth face, and the one the engine publishes least: --override-generation-
     # config reaches a min() in vLLM's get_max_tokens, so a serve left running from a MAX_NEW_TOKENS probe answers
     # every uncapped request at the probe's length while every measured knob still reads production. 0 and "the flag
@@ -464,7 +475,7 @@ def main(argv):
                              f"did not answer with an argv: the launch FLAGS are unprovable right now, not "
                              f"mismatched)")
                 st = {k: v for k, v in st.items() if k != "argv"}
-    dev = compare(cmd, st.get("config") or {}, st.get("meta") or {})
+    dev = compare(cmd, st.get("config") or {}, st.get("meta") or {}, st.get("argv") or "")
     livev, env_src = live_env(st)
     env_dev = compare_env(production_env(), livev, (st.get("meta") or {}).get("env"))
     # The live process's own argv comes from the merged plugin; an in-process page started before that build carries
@@ -501,8 +512,12 @@ def main(argv):
         if dev:
             print(f"NOT the production recipe ({url}) -- {len(dev)} measured knob(s) differ:")
             for d in dev:
+                # `src` names the face a value was READ from, and only the LoRA caps carry one: "this tree says 2"
+                # is a claim about the launcher's line, which for --max-loras can never be true (LORA* are operator
+                # knobs, stripped before the DRY run). Saying where it came from costs one clause.
                 print(f"  {d['key']}: this tree says {d['production']}, the live serve says engine={d['engine']} "
-                      f"meta={d['meta']}")
+                      f"meta={d['meta']}"
+                      + (f"   [{d['src']}]" if d.get("src") else ""))
         if env_dev:
             print(f"\n{len(env_dev)} environment knob(s) differ -- these change which kernel runs, and the engine's "
                   f"config does not show them (env read from {env_src}):")
