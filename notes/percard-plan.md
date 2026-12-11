@@ -41,6 +41,10 @@ delta itself; and there is no training -- rung 5's 11.9 h soak stays unspent unt
 
 ## T2 -- 2x TP2 on the same box (~60 min, two boots, one engine each way)
 
+**Re-scoped 2026-12-11 -- read [the section at the foot of this file](#t2-re-scoped-2026-12-11-2x-tp2-or-4x-tp1-and-the-host-ram-gate-now-answers-the-second-one)
+first.** The shape this row tests may be four single-card engines rather than two TP2 pairs, and `INSTANCES=N` in the
+quant pre-flight decides which before the downtime clock starts. Everything below is unchanged; step 2 gains the gate.
+
 Why: per-card at TP2 is arithmetic-free -- two replicas, each measured whole. Every 2-card report in the review
 says ~88-100/card at depth and our TP4 says 24-50; if our own box reproduces that, the shape answer is "replicate,
 don't widen" for anything that does not need 256k, and TP4 stays reserved for the capacity cases.
@@ -48,7 +52,8 @@ don't widen" for anything that does not need 256k, and TP4 stays reserved for th
 1. Stop the production engine (downtime clock starts). Note: cards 0/1 sit on different PCIe switches
    ([qwen4-35b-a3b.md](qwen4-35b-a3b.md)) -- the replica pair must be (0,1) and (2,3), and the TP2 pair inside a
    replica eats the switch penalty on one of them; measured, not assumed.
-2. Boot replica A (cards 0,1) and replica B (cards 2,3), TP2, same FP8+MXFP4 pack, MTP=2, 256k each. Host RAM is
+2. Gate first: `INSTANCES=2` (or `4` at TP=1) through `tools/quant_preflight.py --selftest`, seconds, no GPU. Then
+   boot replica A (cards 0,1) and replica B (cards 2,3), TP2, same FP8+MXFP4 pack, MTP=2, 256k each. Host RAM is
    the abort line: two engines double the graph and PLE-pinning footprint against the 75.5 GiB-used baseline; if
    the box cannot hold both, record it and restore TP4 -- that IS the finding.
 3. Bench each replica: [bench/probe32.sh](../bench/probe32.sh) for the c32 cell, one depth probe for the per-card
@@ -151,3 +156,60 @@ working so the run can be driven without the console. Budget unchanged: 40 min (
 One new number to watch at T2 step 2: 15 GiB available RAM is the abort line's input -- if the second engine's
 graph + KV sizing does not fit beside the first, the finding is written the same day and TP4's restoration is one
 `serve/native.sh` call.
+
+## T2, re-scoped 2026-12-11: 2x TP2 **or** 4x TP1, and the host-RAM gate now answers the second one
+
+The community material this ladder was written against argues for **single-card quantised engines, one per card** --
+not TP2 pairs. That is a different shape than T2's step 2, and it costs nothing to say so here: `INSTANCES=N` in the
+quant pre-flight charges N pinned PLE tables against MemAvailable, so "can this box hold four engines" is a gate
+result rather than an opinion. Measured on this box, read-only:
+
+```
+$ INSTANCES=4 python3 tools/quant_preflight.py --selftest
+[BAD] host_ram  MemAvailable 15.8 GiB, /dev/shm free 46.3 GiB, PLE table 19.07 GiB fp8 -> 10.13 GiB at MXFP4
+                (saves 8.94 GiB); INSTANCES=4 needs 4 x that = 76.29 GiB fp8 / 40.53 GiB MXFP4;
+                headroom is 0.83 tables [PLE table 19.07 GiB x 4 = 76.29 GiB pinned host ...]
+```
+
+| the question | reading on this box | source |
+|---|---|---|
+| one engine's pinned table | **19.07 GiB fp8** (10.13 at MXFP4; the pack ships fp8) | `ple_table_bytes` on `config.json`, cross-checked against a boot's "19.08 GiB" |
+| four engines | **76.29 GiB fp8 / 40.53 GiB MXFP4** | `INSTANCES=4`, gate 3 |
+| what is free | **15.4-16.0 GiB MemAvailable** with production up (93.85 GiB total, 55.4 in Shmem) | `/proc/meminfo`, read four times in one session |
+| headroom, in tables | **0.83** -- not even one *more* engine at fp8 | gate 3's own division |
+| per-rank residency, TP4 vs TP1 | **4.77 GiB a rank** vs **19.07 GiB a rank**; same 76.29 total | `INSTANCES=4` at TP=4 and TP=1 -- TP degree does not buy host RAM back |
+
+So the four-engine shape needs the **MXFP4 PLE table first** (40.53 GiB, and MemAvailable then has to grow past it by
+stopping something), or it needs the table sharded rather than replicated (`ENGRAM_EADP=1`, one shard a rank). Both
+are recorded in `r9700_vllm/utils/plebudget.py`; `tests/test_plebudget.py` now pins the composition gate 3 relies on
+(N engines = N tables, sharing off, per-rank worst case), because "one table shared per node" is what the default
+would have reported for four engines -- one table, and a gate that passes.
+
+### The ceilings, from this box's own constants (no boot, no card)
+
+Active weights per step are 3.79 GB (3.53 GiB) today -- dense trunk at 16 bit, experts and head already 4 bit -- so
+one R9700 at its 640 GB/s spec has these single-stream ceilings, and the community's figures sit where the
+arithmetic puts them:
+
+| width | bytes a step | single-card ceiling | what the material claims |
+|---|---|---|---|
+| today (dense bf16, experts 4 bit) | 3.79 GB | **169 tok/s** | upstream vLLM, 2-card TP: 34-40 |
+| dense -> 4 bit (`R9K_DENSE_MXFP4=1`) | 1.58 GB | **406 tok/s** | "Paiton 3-bit ~346" = **85% of this** |
+| dense + experts 3 bit | 1.21 GB | **527 tok/s** | "TensorFold EXL3 + DFlash2 335-434" (434 is above the 4-bit row, so it includes speculation) |
+
+KV is 10.0 KiB a token (10 full-attention layers x 2 KV heads x head_dim 256 x (K,V) x fp8), and a TP1 engine's
+resident weights are ~19.4 GB, leaving ~11.3 GB of a 32 GB card -- **1.11M tokens of KV on one card**. That is wider
+than this box's whole TP4 pool (2,428,333 tokens = ~607k a card's worth), which is what makes "single card ~400k
+context" plausible rather than remarkable.
+
+### What T2 still buys, and what it does not
+
+The one number nobody on this box has is **TP4's own communication cost**: single-stream here measures 175-259 tok/s
+against a pure-bandwidth ceiling of ~675 (a card reads its quarter-shard, 0.95 GB a step), i.e. **26-38%**. That gap
+is what "don't widen, replicate" is claiming, and it is unmeasured -- cards 0/1 sit on different PCIe switches, so
+part of it may be topology rather than TP. T2's step 2 therefore reads:
+
+1. `INSTANCES=2` then `INSTANCES=4` through the pre-flight (seconds, no GPU). If four do not fit, the four-engine
+   shape is settled *before* the downtime clock starts, and T2 runs as the 2x TP2 pair it was written as.
+2. Boot, bench, restore -- unchanged, same 60 min, same probe32 + one depth probe per engine.
+3. Verdict table adds one column: **per-rank pinned PLE GiB**, since that is the number a third engine would need.

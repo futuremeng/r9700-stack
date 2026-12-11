@@ -92,6 +92,45 @@ ck("embedding_across_dp is the other way out: one logical table across TP and al
    p3["mode"])
 ck("DP=1 is neither shared nor replicated", dp_host_plan(table=t, dp=1)["copies"] == 1)
 
+# --------------------------------------------------- N INDEPENDENT ENGINES (what tools/quant_preflight.py's INSTANCES asks)
+# Not DP replicas of one engine: N engines, each pinning its own table, because `dp_shared_memory` maps the same host
+# pages between co-located DP RANKS of a single engine and nothing else. Asked plainly on this box (93.85 GiB total,
+# MemAvailable 15.4-16.0 with production up, table 19.07 fp8): one table is today's engine, four need 76.29, and the
+# gate that says so is gate 3 of the quant pre-flight. notes/percard-plan.md's T2 (2x TP2, or 4x TP1) turns on it.
+for n in (1, 2, 4):
+    pk = dp_host_plan(table=t, dp=n, tp=4, dp_shared_memory=False)
+    ck(f"INSTANCES={n}: one table per engine, worst case {n} x 19.07 = {n * t / GIB:.2f} GiB",
+       pk["copies"] == n and pk["host_bytes"] == n * t and pk["worst_bytes"] == n * t,
+       f"copies {pk['copies']}, host {pk['host_bytes'] / GIB:.2f}, worst {pk['worst_bytes'] / GIB:.2f}")
+    ck(f"...and it is the per-rank number that must fit, not the shared hope (INSTANCES={n}, TP4)",
+       pk["pinned_per_rank"] == t // 4 and pk["pinned_all_ranks"] == n * t,
+       f"per rank {pk['pinned_per_rank'] / GIB:.2f}, all ranks {pk['pinned_all_ranks'] / GIB:.2f}")
+ck("four engines at TP1 pin the WHOLE table a rank (19.07), not a shard -- same total, worse locality",
+   dp_host_plan(table=t, dp=4, tp=1, dp_shared_memory=False)["pinned_per_rank"] == t)
+
+
+def gate(env):
+    """The real gate's own words, from the real tool -- so the claim below is read off a run, not asserted."""
+    import subprocess
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "quant_preflight.py"), "--selftest"],
+                       capture_output=True, text=True, timeout=300,
+                       env={**os.environ, **env})
+    return next((ln for ln in r.stdout.splitlines() if "host_ram" in ln), "")
+
+
+_tp1, _tp4 = gate({"INSTANCES": "4", "TP": "1"}), gate({"INSTANCES": "4", "TP": "4"})
+ck("...and the gate says so when run: INSTANCES=4 TP=1 prints '19.07 GiB a rank', TP4 prints '4.77 GiB a rank'",
+   "19.07 GiB a rank" in _tp1 and "4.77 GiB a rank" in _tp4, f"TP1 {_tp1[-70:]!r} / TP4 {_tp4[-70:]!r}")
+ck("both shapes reach the same total, which is the point: TP degree does not buy host RAM back",
+   "76.29 GiB fp8" in _tp1 and "76.29 GiB fp8" in _tp4)
+ck("the box's own MemAvailable (~15.9 GiB with production up) holds 0.83 tables, so four engines do not fit",
+   dp_host_plan(table=t, dp=4, tp=4, dp_shared_memory=False, mem_avail=int(16 * GIB))["fits"] is False)
+ck("nor does one, at that much RAM -- gate 3 has read BAD on this box for a while, and that is the finding",
+   dp_host_plan(table=t, dp=1, tp=4, dp_shared_memory=False, mem_avail=int(16 * GIB))["fits"] is False)
+ck("the MXFP4 table is the way four engines could fit: 4 x 10.13 = 40.53 GiB, still over 16 but under 48",
+   dp_host_plan(table=int(t * 0.53125), dp=4, tp=4, dp_shared_memory=False, mem_avail=int(48 * GIB))["fits"] and
+   dp_host_plan(table=int(t * 0.53125), dp=4, tp=4, dp_shared_memory=False, mem_avail=int(32 * GIB))["fits"] is False)
+
 # ------------------------------------------------- the two numbers the G14 decision itself rests on
 kv = int(16.19 * GIB) / 2_903_905          # "Available KV cache memory" and "GPU KV cache size" from one boot
 theo = 10 * 2 * 256 * 2 * 1               # 10 QSA layers x 2 KV heads x head 256 x (K,V) x fp8

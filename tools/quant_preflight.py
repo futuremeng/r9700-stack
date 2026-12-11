@@ -10,6 +10,11 @@ usage: quant_preflight.py --model DIR [--arms a,b,c] [--json]
        quant_preflight.py --selftest          # the five gates against a synthetic pack: no disk to speak of,
                                               # no torch, no GPU -- this is what runs from a laptop
 
+Env, beyond the arms' own knobs:
+  INSTANCES=N   how many engines the box must hold side by side (per-card replicas, not DP replicas of one engine).
+                Gate 3 charges N pinned PLE tables against MemAvailable, which is the question "run four independent
+                instances instead of one TP4 serve" actually turns on. Default 1, i.e. today's shape.
+
 Arms (see notes/quant-headroom-research.md for what each one is for):
   dense      R9K_DENSE_MXFP4=1        bf16 dense trunk to 4 bit   (needs: weights present, cache writable)
   base       (no dense flag)          the production arm to compare against
@@ -26,7 +31,30 @@ import shutil
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from r9700_vllm.utils.plebudget import GIB, ple_table_bytes                # noqa: E402
+from r9700_vllm.utils.plebudget import GIB, dp_host_plan, ple_table_bytes       # noqa: E402
+
+
+def tp_of():
+    """The TP degree gate 4 checks and gate 3 needs, read once so the two cannot disagree."""
+    return int(os.environ.get("TP", os.environ.get("TENSOR_PARALLEL_SIZE", "4")))
+
+
+def host_ram_holds(avail: int, table: int, n: int) -> bool:
+    """Whether `avail` bytes of host RAM hold `n` pinned copies of a `table`-byte PLE table.
+
+    A function rather than an inline comparison for one reason: the interesting case is a box whose MemAvailable sits
+    BETWEEN one table and n of them, and no single box visits that case twice. Measured on this box (15.9 GiB free,
+    table 19.07): INSTANCES=1 and INSTANCES=4 both read BAD, so a check comparing the gate's verdict against the
+    arithmetic could not tell `avail > n * table` from `avail > table` -- putting the multiplication back in the gate
+    left every test green until this rule had a boundary to stand on. `table == 0` is a checkpoint with no n-gram
+    table, which holds anything.
+
+    `>=`, not the `>` the inline comparison used: dp_host_plan refuses on `worst > mem_avail`, so a plan that says an
+    exact fit HOLDS and a gate that said it does not would contradict each other at exactly the boundary -- and the
+    boundary is the only place the difference is visible. An exact fit is tight, not impossible; MemAvailable already
+    excludes what is pinned.
+    """
+    return bool(table == 0 or avail >= table * max(1, n))
 
 
 def dense_pattern():
@@ -131,15 +159,34 @@ def check(model_dir, arms):
         table = ple_table_bytes(cfg) if cfg.get("ngram_vocab_size_base") else 0
         # 4 bit is not a quarter of fp8: MXFP4 pays 0.5 B/element for e2m1 plus 1/32 B/element for the e8m0
         # group scale, so 0.53125 B/element against fp8's 1.
-        note("host_ram", avail > table or table == 0,
-             f"MemAvailable {avail / GIB:.1f} GiB, /dev/shm free {shm / GIB:.1f} GiB, "
-             f"PLE table {table / GIB:.2f} GiB fp8 -> {table * 0.53125 / GIB:.2f} GiB at MXFP4 "
-             f"(saves {(table * (1 - 0.53125)) / GIB:.2f} GiB)")
+        #
+        # INSTANCES multiplies the table, and the arithmetic is dp_host_plan's rather than a second copy of it here:
+        # N engines are modelled as N replicas with sharing OFF, because two engines do not map the same host pages
+        # -- `dp_shared_memory` shares between co-located DP ranks of ONE engine, which is not this. Asked plainly:
+        # on this box (93.85 GiB total, MemAvailable 15.4, table 19.07 fp8) one table fits today's engine and four
+        # need 76.28, which is why "four independent instances" is a gate result and not a preference.
+        n = max(1, int(os.environ.get("INSTANCES", "1") or 1))
+        plan = dp_host_plan(table=table, dp=n, tp=tp_of(), dp_shared_memory=False,
+                            shm_avail=shm, mem_avail=avail)
+        need = table * n
+        # Built as a string, not one f-string: the `if table` guard applied to a bare concatenation binds to the
+        # WHOLE expression, so a checkpoint with no PLE table would have printed an empty message rather than the
+        # MemAvailable half of it.
+        msg = (f"MemAvailable {avail / GIB:.1f} GiB, /dev/shm free {shm / GIB:.1f} GiB, "
+               f"PLE table {table / GIB:.2f} GiB fp8 -> {table * 0.53125 / GIB:.2f} GiB at MXFP4 "
+               f"(saves {(table * (1 - 0.53125)) / GIB:.2f} GiB)") if table else \
+              f"MemAvailable {avail / GIB:.1f} GiB, /dev/shm free {shm / GIB:.1f} GiB, no PLE table to budget"
+        if table:
+            msg += (f"; INSTANCES={n} needs {n} x that = {need / GIB:.2f} GiB fp8 / "
+                    f"{need * 0.53125 / GIB:.2f} GiB MXFP4; headroom is {avail / table:.2f} tables")
+            if n > 1:
+                msg += f" [{plan['why']}]"
+        note("host_ram", host_ram_holds(avail, table, n), msg)
     except OSError:
         note("host_ram", True, "no /proc/meminfo here (not the box) -- skipped")
 
     # 4. every dense width must survive the TP split, or the pass silently converts nothing
-    tp = int(os.environ.get("TP", os.environ.get("TENSOR_PARALLEL_SIZE", "4")))
+    tp = tp_of()
     widths = {"hidden": cfg["hidden_size"], "qkv": 3 * cfg["hidden_size"], "o": cfg["hidden_size"],
               "gdn_key": cfg.get("linear_num_key_heads", 16) * cfg.get("linear_key_head_dim", 128),
               "gdn_value": cfg.get("linear_num_value_heads", 32) * cfg.get("linear_value_head_dim", 128),

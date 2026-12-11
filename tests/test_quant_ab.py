@@ -383,5 +383,87 @@ class TheDenseArmOwesTheCell(unittest.TestCase):
         self.assertIn(f"{0.10 * ratio:.1f}-{0.40 * ratio:.1f}%", self.sec)
 
 
+class TheInstancesKnob(unittest.TestCase):
+    """"Run four independent instances instead of one TP4 serve" is a host-RAM question before it is a GPU one, and
+    gate 3 of the quant pre-flight is where it is answered: INSTANCES=N charges N pinned PLE tables against
+    MemAvailable. Measured on this box (93.85 GiB total, MemAvailable 15.4-16.0 with production up, table 19.07 fp8 /
+    10.13 MXFP4): one table is today's engine, four need 76.29 fp8 / 40.53 MXFP4, and the headroom is 0.83 tables.
+    The arithmetic is dp_host_plan's (tests/test_plebudget.py pins that side); what is checked here is that the gate
+    ASKS it with sharing off and says the number out loud, because "one table shared per node" is what the default
+    would have reported for four engines -- one table, and a gate that passes.
+    """
+
+    def setUp(self):
+        self.pf = read("tools", "quant_preflight.py")
+
+    def gate(self, **env):
+        r = sh("tools/quant_preflight.py", "--selftest", interp=sys.executable, env=env)
+        line = next((ln for ln in r.stdout.splitlines() if "host_ram" in ln), "")
+        self.assertTrue(line, f"the selftest printed no host_ram gate; rc={r.returncode}\n{r.stdout[-400:]}")
+        return line
+
+    def test_the_knob_is_documented_where_someone_looking_will_find_it(self):
+        self.assertIn("INSTANCES=N", self.pf)
+        self.assertIn("per-card replicas, not DP replicas of one engine", self.pf,
+                      "the difference between N engines and N DP ranks is the whole meaning of the knob")
+
+    def test_n_engines_are_charged_n_tables_not_one_shared_table(self):
+        line = self.gate(INSTANCES="4")
+        self.assertIn("INSTANCES=4", line)
+        self.assertIn("76.29 GiB fp8", line, "4 x 19.07 must be printed; the synthetic config's table is fixed")
+        self.assertIn("40.53 GiB MXFP4", line, "and the escape hatch's price beside it")
+        self.assertIn("one table per DP replica", line,
+                      "dp_host_plan's own vocabulary for one-table-per-engine; if it says shared-per-node the gate "
+                      "asked with sharing on")
+
+    def test_the_default_is_todays_shape(self):
+        line = self.gate()
+        self.assertIn("INSTANCES=1", line)
+        self.assertIn("19.07 GiB fp8 / 10.13 GiB MXFP4", line)
+
+    def test_headroom_is_reported_in_tables_so_the_number_is_comparable(self):
+        """0.83 tables says "not even one more engine" without anyone doing the division, and it moves with the box
+        rather than being a constant someone typed. Read at INSTANCES=4 as well: headroom is a property of the free
+        RAM and the table, NOT of n -- dividing it by n would answer a different question ("how many times this many
+        engines fit") under the same word."""
+        with open("/proc/meminfo") as f:
+            mem = dict(ln.split(":")[:2] for ln in f)
+        table = 10_000_000 * 2048                                  # bytes, from the selftest's own synthetic config
+        avail_bytes = int(mem["MemAvailable"].split()[0]) * 1024    # meminfo is in kB, not KiB-squared of itself
+        want = avail_bytes / table
+        for env in ({}, {"INSTANCES": "4"}):
+            line = self.gate(**env)
+            got = float(line.split("headroom is")[1].split("tables")[0].strip())
+            self.assertAlmostEqual(got, want, delta=0.05,
+                                   msg=f"{env}: headroom should be free/table, not free/(n x table)")
+
+    def test_the_rule_holds_at_its_boundary_and_not_only_where_this_box_lives(self):
+        """The verdict's own arithmetic, at the box this box cannot reach: a box with between one and four tables free.
+        On this box both INSTANCES=1 and INSTANCES=4 read BAD (15.9 vs 19.07 and 76.29), so a comparison of the gate's
+        output against the arithmetic proves nothing here -- the multiplication has to have a boundary it can fail at."""
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        import importlib
+        qf = importlib.import_module("quant_preflight")
+        tbl = int(19.07 * 1024 ** 3)
+        cases = [(0, 1), (int(19 * 1024 ** 3), 1), (tbl + 1, 1), (tbl * 2, 4), (tbl * 4, 4), (tbl * 4 + 1, 4)]
+        for avail, n in cases:
+            with self.subTest(avail_GiB=round(avail / 1024 ** 3, 2), n=n):
+                self.assertEqual(qf.host_ram_holds(avail, tbl, n), avail >= tbl * n)
+        self.assertTrue(qf.host_ram_holds(0, 0, 4), "a checkpoint with no PLE table holds anything")
+        self.assertFalse(qf.host_ram_holds(tbl * 3, tbl, 4), "three tables free, four asked for: BAD")
+        self.assertTrue(qf.host_ram_holds(tbl * 4, tbl, 4), "four tables free, four asked for: ok")
+
+    def test_the_verdict_is_the_box_s_not_a_constant(self):
+        """OK when the tables fit, BAD when they do not -- recomputed, so this check follows a bigger box instead of
+        pinning today's BAD. On this box four engines are BAD at 15.9 GiB available; that is the finding, not a rule."""
+        with open("/proc/meminfo") as f:
+            mem = dict(ln.split(":")[:2] for ln in f)
+        avail = int(mem["MemAvailable"].split()[0]) * 1024          # kB -> bytes
+        table = 10_000_000 * 2048
+        line = self.gate(INSTANCES="4")
+        self.assertEqual(line.startswith("[ok ]"), avail >= 4 * table,
+                         f"avail {avail / 1024 ** 3:.1f} GiB vs 4 tables {4 * table / 1024 ** 3:.2f} GiB")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
