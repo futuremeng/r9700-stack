@@ -307,6 +307,81 @@ class TheDenseArmOwesTheCell(unittest.TestCase):
         self.assertIn("max-num-batched-tokens", self.sec)
         self.assertIn("memory", self.sec, "the two ways the cell can come out must both be named")
 
+    def test_the_bound_that_says_what_the_cell_can_see_is_derived_not_transcribed(self):
+        """§4b now carries a bound: in the 4x256k regime the wall is prefill, so a step's weight read is amortised
+        over 8192 tokens and dense's saving is worth ~0.1% of it -- 7.5x to 30x under the 3% threshold the section
+        sets. Every input to that bound lives in git except the receipt, so the bound is recomputed here rather than
+        believed: the receipt supplies the prefill rate, serve/native.sh supplies NBT, tools/quant_preflight.py
+        supplies the bytes-per-step split and the 4x640 GB/s spec. When the receipt is not on this box the claim in
+        the note still has to name its own numbers, because that is the only copy left.
+        """
+        receipt = os.path.join(ROOT, "bench", "results", "longwave-base-20261208", "longwave-256k.json")
+        rows = []
+        if os.path.exists(receipt):
+            with open(receipt, encoding="utf-8") as f:
+                rows = [r for r in json.load(f).get("rows", []) if r.get("wave") == 2 and "ptok" in r]
+        self.assertTrue(rows, "no wave-2 rows; the bound cannot be recomputed on this box")
+        wall = max(r["wall_s"] for r in rows)
+        rate = sum(r["ptok"] for r in rows) / wall                # box-wide prefill tokens per second
+        # The rate the NOTE quotes is the thing checked, not a literal in this file: a bound whose prose says a
+        # number the receipt does not produce is a transcription with arithmetic attached. Parsed out of §4b and
+        # compared, so a mis-copied digit fails here rather than in somebody's next reading.
+        quoted = re.search(r"\*\*([0-9,]+) tok/s box-wide\*\*", self.sec)
+        self.assertIsNotNone(quoted, "§4b should state the box-wide prefill rate it derived the bound from")
+        q = float(quoted.group(1).replace(",", ""))
+        self.assertAlmostEqual(rate, q, delta=max(1.0, q * 0.005), msg=f"the receipt says {rate:.0f} tok/s, §4b says {q:,.0f}")
+
+        native = read("serve", "native.sh")
+        # Anchored on the ASSIGNMENT NAME, the second time this exact trap has been sprung here (the MAXLEN check
+        # above caught native.sh's `32k)` case arm first): an unanchored search for the TP4 pattern finds NSEQ's line
+        # 405 and reads 32. `NBT:=` is on the line, so it is the needle.
+        nbt = int(re.search(r"\$\{NBT:=[^\n]*?echo ([0-9]+)", native).group(1))
+        self.assertEqual(nbt, 8192, "NBT moved; the bound and serve/native.sh:68's note both change")
+        steps_s = rate / nbt
+
+        pf = read("tools", "quant_preflight.py")
+        gib = 1024 ** 3
+        # per_step and dense_share are literals in the selftest's want dict (the note's own anchor); the dense bytes
+        # are COMPUTED from DENSE_PARAMS x a width, so they are parsed from the constants and cross-checked against
+        # that anchor rather than scraped as numbers that only exist after the tool runs.
+        params = float(re.search(r"(?m)^DENSE_PARAMS = ([0-9.e+-]+)", pf).group(1))
+        w16 = float(re.search(r"dense_bf16 = DENSE_PARAMS \* ([0-9.]+)", pf).group(1))
+        w4 = float(re.search(r"dense_4 = DENSE_PARAMS \* ([0-9.]+)", pf).group(1))
+        per_step = float(re.search(r'"per_step_weight_bytes_GiB": ([0-9.]+)', pf).group(1)) * gib
+        want_share = float(re.search(r'"dense_share_of_weight_traffic": ([0-9.]+)', pf).group(1))
+        tbs = float(re.search(r"BANDWIDTH_TBS = ([0-9.]+)", pf).group(1)) * 1e12
+        dense_bf16, dense_4 = params * w16, params * w4
+        self.assertAlmostEqual(dense_bf16 / gib, 2.81, delta=0.02, msg="the dense share moved; §4b's 2.81/0.75 pair is stale")
+        self.assertAlmostEqual(dense_bf16 / per_step, want_share, delta=0.002,
+                               msg="DENSE_PARAMS and the selftest's anchor disagree")
+
+        share = per_step * steps_s / tbs                          # what the weight stream occupies, box-wide
+        saving = (dense_bf16 - dense_4) * steps_s / tbs           # what taking dense to 4 bit could return
+        self.assertLess(share, 0.01, f"weight traffic is {share:.3%} of spec bandwidth, not a rounding error")
+        self.assertLess(saving, 0.005, f"dense's saving is bounded at {saving:.3%}")
+        self.assertLess(saving * 4, 0.005, "even read as per-CARD bytes it stays under half a percent")
+        self.assertAlmostEqual(saving, 0.0010, delta=0.0002, msg=f"§4b says 0.10%; the inputs give {saving:.3%}")
+        # steps/s and the step's length are quoted in §4b and are pure arithmetic on rate/NBT, so they are checked as
+        # such: a mis-copied 1.156 is a mis-copied number with a unit attached, and "0.865 s" is the same claim again
+        # in seconds. Both are derived here rather than listed as strings to find.
+        for needle in (f"{steps_s:.3f}", f"{1 / steps_s:.3f} s"):
+            self.assertIn(needle, self.sec, f"§4b quotes steps/s and the step length; it should say {needle}")
+        # Counted, not merely found: the table quotes steps/s three times (the ratio, and twice inside the two
+        # products), and rewriting ONE of them still leaves the needle present -- measured, 1.156 -> 1.566 in the
+        # first place and the check stayed green. One wrong copy of a number is a wrong number.
+        self.assertGreaterEqual(self.sec.count(f"{steps_s:.3f}"), 3,
+                                "every copy of steps/s in §4b should be the derived one")
+        for needle in (f"{q:,.0f} tok/s", "0.17%", "0.10%", "0.40%", "3%"):
+            self.assertIn(needle, self.sec, f"§4b should carry the bound it claims, as {needle}")
+        self.assertRegex(self.sec, r"function of `NBT`",
+                         "the bound depends on NBT; a bound quoted as a law is a bound waiting to be misread")
+
+    def test_the_sensitivity_is_the_same_arithmetic_not_a_second_guess(self):
+        """share goes as rate/NBT, so §4b's "at NBT=512 it would be 1.6-6.4%" has to BE 0.10% and 0.40% scaled by
+        8192/512 = 16x, rather than a second pair of numbers someone re-typed."""
+        ratio = 8192 / 512
+        self.assertIn(f"{0.10 * ratio:.1f}-{0.40 * ratio:.1f}%", self.sec)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

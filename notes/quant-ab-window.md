@@ -286,8 +286,36 @@ wave 3 silently). It warns on a differing window or `max_tokens` — the mistake
 a 262k window — and names a receipt whose waves carry failed requests, because a 4-worker wave that ran 3 workers
 has an aggregate for a box that was never there.
 
-**What settles the question.** If dense moves 4x256k by more than the ~3% it moved at concurrency, the collapse is
-not purely prefill-serialisation and `--max-num-batched-tokens` is not the whole story. If it does not move — and
+**The bound, computed before the window is spent -- and this cell cannot see dense.** The receipt's per-worker
+rows (`longwave-256k.json`, wave 2) put the whole wall in prefill, and then the arithmetic says how much of it
+dense is allowed to move:
+
+| measured | |
+|---|---|
+| TTFTs, one per stream | 28.10 / 55.26 / 82.06 / 109.26 s, spacing 27.16 s; **wall 110.29 s = the last TTFT** |
+| prefill tokens, all four | 1,044,000 -> **9,466 tok/s box-wide** |
+| steps/s, at the production `--max-num-batched-tokens 8192` | 9466 / 8192 = **1.156** (one 8192-token chunk every 0.865 s) |
+| weight traffic in that regime | 3.53 GiB x 1.156 = **4.38 GB/s**, i.e. **0.17% of the 2.56 TB/s** spec (4 x 640 GB/s) |
+| what dense's saving is worth there | (2.81 - 0.75) GiB x 1.156 = **2.55 GB/s = 0.10%**; if the 3.53 GiB is read per CARD rather than box-wide, x4 = **0.40%** |
+| the threshold §4b sets | **3%** |
+
+So the cell is short of the threshold by **7.5x to 30x**, and W4A8's dequantisation plus fp8 activation quantisation
+is a cost inside a compute-bound prefill step, not a saving -- the delta may come back negative. What settles it is
+that chunked prefill at 8192 tokens/chunk amortises one weight read over 8192 tokens; the same arm's +3.2% at
+@32x300 lives in decode steps, where a read is amortised over 16 rows instead. Two regimes, two shares of step
+time, two orders of magnitude apart -- which is why one arm's win and the other's null are the same measurement.
+
+**It is a function of `NBT`, not a law.** The share goes as prefill_rate / NBT: at `NBT=512` the same numbers give
+1.6-6.4% and dense's saving would be visible in this cell. `NBT` stayed at 8192 because 16384 measured BACKWARDS
+(cold prefill 6,787 -> 5,310 tok/s, TTFT 4.43 -> 5.66 s, `serve/native.sh:68`). To see dense at depth without
+changing `NBT`, change the preset instead: `LW_PRESETS=4x16384 LW_MAXOUT=4096` puts ~7 s of prefill against ~20 s
+of decode, which is the regime where the +3.2% should reappear.
+
+**What settles the question.** If dense moves 4x256k by more than the ~3% it moved at concurrency -- which the bound
+above says it cannot do by bandwidth -- the collapse is not purely prefill-serialisation and
+`--max-num-batched-tokens` is not the whole story. That is the wager worth the window, more than the yield: a >3%
+pass would falsify the prefill story, while a null merely confirms arithmetic already derivable from committed
+numbers. If it does not move — and
 the 3% at c32 plus number 3's 188 vs 190 both point that way — then 4-bit dense is a **memory** decision here, not
 a throughput one, and the honest sentence for the article is that the trunk's 78% share of weight bytes buys
 bandwidth headroom this regime cannot spend.
