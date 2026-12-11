@@ -132,7 +132,32 @@ the only unknown left on 120 is the 0.32 engine itself.
 * Hot-mount path: `POST /v1/load_lora_adapter {"lora_name":"s32","lora_path":".../adapters/s32"}` -> 200
   plain text; a chat completion with `"model": "s32"` returns text; `/v1/unload_lora_adapter` removes it.
 
-RESULTS_PLACEHOLDER
+Results (2026-12-11, engine 0.28.0 on 100, measured against the education line's LIVE eval engine -- their
+`run_eval.py` five-arm run had 8123 up with `VLLM_ALLOW_RUNTIME_LORA_UPDATING=1` in the serve child's
+environment and no boot modules, which is exactly the hot-mount shape this plan ships):
+
+* **Hot mount, full cycle.** `POST /v1/load_lora_adapter {"lora_name":"s32","lora_path":"/mnt/data/github/knlora-exp/adapters/s32"}`
+  -> `HTTP 200`, body the plain text `Success: LoRA adapter 's32' added successfully.` (not JSON).
+  A chat completion with `"model": "s32"` answered the course question ("编辑是出版业最重要的岗位…承上启下"
+  -- the m32full/s32 course knowledge, not generic filler) in 0.86 s total on a 3090. Then
+  `POST /v1/unload_lora_adapter {"lora_name":"s32"}` -> 200, and `/v1/models` fell back to `["base",
+  "m32full"]`. The engine's own eval had hot-mounted and answered `m32full` (rank-32 multi-book, the new
+  adapter trained the same day) the same way -- two adapters, one engine, sub-second hot swaps.
+* **Request convention.** `"model": "m32full"` and `"model": "s32"` answer; `"model": "base:m32full"`
+  returns **404** -- the education line's坑清单 item 1, reproduced on 0.28 and predicted identical on 0.32
+  by the shared router code.
+* **Boot mount, engine-level.** Our own launcher's serve line (`--enable-lora --max-loras 2
+  --max-lora-rank 64 --max-cpu-loras 2 --lora-modules m32=...`) reached full engine init on a 3090 with
+  the boot adapter in place -- weights loaded (16.0 GiB), LoRA kernels configured, torch.compile clean,
+  profile run clean -- and died only at CUDA-graph capture on a co-tenant OOM (the education line's eval
+  and trainings held both cards that afternoon; neither 3090 ever offered 21 GiB free at once). The
+  boot-mounted adapter registers into the same name registry the hot path proved above; the missing piece
+  is one answered request against it, which pi@120's run covers on the real target anyway.
+* Launcher-side verification done on the dev Mac: `DRY=1` shows the exact flags for `LORA=1` and
+  `LORA_MODULES=`; a malformed entry (`no-equals`) or a missing adapter dir refuses the launch before any
+  GPU work (and still prints the launch line under DRY); a no-LoRA launch is byte-identical to before this
+  change; `tools/recipe-check.py`'s LoRA comparison unit-checked against matching, mismatching, missing and
+  LoRA-off recipe blocks.
 
 ## 6. Handoff to pi on 120 (the on-box test)
 
