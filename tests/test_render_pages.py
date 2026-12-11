@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NODE = shutil.which("node")
@@ -161,6 +162,24 @@ class AgainstAPayload(unittest.TestCase):
         self.assertNotIn("a claim it does not make", out)
 
 
+def ring_constants():
+    """{name: value} for the ring's own numbers, as serve/webui.py spells them, or {} when a name is gone.
+
+    Read rather than written down: these assertions are about the product's rings, and a test carrying its own copy
+    of the numbers passes while the product changes underneath it. Each constant is searched for by name and its
+    absence returned as an absence, never as a default -- a default here would be the number that makes the test
+    agree with itself.
+    """
+    import re
+    src = (Path(ROOT) / "serve" / "webui.py").read_text()
+    out = {}
+    for name in ("HIST", "SLOW_STEP", "SLOW_KEEP"):
+        m = re.search(rf"(?m)^{name} = ([0-9.]+)", src)
+        if m:
+            out[name] = float(m.group(1))
+    return out
+
+
 class ThePayloadItMakesIsACompleteProof(unittest.TestCase):
     """tools/monitor-fixture.py --synth: the four things no fallback can supply and no box may be missing."""
 
@@ -193,10 +212,35 @@ class ThePayloadItMakesIsACompleteProof(unittest.TestCase):
             self.assertIn(str(bus).lower(), buses, f"faults name {bus} and no card row carries it")
 
     def test_the_two_rings_are_different_lengths(self):
-        """Pressing the 1 h button has to change something, which an empty or equal-length ring cannot prove."""
+        """Pressing the 1 h button has to change something, which an empty ring cannot prove.
+
+        The comparison used to be a point count -- len(history_slow) > len(history) -- and that inverted after a
+        sidecar restart on this box: measured 2026-12-12 at 16:49, 16 minutes after the monitor came up, the rings
+        read 70 slow against 90 fast and the assertion read as a regression in the page. The fast ring is HIST=90
+        points one per poll_s (90 s of window); the slow ring is SLOW_KEEP=240 points one per SLOW_STEP=15 s, so
+        it needs 90 x 15 s = 22.5 minutes merely to overtake the fast ring's LENGTH while already covering ten
+        times its SPAN. What the 1 h button depends on is the span, not the count, so that is what is asserted:
+        the slow ring must cover at least what the fast one covers, and must not be empty.
+        """
         st = self.payload["status"]
         self.assertGreater(len(st["history"]), 10)
-        self.assertGreater(len(st["history_slow"]), len(st["history"]))
+        self.assertGreater(len(st["history_slow"]), 5, "the 1 h ring is empty, so the button has nothing to show")
+        k = ring_constants()
+        for name in ("HIST", "SLOW_STEP", "SLOW_KEEP"):
+            self.assertIn(name, k, f"serve/webui.py no longer sets {name}; this test cannot compute a span")
+        poll = float(st.get("poll_s") or 1.0)
+        # (a) the CONFIGURATION's claim: a full hour of trend must cover at least the default view's window.
+        slow_cap, fast_cap = k["SLOW_KEEP"] * k["SLOW_STEP"], k["HIST"] * poll
+        self.assertGreaterEqual(slow_cap, fast_cap,
+                                f"the slow ring holds {slow_cap:.0f} s of trend and the fast one {fast_cap:.0f} s "
+                                f"at poll_s={poll}: the 1 h button would show LESS than the default view")
+        # (b) the LIVE claim, which is the one the restart exposed: right now, the slow ring must already cover
+        # what the fast one covers. This bites for the first SLOW_STEP*HIST seconds of a monitor's life and holds
+        # after that; it is kept because that window is exactly when a page is judged after a deploy.
+        slow_span, fast_span = len(st["history_slow"]) * k["SLOW_STEP"], len(st["history"]) * poll
+        self.assertGreaterEqual(slow_span, fast_span,
+                                f"the slow ring covers {slow_span:.0f} s and the fast one {fast_span:.0f} s: the "
+                                f"1 h view is SHORTER than the default one at this uptime")
 
     def test_it_fills_gaps_only(self):
         st = self.payload["status"]
