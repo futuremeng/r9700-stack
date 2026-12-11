@@ -85,3 +85,69 @@ need nothing from the box beforehand.
 Downtime clock rules for the run: start it at `serve/native.sh`'s kill, stop it when production answers `/health`
 again; T1's two boots and T2's two boots each count against their row above; if the box comes up warm (graphs
 cached, pack resident), the reserve is real slack and T3 can run the same evening.
+## The ladder's result: 2026-12-11 -- it did not spend a boot. Both T-rows are unmeasured; TP4 never left.
+
+Collected from the dev Mac over key auth (`jiulu@192.168.1.120`, working as of 2026-12-11 08:54 UTC -- the access
+note above is closed), read-only: no GPU touched, nothing restarted. The task was to bank T1/T2's numbers; the
+finding is that **neither T1 nor T2 ever booted on this box**, and the ladder's 2 h budget is unspent.
+
+### The one fact that decides everything
+
+| check | reading | what it says |
+|---|---|---|
+| engine process start | `pid 254050`, **Tue Dec 8 03:00:06 2026**, up 3 d 05:56 h at collection time | `serve/native.sh` kills this process on every boot. No restart since 12-08 03:00 means **no DFlash2 boot and no TP2 replica boot has ever happened** -- T1 needs two, T2 needs two |
+| what that engine runs | TP4, `--max-model-len 262144`, MTP=2, graphs to 256, kv fp8_e4m3, `Qwen4-35B-A3B-FP8-Abliterated-shim`, :8180 | production shape, verbatim, uninterrupted for 3+ days |
+| liveness | `/health` 200 on :8180 and :8080, GPUs 100 %, request journal appending (9,007 entries at collection) | production is not merely up, it is serving |
+| host RAM | 78 / 93 GiB used, 15 available, 55 in shared (PLE pinning + engine) | T2's abort line was never tested, but 15 GiB of headroom against a second engine's graphs + KV sizing is the number the next run faces |
+
+So: T1 -- **not run** (0 of 2 boots). T2 -- **not run** (0 of 2 boots). Mid-run casualties -- none, because nothing
+ran. Production TP4 256k restored -- it never left; the 12-08 03:00 boot *is* the restoration from the quant-ab
+window two days before the ladder was scheduled.
+
+### Where 12-11's console time actually went
+
+The box's pi session (2026-12-07, still open) shows 12-11 spent on repo work with `DRY=1` launches only:
+
+| commit | what it is | GPU cost |
+|---|---|---|
+| `b01766e` 00:32 | spec_ab: target checkpoint comes from this box + preflight before any boot | 0 |
+| `4396afa`/`253b897`/`658cf62` 04:29-04:31 | LoRA branch merge + tests + recipe-check against the live process | 0 |
+| `9b4aabc` 05:41 | greedy_stability answers-grader fix; run against the LIVE production engine (12/12 probes, agreement 1.00) | 0 |
+| `6fd4eb1` 07:50 | quant_ab long-wave preset fit; dense 4x256k window priced, not run | 0 |
+
+The 12-09 `spec-ab-dflash{5,7}-*` receipt dirs in `bench/results` (35 of them, present on both this box and the
+dev Mac) are **not T1 numbers**: each holds only `index.json` -- preflight/dry metadata from the rung-1 window, and
+their `model_dir` is the hardcoded Mac path `/Users/futuremeng/models/Qwen4-35B-A3B-FP8-MXFP4`, the exact default
+`b01766e` removed because it belonged to another machine. No accepted/round measurement against 2.21 exists on
+this box for DFlash2 at either `DFLASH_N`.
+
+### What the gates would have compared against (the standing baseline, all from 12-08, same engine lineage)
+
+| gate | baseline, measured | receipt |
+|---|---|---|
+| T1: `spec_yield.py` accepted/round | **2.21/step** (MTP=2, engine counters); live re-check 12-11: prose 0.852/round @width 2 (MAL 1.852), code 1.314 (MAL 2.314) -- consistent, no drift | `notes/qwen4-35b-a3b.md`; live counters |
+| T1: `quality.py 300 8` band 95.0-96.0 | GSM8K **190/200 = 95.00 %** -- at the band's floor | `bench/results/gates-base-20261208/gsm8k.log` |
+| T2: `probe32.sh` c32 cell | @32x300 **1541.0 / 1519.5 / 1510.0** tok/s agg (median 70-71 per stream); @32x1200 1610.6 / 1614.2 | `bench/results/gates-base-20261208/probe32.log` |
+| T2: host RAM abort line | 15 GiB available with ONE engine up | `free -g` 12-11 08:56 UTC |
+
+T3 also did not run: no 12-10/12-11 longwave receipt; the standing cell remains
+`bench/results/longwave-base-20261208/` (12.5 tok/s at 8x131072, 3.2 at 4x256k, prefill-serialised).
+
+### Verdict, under the 256k constraint
+
+The owner's hard constraint stands: Qwen4-35B-A3B serves **256k** (single-card 4-bit's ~100K shape is out), and the
+verdict rule was "T2 passes -> TP2 DP2 is the candidate shape; otherwise TP4 stays production."
+
+**T2 was never measured, so TP4 stays production -- and it never stopped being.** The per-card shape question
+("replicate, don't widen") is still open, and with it both levers the plan bought: DFlash2's accepted/round on our
+engine, and per-card throughput at TP2. Nothing in 12-11's repo work changes those questions; it only cleaned the
+path (`spec_ab.sh` now preflights against THIS box's pack and refuses before a boot).
+
+### What the re-run costs next window, preflighted
+
+Everything T1/T2 needs is already on the box: `~/models/Qwen4-35B-A3B-Dflash2` present (754 MiB, config +
+safetensors), `spec_ab.sh` fixed (`b01766e`), gates and baselines above committed, key auth from the dev Mac
+working so the run can be driven without the console. Budget unchanged: 40 min (T1) + 60 min (T2) + 20 reserve.
+One new number to watch at T2 step 2: 15 GiB available RAM is the abort line's input -- if the second engine's
+graph + KV sizing does not fit beside the first, the finding is written the same day and TP4's restoration is one
+`serve/native.sh` call.
