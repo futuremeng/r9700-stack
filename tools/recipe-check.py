@@ -72,7 +72,10 @@ OPERATOR_KNOBS = ("MAXLEN", "NSEQ", "NBT", "UTIL", "KVDTYPE", "MTP", "PREFIX_CAC
                   # MAX_NEW_TOKENS is on the list for the same reason NBT is: it is a clamp applied to every request
                   # that sends no max_tokens, so a serve left running from a probe of it changes the meaning of every
                   # token count the Monitor shows while its engine config looks exactly like production.
-                  "MAX_NEW_TOKENS")
+                  "MAX_NEW_TOKENS",
+                  # LORA* choose launch FLAGS the same way MM does: an ambient LORA=1 in the shell that asks the
+                  # question must not move the production answer.
+                  "LORA", "LORA_MODULES", "LORAS", "LORARANK", "LORACPU")
 
 
 def clean_env(extra=None):
@@ -156,6 +159,20 @@ def compare(cmd, config, meta):
     mtp_prod = json.loads(args.get("--speculative-config", "{}")).get("num_speculative_tokens") if         "--speculative-config" in args else None
     if mtp_prod is not None and meta.get("mtp") is not None and str(mtp_prod) != str(meta.get("mtp")):
         dev.append({"key": "num_speculative_tokens", "production": mtp_prod, "engine": None, "meta": meta.get("mtp")})
+    # LoRA (education line): the caps live nested in the recipe's `lora` object and the engine's measured config
+    # hides its lora_config nested too, so no flat key answers them -- the launcher's flags and the recipe's
+    # nested object are the two faces compared here. Recipes written before the lora field existed carry no
+    # `lora` key, and a missing key is not a deviation: only a present, disagreeing one is.
+    lora_meta = meta.get("lora")
+    if isinstance(lora_meta, dict):
+        want_lora = "--enable-lora" in flags
+        if str(lora_meta.get("enable_lora")).lower() in ("true", "1", "false", "0") \
+                and (str(lora_meta.get("enable_lora")).lower() in ("true", "1")) != want_lora:
+            dev.append({"key": "enable_lora", "production": want_lora, "engine": None, "meta": lora_meta.get("enable_lora")})
+        for flag, mk in (("--max-loras", "max_loras"), ("--max-lora-rank", "max_lora_rank"),
+                         ("--max-cpu-loras", "max_cpu_loras")):
+            if flag in args and mk in lora_meta and str(lora_meta[mk]) != str(args[flag]):
+                dev.append({"key": mk, "production": args[flag], "engine": None, "meta": lora_meta[mk]})
     # What a request may COMMIT is the fourth face, and the one the engine publishes least: --override-generation-
     # config reaches a min() in vLLM's get_max_tokens, so a serve left running from a MAX_NEW_TOKENS probe answers
     # every uncapped request at the probe's length while every measured knob still reads production. 0 and "the flag

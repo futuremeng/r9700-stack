@@ -857,6 +857,48 @@ if [ -n "${R9K_DENSE_MXFP4:-}" ] && [ "${VLLM_DISABLE_COMPILE_CACHE:-0}" != 1 ];
   echo "       post-load dtype swaps; reusing production's graph crashes at profile_run -- measured 2026-12-08)"
 fi
 
+# LoRA injection (education line -- notes/lora-injection.md). LORA=1 turns the route on with no static adapters
+# (hot-mount only); LORA_MODULES=names=paths pins adapters at boot. Both are stock vLLM flags; the one piece the
+# flags do NOT carry is the router gate for POST /v1/load_lora_adapter -- vllm/entrypoints/serve/lora/api_router.py
+# only attaches that router when VLLM_ALLOW_RUNTIME_LORA_UPDATING=1, and the process environment a serve inherits
+# is not something the caller's shell guarantees (the education harness passes it explicitly for the same reason).
+# Exported HERE so both the exec line and the recipe's env snapshot see it. Request convention after mount:
+# model=<lora_name> -- the adapter registers under its own name, never base:lora_name (that 404s).
+#
+#   LORA=1 LORA_MODULES=course_s32=/home/jiulu/models/lora/s32 GPUS=0 TP=1 PORT=8181 bash serve/native.sh
+#   LORAS=2 LORARANK=64 LORACPU=2  defaults; the values the education eval harness runs with (its --max-loras 2
+#   --max-lora-rank 64 --max-cpu-loras 2 line in KnowledgeLora/run_eval.py) -- rank 32 adapters fit the 64 cap.
+: ${LORAS:=2}; : ${LORARANK:=64}; : ${LORACPU:=2}
+if [ "${LORA:-0}" = 1 ] || [ -n "${LORA_MODULES:-}" ]; then
+  ARGS+=(--enable-lora --max-loras "$LORAS" --max-lora-rank "$LORARANK" --max-cpu-loras "$LORACPU")
+  if [ -n "${LORA_MODULES:-}" ]; then
+    # One --lora-modules flag, space-separated name=path entries (vllm's LoRAModulePath parser).
+    _LM_OK=1; _LM_VALUES=()
+    IFS=, read -r -a _LM_LIST <<< "$LORA_MODULES"
+    for _m in "${_LM_LIST[@]}"; do
+      [ -z "$_m" ] && continue
+      case "$_m" in *=*) ;; *) echo "refusing: LORA_MODULES entry '$_m' has no name=path" >&2; _LM_OK=0 ;; esac
+      _p=${_m#*=}
+      if [ ! -d "$_p" ]; then
+        echo "refusing: adapter path '$_p' (entry '$_m') is not a directory on this box" >&2; _LM_OK=0
+      fi
+      _LM_VALUES+=("$_m")
+    done
+    if [ "$_LM_OK" != 1 ] && [ "${DRY:-0}" != 1 ]; then exit 2; fi
+    [ "${#_LM_VALUES[@]}" -gt 0 ] && ARGS+=(--lora-modules "${_LM_VALUES[@]}")
+  fi
+  export VLLM_ALLOW_RUNTIME_LORA_UPDATING=1
+  # The recipe's LoRA face: what the flags carry, which adapters were pinned at boot, and the env name the
+  # hot-mount router is gated on -- so a recipe file answers what the engine's measured config does not.
+  _LMNAMES=$(IFS=,; echo "${_LM_VALUES[*]%%=*}" | sed 's/,/, /g')
+  LORA_REC=$(printf '{"enable_lora": true, "max_loras": %d, "max_lora_rank": %d, "max_cpu_loras": %d, "boot_modules": [%s], "hot_mount": "VLLM_ALLOW_RUNTIME_LORA_UPDATING=1, requests use model=<lora_name>"}' \
+    "$LORAS" "$LORARANK" "$LORACPU" "${_LMNAMES:+$(printf '"%s",' ${_LM_VALUES[*]%%=*} | sed 's/,$//')}")
+  echo "r9700: LoRA on -- enable-lora, max_loras=$LORAS max_lora_rank=$LORARANK max_cpu_loras=$LORACPU, hot-mount route live${LORA_MODULES:+, boot modules: ${_LM_VALUES[*]}}"
+  echo "       requests address an adapter as model=<lora_name>; unload with POST /v1/unload_lora_adapter"
+else
+  LORA_REC='{"enable_lora": false}'
+fi
+
 # PROF=1: attach the torch profiler so POST /start_profile + /stop_profile exist (bench/weight_bytes.py needs them;
 # without this flag that route is not registered at all and it gets a 404 -- measured 2026-12-07 on the production
 # serve, which is why its weight_bytes rows failed with no receipt while depth_curve and probe32 came back fine).
@@ -944,6 +986,7 @@ if [ "${WEBUI:-0}" = 1 ] || [ "${WEBUI:-}" = same ]; then
       mm_if_on="MM_IMAGE=${MM_IMAGE} MM_VIDEO=${MM_VIDEO} MM_MAX_PIX=${MM_MAX_PIX} MM_MIN_PIX=${MM_MIN_PIX} MM_EMBEDS=${MM_EMBEDS} MM_TP_MODE=${MM_TP_MODE}" \
       mm_limits="$([ "$MM" = 1 ] && echo "image ${MM_IMAGE}, video ${MM_VIDEO}, ${MM_MAX_PIX} px (~$((MM_MAX_PIX / 1024)) tokens) shared by one turn, each picture at least ${MM_MIN_PIX} px (~$((MM_MIN_PIX / 1024)) tokens)" \
                      || echo "image 0, video 0 (--language-model-only)")" \
+      lora="$LORA_REC" \
       env="$(r9k_env_json)" extra="${EXTRA:-}"
   fi
   if [ "${DRY:-0}" = 1 ] || [ "${METAONLY:-0}" = 1 ]; then

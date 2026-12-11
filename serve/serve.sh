@@ -41,6 +41,31 @@ for v in $(env | grep -o '^R9K_[A-Z0-9_]*'); do MNT+=(-e "$v=${!v}"); done
 # and every VLLM_* variable (stock vLLM env knobs, e.g. VLLM_KV_CACHE_LAYOUT)
 for v in $(env | grep -o '^VLLM_[A-Z0-9_]*'); do MNT+=(-e "$v=${!v}"); done
 ARGS=()
+# LoRA injection (education line -- notes/lora-injection.md): same knobs as serve/native.sh. LORA=1 opens the
+# hot-mount route, LORA_MODULES=name=path[,name=path] pins boot adapters. The adapter paths are HOST paths, so
+# each gets a read-only mount or the engine inside the container cannot see it; VLLM_ALLOW_RUNTIME_LORA_UPDATING
+# is exported before the VLLM_* forwarding loop below picks it up into DOCKER_ARGS. Requests address an adapter
+# as model=<lora_name>.
+: ${LORAS:=2}; : ${LORARANK:=64}; : ${LORACPU:=2}
+if [ "${LORA:-0}" = 1 ] || [ -n "${LORA_MODULES:-}" ]; then
+  ARGS+=(--enable-lora --max-loras "$LORAS" --max-lora-rank "$LORARANK" --max-cpu-loras "$LORACPU")
+  if [ -n "${LORA_MODULES:-}" ]; then
+    _LM_VALUES=()
+    IFS=, read -r -a _LM_LIST <<< "$LORA_MODULES"
+    for _m in "${_LM_LIST[@]}"; do
+      [ -z "$_m" ] && continue
+      case "$_m" in *=*) ;; *) echo "refusing: LORA_MODULES entry '$_m' has no name=path" >&2; [ "${DRYRUN:-0}" = 1 ] || exit 2 ;; esac
+      _p=${_m#*=}
+      if [ ! -d "$_p" ]; then
+        echo "refusing: adapter path '$_p' (entry '$_m') is not a directory on this box" >&2; [ "${DRYRUN:-0}" = 1 ] || exit 2
+      fi
+      MNT+=(-v "$_p:$_p:ro")
+      _LM_VALUES+=("$_m")
+    done
+    [ ${#_LM_VALUES[@]} -gt 0 ] && ARGS+=(--lora-modules "${_LM_VALUES[@]}")
+  fi
+  export VLLM_ALLOW_RUNTIME_LORA_UPDATING=1
+fi
 # ATTN=<backend> (e.g. TRITON_ATTN) for the target; DRAFT_ATTN=<backend> for a separate drafter (must support
 # full cudagraphs or vLLM runs the draft eagerly)
 [ -n "$ATTN" ] && ARGS+=(--attention-backend "$ATTN")
