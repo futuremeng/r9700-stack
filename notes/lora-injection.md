@@ -153,6 +153,11 @@ environment and no boot modules, which is exactly the hot-mount shape this plan 
   and trainings held both cards that afternoon; neither 3090 ever offered 21 GiB free at once). The
   boot-mounted adapter registers into the same name registry the hot path proved above; the missing piece
   is one answered request against it, which pi@120's run covers on the real target anyway.
+* **The 100 contention note for whoever reruns this:** both 3090s are a shared shelf -- GPU0 carries Haru
+  (primary voice) and the eval engine alternates, GPU1 carries the education line's train/eval queue and the
+  MinerU-Popo on-demand worker. A Qwen3-8B LoRA serve needs ~20 GiB on ONE card (0.92 utilization, 8k
+  context); the launch recipe waits for that much free VRAM (`/tmp/lora_wait_launch.sh` on 100 is that
+  watcher, in the shape a slot runner would use).
 * Launcher-side verification done on the dev Mac: `DRY=1` shows the exact flags for `LORA=1` and
   `LORA_MODULES=`; a malformed entry (`no-equals`) or a missing adapter dir refuses the launch before any
   GPU work (and still prints the launch line under DRY); a no-LoRA launch is byte-identical to before this
@@ -162,8 +167,9 @@ environment and no boot modules, which is exactly the hot-mount shape this plan 
 ## 6. Handoff to pi on 120 (the on-box test)
 
 You are `jiulu@192.168.1.120` (`jiulu-9700`), key auth works from the dev Mac; from the box itself you are
-at home. Repo is `~/r9700-stack` (git; pull this tree's branch before launching -- it carries the LoRA knobs
-above). Production is Qwen4-35B-A3B TP4 256k on all four cards at UTIL 0.96: **there is no free VRAM for a
+at home. Repo is `~/r9700-stack` (git, on `master` @ 562674d). **This tree's branch is already pushed to the
+box**: `futuremeng/feat-course-lora-injection` (also on atomgit) -- `git fetch && git checkout
+futuremeng/feat-course-lora-injection` brings in the LoRA knobs above plus this note. Production is Qwen4-35B-A3B TP4 256k on all four cards at UTIL 0.96: **there is no free VRAM for a
 second engine**, so the test needs the downtime clock -- start it at the production kill, stop it when
 production answers `/health` again (percard-plan rules). Two boots total:
 
