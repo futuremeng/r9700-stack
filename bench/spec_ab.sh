@@ -13,6 +13,9 @@
 #                               "did the pack pass?" is worth asking before any of that
 #          DFLASH=$HOME/models/Qwen4-35B-A3B-Dflash2 DFLASH_N=7 EAGER=1
 #
+# The target checkpoint is MODEL_DIR, defaulting to this box's MODEL from serve/lib/localenv.sh (then the repo's).
+# It is checked in pre-flight and handed to the launch as MODEL when LAUNCH=1, so the receipt names what booted.
+#
 # WHAT THE ARMS ARE (notes/reaching-16.md):
 #   mtp2     the production drafter. Baseline, and the only arm that is not a boot of something new.
 #   dflash7  DFlash2's own block: 1 anchor + 7 proposals = 8 rows. Never booted on this box before 2026-12-09.
@@ -35,7 +38,55 @@ cd "$ROOT" || exit 1
 PY=${PY:-python3}
 [ -x "$HOME/venv-r9700/bin/python3" ] && PY=${PY_OVERRIDE:-$HOME/venv-r9700/bin/python3}
 BASE=${BASE:-http://127.0.0.1:8180}
-MODEL_DIR=${MODEL_DIR:-$HOME/models/Qwen4-35B-A3B-FP8-MXFP4}
+
+# ---- where the target checkpoint comes from, and who said so
+#
+# This script was the one launcher in the repo that did NOT source serve/lib/localenv.sh, and it showed as a
+# hardcoded default belonging to ANOTHER box: `MODEL_DIR=${MODEL_DIR:-$HOME/models/Qwen4-35B-A3B-FP8-MXFP4}`.
+# Measured 2026-12-10 on the 4-card box (192.168.1.120), which serves .../Qwen4-35B-A3B-FP8-Abliterated-shim and
+# has no FP8-MXFP4 directory at all:
+#
+#     $ PREONLY=1 bash bench/spec_ab.sh mtp2
+#       target    /home/jiulu/models/Qwen4-35B-A3B-FP8-MXFP4      <- does not exist here
+#       pre-flight (no GPU: pack, block width, eager requirement, one drafter at a time)
+#         clean: nothing above needs fixing before a boot          <- and it said so
+#
+# Two defects in that one screen. The target was never checked for existence, so the cheapest question -- "is there
+# anything to boot" -- went unasked while the expensive ones were asked. And with LAUNCH=1 the path was not handed
+# to the launch either: relaunch.sh's env line names no MODEL and native.sh resolves its own from the box file, so
+# a receipt could record one checkpoint while the boot used another -- which is exactly what this script's own
+# header promises against ("a number quoted in a note has to be traceable to the build and the launch that produced
+# it"). Both are fixed below: localenv fills MODEL as a default, the pre-flight checks the directory, and LAUNCH=1
+# exports MODEL="$MODEL_DIR" so the receipt names what booted.
+#
+# Provenance is recorded because "which checkpoint" is only half the claim; "who chose it" is the other half, and
+# serve/lib/ports.sh already prints that per name for ports.
+_md_typed=0; [ -n "${MODEL_DIR:-}" ] && _md_typed=1
+_model_typed=0; [ -n "${MODEL:-}" ] && _model_typed=1
+_mtp_typed=0; [ -n "${MTP:-}" ] && _mtp_typed=1
+. "$ROOT/serve/lib/localenv.sh"
+MODEL_DIR=${MODEL_DIR:-${MODEL:-$HOME/models/Qwen4-35B-A3B-FP8-MXFP4}}
+if [ "$_md_typed" = 1 ]; then MODEL_SRC="typed as MODEL_DIR"
+elif [ "$_model_typed" = 1 ]; then MODEL_SRC="typed as MODEL"
+elif [ -n "${MODEL:-}" ] && grep -qE '^[[:space:]]*(export[[:space:]]+)?MODEL=' \
+       "${LOCAL_ENV:-$HOME/.config/r9700-stack/native.env}" 2>/dev/null; then
+  MODEL_SRC="this box's env file (${LOCAL_ENV:-native.env})"
+else MODEL_SRC="repo default"; fi
+# MTP gets the same treatment, and it is not decoration: native.sh's own guard (serve/native.sh ~810) refuses a
+# launch carrying DFLASH *and* a non-empty MTP, so on a box whose env file says MTP=2 -- this one does, line 118 --
+# the dflash arm is refused by native.sh at boot unless MTP=0 is passed explicitly. Before localenv was sourced,
+# spec_ab saw MTP unset, said "clean", and spent the gate to find that out.
+# native.sh's own spelling of "no drafter", mirrored (serve/native.sh ~809: `case "${MTP,,}" in 0|off|none) MTP= ;;
+# esac`). Without it, `MTP=0 bash bench/spec_ab.sh dflash7` -- the fix this very script prints one screen lower --
+# was refused as two drafters. The raw value is kept for display: "MTP=0 (typed)" and "MTP unset" are different
+# facts about a run, even though both mean no MTP drafter.
+_mtp_raw=${MTP:-}
+case "${_mtp_raw,,}" in 0|off|none) MTP= ;; esac
+if [ "$_mtp_typed" = 1 ]; then MTP_SRC="typed"
+elif grep -qE '^[[:space:]]*(export[[:space:]]+)?MTP=' \
+       "${LOCAL_ENV:-$HOME/.config/r9700-stack/native.env}" 2>/dev/null; then
+  MTP_SRC="this box's env file"
+else MTP_SRC="native.sh's default"; fi
 DFLASH=${DFLASH:-}
 DRY=${DRY:-0}; LAUNCH=${LAUNCH:-0}; DEPTH=${DEPTH:-0}; PROBE=${PROBE:-0}; COMPARE=${COMPARE:-}
 DEPTH_POINTS=${DEPTH_POINTS:-8192,32768,131072}
@@ -55,7 +106,7 @@ fi
 LABEL=${1:-$ARM}
 OUT=${OUT:-$HERE/results/spec-ab-$LABEL-$TS}
 
-ARM_ENV="MTP=${MTP:-<unset, native.sh default 2>} DFLASH=${DFLASH:-<unset>} DFLASH_N=$DFLASH_N \
+ARM_ENV="MTP=${_mtp_raw:-<unset>}[${MTP_SRC}] DFLASH=${DFLASH:-<unset>} DFLASH_N=$DFLASH_N \
 EAGER=${EAGER:-<unset>} SPEC_EXTRA=${SPEC_EXTRA:-<unset>} CTX=${CTX:-<unset>} NSEQ=${NSEQ:-<unset>}"
 
 say () { printf '\n=== %s\n' "$*"; }
@@ -125,8 +176,32 @@ PY
       echo "         python3 -c \"import json;print(json.load(open('$DFLASH/config.json')).keys())\""
     fi
   fi
+  # The target is a directory this box can boot. Checked because it was not checked: the pre-flight asked about
+  # packs, widths and graph modes -- everything that costs a boot to get wrong EXCEPT whether there is anything to
+  # load -- and printed "clean" over a path that did not exist on this box.
+  if [ -d "$MODEL_DIR" ]; then
+    echo "  target $MODEL_DIR  ($MODEL_SRC)"
+    [ -f "$MODEL_DIR/config.json" ] || { echo "  BAD  $MODEL_DIR has no config.json -- MODEL_DIR is a directory that"
+      echo "       is not a checkpoint. Fix: MODEL_DIR=\$HOME/models/<the pack> bash bench/spec_ab.sh $LABEL"; bad=1; }
+    ls "$MODEL_DIR"/*.safetensors >/dev/null 2>&1 || { echo "  BAD  $MODEL_DIR carries no *.safetensors -- a partial"
+      echo "       download, or a directory holding only configs"; bad=1; }
+  else
+    echo "  BAD  the target is not a directory: $MODEL_DIR  ($MODEL_SRC)"
+    echo "       ls -d \$HOME/models/Qwen4-35B-A3B-* to see what this box has. Fix:"
+    echo "         MODEL_DIR=\$(ls -d \$HOME/models/Qwen4-35B-A3B-* | head -1) bash bench/spec_ab.sh $LABEL"
+    bad=1
+  fi
   if [ -n "$DFLASH" ] && [ -n "${MTP:-}" ]; then
-    echo "  BAD  two drafters: DFLASH and MTP=$MTP. native.sh refuses this too -- one drafter at a time."; bad=1
+    echo "  BAD  two drafters: DFLASH and MTP=$MTP ($MTP_SRC). native.sh refuses this too -- one drafter at a time"
+    echo "       (serve/native.sh ~810), so the boot would have died here after the gate had already run."
+    if [ "$_mtp_typed" = 1 ]; then
+      echo "       Fix: MTP=0 bash bench/spec_ab.sh $LABEL   (you typed it, so clear it)"
+    else
+      echo "       Fix: MTP=0 bash bench/spec_ab.sh $LABEL   -- MTP came from the box's env file, and a default is"
+      echo "       not a drafter anybody chose for this arm; native.sh reads it the same way, so clearing it here"
+      echo "       is what makes the launch agree with the receipt."
+    fi
+    bad=1
   fi
   if [ -n "$DFLASH" ] && [ "${EAGER:-0}" != "1" ]; then
     echo "  BAD  DFLASH without EAGER=1: the aux capture appends to a Python dict inside the compiled region and"
@@ -147,7 +222,10 @@ if [ "${PREONLY:-0}" = "1" ] && [ "$DRY" != "1" ]; then
   say "serve up  ::  skipped: PREONLY=1 -- the pack passed pre-flight and nothing was launched or measured"
 elif [ "$LAUNCH" = "1" ] && [ "$DRY" != "1" ]; then
   say "launching via bench/relaunch.sh (the sanctioned way: gate, then launch, then fingerprints)"
-  LAUNCH_LABEL="spec-$LABEL" PROBE32=1 bash bench/relaunch.sh "spec-$LABEL" \
+  # MODEL is exported so the boot uses the checkpoint this receipt names. relaunch.sh's env line sets no MODEL and
+  # native.sh resolves its own from the box file; without this the two could disagree silently, which is a receipt
+  # you cannot re-derive rather than a wrong number.
+  LAUNCH_LABEL="spec-$LABEL" PROBE32=1 MODEL="$MODEL_DIR" bash bench/relaunch.sh "spec-$LABEL" \
     || { echo "relaunch failed; its log is above"; exit 1; }
 fi
 if [ "$DRY" != "1" ] && [ "${PREONLY:-0}" != "1" ]; then
@@ -247,6 +325,7 @@ say "index"
   echo "  \"ts\": \"$TS\","
   echo "  \"base\": \"$BASE\","
   echo "  \"model_dir\": \"$MODEL_DIR\","
+  echo "  \"model_dir_source\": \"$MODEL_SRC\","
   echo "  \"drafter\": \"${DFLASH:-mtp}\","
   echo "  \"draft_tokens_per_step\": $DFLASH_N,"
   echo "  \"arm_env\": \"$ARM_ENV\","

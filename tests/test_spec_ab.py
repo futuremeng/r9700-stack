@@ -10,6 +10,7 @@ differs silently is how a "before and after" ends up being two different drafter
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
@@ -30,10 +31,32 @@ def read(path):
         return f.read()
 
 
+_SCRATCH = tempfile.mkdtemp(prefix="spec-ab-tests-")
+_seq = iter(range(1, 10_000))
+atexit.register(shutil.rmtree, _SCRATCH, ignore_errors=True)
+
+
 def sh(args, env=None, cwd=ROOT):
+    """Run the script with THIS BOX's machine-local facts out of the way.
+
+    LOCAL_ENV=/dev/null because bench/spec_ab.sh sources serve/lib/localenv.sh (2026-12-10), which fills every name
+    the caller did not export from ~/.config/r9700-stack/native.env -- and this box's file sets MTP=2. So a test of
+    the script's own logic was measuring the box: `DFLASH=<pack>` came back refused as "two drafters" on every run
+    here and would have passed anywhere else. A path that is not a regular file is localenv.sh's off switch (`:=`
+    replaces an empty value too, so LOCAL_ENV="" does NOT work -- measured).
+
+    TestTargetResolution points it back at a temp file on purpose; that is the one place the box facts are the
+    subject rather than noise.
+    """
     e = dict(os.environ)
     e.pop("DFLASH", None)
     e.pop("MTP", None)
+    e["LOCAL_ENV"] = "/dev/null"
+    # Receipts go to a scratch directory unless the caller names one. Without this every PREONLY arm in this file
+    # wrote bench/results/spec-ab-<arm>-<ts>/ into the repo -- which is where the 20261209-183xxx clusters came from:
+    # that machine ran this suite, and a test run left 40-odd receipt directories beside real measurements. A
+    # directory holding nothing but an index.json is not a measurement, and it sits in the same listing as one.
+    e.setdefault("OUT", os.path.join(_SCRATCH, f"run-{next(_seq)}"))
     e.update(env or {})
     r = subprocess.run(["bash", *args], cwd=cwd, capture_output=True, text=True, env=e, timeout=180)
     return r.returncode, r.stdout + r.stderr
@@ -48,8 +71,16 @@ class TestDryRehearsal(unittest.TestCase):
             for want in ("mtp2", "spec_yield.py", "index.json would contain", "sidecars.sh STATUS"):
                 self.assertIn(want, out, f"DRY did not name {want!r}")
             self.assertTrue(os.path.isdir(f"{tmp}/x") is False, "DRY must not create the receipt directory")
-            self.assertFalse([d for d in os.listdir(os.path.join(ROOT, "bench", "results"))
-                              if d.startswith("spec-ab-mtp2")], "DRY left a directory behind")
+            # Scoped to what THIS run created. It used to assert that no spec-ab-mtp2 directory exists anywhere on
+            # the box, which fails for anyone who has ever run a real mtp2 arm -- i.e. it was green only on a machine
+            # where rung 1 had not been taken yet. A before/after snapshot still catches DRY writing (the failure it
+            # is for) without charging box history to the script.
+            res = os.path.join(ROOT, "bench", "results")
+            before = set(os.listdir(res)) if os.path.isdir(res) else set()
+            rc2, out2 = sh(["bench/spec_ab.sh", "mtp2"], {"DRY": "1", "OUT": f"{tmp}/y"})
+            self.assertEqual(rc2, 0, out2[-400:])
+            after = set(os.listdir(res)) if os.path.isdir(res) else set()
+            self.assertFalse(after - before, f"DRY left directories behind: {sorted(after - before)}")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -73,10 +104,19 @@ class TestRefusals(unittest.TestCase):
     def setUp(self):
         self.pack = tempfile.mkdtemp()
         self.empty = tempfile.mkdtemp()
+        # A target that is a checkpoint, pinned per test rather than left to the default: with LOCAL_ENV out of the
+        # way the script's own default is the repo's (`.../FP8-MXFP4`), which exists on one box and not on another,
+        # so an unpinned refusal test would be about whichever machine runs it. TestTargetResolution owns that
+        # question; these are about packs, widths and graph modes.
+        self.target = tempfile.mkdtemp()
+        with open(os.path.join(self.target, "config.json"), "w") as f:
+            json.dump({"architectures": ["Qwen4MoeForCausalLM"]}, f)
+        open(os.path.join(self.target, "model-00001-of-00002.safetensors"), "wb").close()
 
     def tearDown(self):
         shutil.rmtree(self.pack, ignore_errors=True)
         shutil.rmtree(self.empty, ignore_errors=True)
+        shutil.rmtree(self.target, ignore_errors=True)
 
     def write_pack(self, width=8):
         with open(os.path.join(self.pack, "config.json"), "w") as f:
@@ -91,11 +131,12 @@ class TestRefusals(unittest.TestCase):
 
     def test_a_first_arm_under_graphs_is_refused_and_says_what_fixes_it(self):
         self.write_pack()
-        rc, out = sh(["bench/spec_ab.sh", "dflash7"], {"DFLASH": self.pack})
+        rc, out = sh(["bench/spec_ab.sh", "dflash7"], {"DFLASH": self.pack, "MODEL_DIR": self.target})
         self.assertEqual(rc, 2)
         self.assertIn("EAGER=1", out)
         self.assertIn("SECOND one", out, "it must say which arm a graphs result belongs to")
-        rc, out = sh(["bench/spec_ab.sh", "dflash7"], {"DFLASH": self.pack, "EAGER": "1", "PREONLY": "1"})
+        rc, out = sh(["bench/spec_ab.sh", "dflash7"], {"DFLASH": self.pack, "EAGER": "1", "PREONLY": "1",
+                                                       "MODEL_DIR": self.target})
         self.assertEqual(rc, 0, out[-600:])
         self.assertIn("clean", out)
         self.assertIn("PREONLY=1", out, "the pass has to say what it did NOT spend")
@@ -103,7 +144,7 @@ class TestRefusals(unittest.TestCase):
     def test_two_drafters_at_once_is_refused(self):
         self.write_pack()
         rc, out = sh(["bench/spec_ab.sh", "dflash7"],
-                     {"DFLASH": self.pack, "MTP": "2", "EAGER": "1"})
+                     {"DFLASH": self.pack, "MTP": "2", "EAGER": "1", "MODEL_DIR": self.target})
         self.assertEqual(rc, 2)
         self.assertIn("two drafters", out)
 
@@ -112,7 +153,7 @@ class TestRefusals(unittest.TestCase):
         with open(os.path.join(self.pack, "config.json"), "w") as f:
             json.dump({"architectures": ["DFlash2DraftModel"], "hidden_size": 2048}, f)
         rc, out = sh(["bench/spec_ab.sh", "dflash7"],
-                     {"DFLASH": self.pack, "EAGER": "1", "PREONLY": "1"})
+                     {"DFLASH": self.pack, "EAGER": "1", "PREONLY": "1", "MODEL_DIR": self.target})
         self.assertEqual(rc, 0, out[-400:])
         self.assertIn("no width key found", out)
         self.assertIn("Not a failure", out)
@@ -120,9 +161,90 @@ class TestRefusals(unittest.TestCase):
     def test_a_width_the_arm_deliberately_narrows_is_a_note_and_not_a_refusal(self):
         self.write_pack(width=8)
         rc, out = sh(["bench/spec_ab.sh", "dflash5"],
-                     {"DFLASH": self.pack, "DFLASH_N": "5", "EAGER": "1", "PREONLY": "1"})
+                     {"DFLASH": self.pack, "DFLASH_N": "5", "EAGER": "1", "PREONLY": "1",
+                      "MODEL_DIR": self.target})
         self.assertEqual(rc, 0, out[-500:])
         self.assertIn("legitimate arm", out, "PixelML's N=5 must not read as a mistake")
+
+
+class TestTargetResolution(unittest.TestCase):
+    """Which checkpoint the arm measures, and who chose it.
+
+    Measured 2026-12-10 on this box: spec_ab.sh was the one launcher in the repo that did not source localenv, so its
+    default was another machine's pack (`.../FP8-MXFP4`, absent here), pre-flight printed "clean" over a path that
+    does not exist, and LAUNCH=1 handed no MODEL to relaunch.sh -- so the receipt could name one checkpoint while the
+    boot used another. A receipt you cannot re-derive is worse than a wrong number, because it looks checked.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.pack = os.path.join(self.tmp, "target-pack")
+        os.makedirs(self.pack)
+        with open(os.path.join(self.pack, "config.json"), "w") as f:
+            json.dump({"architectures": ["Qwen4MoeForCausalLM"]}, f)
+        open(os.path.join(self.pack, "model-00001-of-00002.safetensors"), "wb").close()
+        self.envfile = os.path.join(self.tmp, "box.env")
+        with open(self.envfile, "w") as f:
+            f.write(f"MODEL={self.pack}\nMTP=2\n")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_the_target_defaults_to_the_box_file_and_says_so(self):
+        rc, out = sh(["bench/spec_ab.sh", "mtp2"], {"DRY": "1", "LOCAL_ENV": self.envfile})
+        self.assertEqual(rc, 0, out[-600:])
+        self.assertIn(f"target    {self.pack}", out, "the box's MODEL must be the default target")
+        self.assertIn("this box's env file", out, "and the receipt has to say who chose it")
+        self.assertIn('"model_dir_source"', out)
+
+    def test_a_typed_target_beats_the_box_file_and_is_labelled_typed(self):
+        rc, out = sh(["bench/spec_ab.sh", "mtp2"], {"DRY": "1", "LOCAL_ENV": self.envfile,
+                                                    "MODEL_DIR": "/somewhere/else"})
+        self.assertIn("target    /somewhere/else", out)
+        self.assertIn("typed as MODEL_DIR", out)
+
+    def test_a_target_that_is_not_there_is_refused_before_the_boot(self):
+        rc, out = sh(["bench/spec_ab.sh", "mtp2"], {"PREONLY": "1", "MODEL_DIR": os.path.join(self.tmp, "absent")})
+        self.assertEqual(rc, 2)
+        self.assertIn("not a directory", out)
+        self.assertIn(os.path.join(self.tmp, "absent"), out, "the refusal must name the path it looked at")
+
+    def test_a_directory_that_is_not_a_checkpoint_is_refused_too(self):
+        bare = os.path.join(self.tmp, "bare")
+        os.makedirs(bare)
+        rc, out = sh(["bench/spec_ab.sh", "mtp2"], {"PREONLY": "1", "MODEL_DIR": bare})
+        self.assertEqual(rc, 2)
+        self.assertIn("no config.json", out)
+        self.assertIn("no *.safetensors", out, "a directory of configs alone is not a pack")
+
+    def test_a_real_target_passes_and_names_itself(self):
+        rc, out = sh(["bench/spec_ab.sh", "mtp2"], {"PREONLY": "1", "LOCAL_ENV": self.envfile})
+        self.assertEqual(rc, 0, out[-600:])
+        self.assertIn(f"target {self.pack}", out)
+
+    def test_mtp_from_the_box_file_is_a_second_drafter_and_that_is_refused(self):
+        """native.sh refuses DFLASH plus a non-empty MTP (serve/native.sh ~810), and this box's env file says MTP=2.
+
+        So the dflash arm on THIS box is refused at boot unless MTP=0 is passed -- which pre-flight now says before
+        spending the gate. The test writes its own env file because the fact belongs to a box, not to the suite.
+        """
+        pack = os.path.join(self.tmp, "dflash-pack")
+        os.makedirs(pack)
+        with open(os.path.join(pack, "config.json"), "w") as f:
+            json.dump({"block_size": 8}, f)
+        open(os.path.join(pack, "model.safetensors"), "wb").close()
+        rc, out = sh(["bench/spec_ab.sh", "dflash7"], {"PREONLY": "1", "LOCAL_ENV": self.envfile,
+                                                       "DFLASH": pack, "EAGER": "1",
+                                                       "MODEL_DIR": self.pack})
+        self.assertEqual(rc, 2)
+        self.assertIn("two drafters", out)
+        self.assertIn("MTP=0 bash bench/spec_ab.sh dflash7", out, "the fix has to be the command to run")
+        # ...and clearing it is enough: MTP=0/off/none are native.sh's own spelling of "no drafter".
+        for cleared in ("0", "off", "none"):
+            rc2, out2 = sh(["bench/spec_ab.sh", "dflash7"], {"PREONLY": "1", "LOCAL_ENV": self.envfile,
+                                                             "DFLASH": pack, "EAGER": "1",
+                                                             "MODEL_DIR": self.pack, "MTP": cleared})
+            self.assertEqual(rc2, 0, f"MTP={cleared} must clear the drafter, not be one: {out2[-400:]}")
 
 
 class TestTheDelta(unittest.TestCase):
