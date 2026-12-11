@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""tests/test_lora_store.py -- the upload's rules, checked without a serve, a GPU or an adapter on this box.
+"""tests/test_lora_store.py -- the upload end to end: the parser, the rules, and the wiring.
 
-What is under test is serve/lib/lora-store.py: the de-duplication, the guards, and the check. No serve, no GPU, no
-adapter on this box -- the rules are pure over bytes and a directory, so they are tested as such. The endpoint that
-calls them lands in the next commit and is checked there by reading the files rather than by starting a sidecar.
+Three layers, three kinds of test. TheForm reads serve/percept-api.py's parser (the one the endpoint reuses).
+TheName/TheUnpack/TheCheck/TheStore test serve/lib/lora-store.py's rules as pure functions over bytes and a
+directory -- no serve, no GPU, no adapter on this box. TheRoutes and ThePackResolution read serve/webui.py and
+serve/gateway.py the way tests/test_lora_injection.py reads the launcher, rather than starting a sidecar.
 
-Every guard is non-vacuous: put the bug back and one of these fails. Nine mutations were run against this file
-while it was written; the ones that first escaped are named where they belong (the digest's framing, the prune's
-protection, the pack cache's first comparison).
+Every guard is non-vacuous: put the bug back and one of these fails. Nine mutations were run while the rules were
+written and eleven over the wiring; the ones that first escaped are named where they belong.
 """
 
 import importlib.util
@@ -311,6 +311,142 @@ class TheStore(unittest.TestCase):
         (self.root / "course").unlink()
         out = S.listing(self.root, leaves=LEAVES, max_rank=64)
         self.assertEqual(out["orphans"], [S.digest(self.files)], "unreferenced, listed not deleted")
+
+
+class TheForm(unittest.TestCase):
+    """The parser the upload reuses (serve/percept-api.py's parse_multipart), because the multi-file case found a
+    bug in it on this box: two `-F file=@a -F file=@b` both arrive named "file", and files["file"] kept one."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("percept_api_t", ROOT / "serve" / "percept-api.py")
+        cls.api = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.api)
+
+    def body(self, parts):
+        b = b""
+        for ctype, name, fn, data in parts:
+            b += (f"--BOUND\r\nContent-Disposition: form-data; name=\"{name}\""
+                  + (f"; filename=\"{fn}\"" if fn else "")
+                  + f"\r\nContent-Type: {ctype}\r\n\r\n").encode() + data + b"\r\n"
+        return b + b"--BOUND--\r\n"
+
+    CT = "multipart/form-data; boundary=BOUND"
+
+    def test_one_file_part(self):
+        fields, files = self.api.parse_multipart(self.CT, self.body(
+            [("text/plain", "file", "a.bin", b"AAA"), ("text/plain", "name", None, b"course")]))
+        self.assertEqual(files["file"], ("a.bin", b"AAA"))
+        self.assertEqual(fields["name"], "course")
+
+    def test_two_parts_under_one_name_both_survive(self):
+        """Non-vacuous: files[name] = (fn, data) for both keeps ONE, and the upload then refuses the adapter for
+        want of a config -- which is what POST /api/lora/upload did before the suffix."""
+        _fields, files = self.api.parse_multipart(self.CT, self.body(
+            [("application/json", "file", "adapter_config.json", b"{}"),
+             ("application/octet-stream", "file", "adapter_model.safetensors", b"SAFETENSORS")]))
+        self.assertEqual(len(files), 2, files)
+        self.assertEqual(sorted(fn for fn, _ in files.values()),
+                         ["adapter_config.json", "adapter_model.safetensors"])
+        self.assertIn("file", files, "the first key must stay what the audio front reads")
+
+    def test_a_body_that_is_not_multipart_names_the_curl(self):
+        with self.assertRaises(self.api.ApiError) as cm:
+            self.api.parse_multipart("application/json", b'{"a":1}')
+        self.assertEqual(cm.exception.status, 400)
+        self.assertIn("-F file=@", cm.exception.message)
+
+
+class ThePackResolution(unittest.TestCase):
+    """lora_cfg's pack lookup, with the engine stubbed: the target-module check compares against the model the
+    serve is running, and the first version of the cache never got there at all."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("webui_t", ROOT / "serve" / "webui.py")
+        cls.web = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.web)
+
+    def setUp(self):
+        self.web._LORA_PACK.update(at=0.0, engine=None, pack=None, leaves=None)
+        self.asked = []
+        self.real = self.web.LORA_STORE.pack_from_engine
+        self.web.LORA_STORE.pack_from_engine = lambda url, timeout=10.0: (self.asked.append(url)
+                                                                         or (Path("/tmp/pack"), "Qwen4"))
+
+    def tearDown(self):
+        self.web.LORA_STORE.pack_from_engine = self.real
+
+    def test_the_first_call_asks_the_engine(self):
+        """Non-vacuous: requiring the cached engine to equal this one made the first comparison false, so the pack
+        came back None and the target check answered NOT CHECKED on a box that could have answered."""
+        c = self.web.lora_cfg("http://127.0.0.1:8180")
+        self.assertEqual(self.asked, ["http://127.0.0.1:8180"])
+        self.assertEqual(c["pack"], Path("/tmp/pack"))
+
+    def test_the_second_call_is_cached(self):
+        self.web.lora_cfg("http://127.0.0.1:8180")
+        self.web.lora_cfg("http://127.0.0.1:8180")
+        self.assertEqual(len(self.asked), 1, "the engine is asked once per ttl, not once per listing")
+
+    def test_LORA_PACK_wins_over_the_engine(self):
+        os.environ["LORA_PACK"] = "/tmp/from-env"
+        try:
+            c = self.web.lora_cfg("http://127.0.0.1:8180")
+            self.assertEqual(c["pack"], Path("/tmp/from-env"))
+            self.assertEqual(self.asked, [], "an operator's answer beats a question")
+        finally:
+            os.environ.pop("LORA_PACK", None)
+
+    def test_an_engine_that_names_no_root_says_so(self):
+        self.web.LORA_STORE.pack_from_engine = lambda url, timeout=10.0: (None, None)
+        c = self.web.lora_cfg("http://127.0.0.1:8180")
+        self.assertIsNone(c["pack"])
+        self.assertIsNone(c["leaves"], "no pack means the target check reports NOT CHECKED, not ok")
+
+
+class TheRoutes(unittest.TestCase):
+    """The wiring, read off the files rather than through a live sidecar: a route the door keys, a handler that
+    reaches the store, and a status per outcome. tests/test_lora_injection.py reads serve/native.sh the same way."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.gw = (ROOT / "serve" / "gateway.py").read_text()
+        cls.web = (ROOT / "serve" / "webui.py").read_text()
+
+    def test_the_door_routes_api_to_the_pages_sidecar(self):
+        self.assertIn('("/api/", PAGES)', self.gw)
+
+    def test_the_door_keys_a_path_it_does_not_know(self):
+        """An upload writes files off the LAN. It must be KEYED by being unknown, not by a new rule."""
+        ns = {}
+        exec(compile(self.gw.split("def auth_group")[0].rsplit("OPEN_EXACT", 1)[0] + "OPEN_EXACT = " +
+                     self.gw.split("OPEN_EXACT = ", 1)[1].split("def auth_group")[0], "gw", "exec"), ns)
+        self.assertNotIn("/api/lora/upload", ns["OPEN_EXACT"])
+        self.assertNotIn("/api/lora", " ".join(ns["OPEN_PREFIX"]))
+
+    def test_the_sidecar_answers_the_route_without_relaying_it(self):
+        self.assertIn('if path == "/api/lora/upload" or path == "/api/lora/unload":', self.web)
+        self.assertIn('if path == "/api/lora":', self.web)
+
+    def test_the_handler_checks_the_key_before_it_writes_anything(self):
+        body = self.web.split("def lora_write", 1)[1].split("# -- routing", 1)[0]
+        self.assertLess(body.index("self.want_key()"), body.index("self.read_body()"))
+
+    def test_the_statuses_split_stored_from_loaded(self):
+        body = self.web.split("def lora_write", 1)[1]
+        self.assertIn("422 if not row[\"valid\"] else 502", body)
+
+    def test_the_store_and_the_parser_are_loaded_not_copied(self):
+        self.assertIn('_load_sibling("lora_store", "lib/lora-store.py")', self.web)
+        self.assertIn('_load_sibling("percept_api", "percept-api.py")', self.web)
+        self.assertEqual(self.web.count("def parse_multipart"), 0, "the parser was copied into webui.py")
+
+    def test_the_cli_shares_the_implementation(self):
+        tool = (ROOT / "tools" / "lora_check.py").read_text()
+        self.assertIn("lora-store.py", tool)
+        self.assertIn("S.validate(", tool)
+        self.assertIn("return 4", tool, "could not run is its own exit")
 
 
 if __name__ == "__main__":

@@ -175,7 +175,11 @@ production answers `/health` again (percard-plan rules). Two boots total:
 
 **Step 0 -- bring in the adapter (placeholder until item 45 delivers).** The new adapter directory will be
 handed over (expected shape: `adapter_config.json` + `adapter_model.safetensors`, PEFT-saved, target modules
-inside Qwen4-35B-A3B's layers). Put it at `~/models/lora/<name>/`. If you are running before the 45 delivery
+inside Qwen4-35B-A3B's layers). Put it at `~/models/lora/<name>/` -- or, since no one on this box has an ssh
+account on the box that produced it, `POST /api/lora/upload` (section 7), which needs only the door's key and
+leaves the bytes in the same place. Either way, look at it first: `python3 tools/lora_check.py <path>` runs the
+endpoint's own checks (rank, target modules against the pack's index, base model) without writing anything. If you
+are running before the 45 delivery
 and want a smoke test of the mechanism only, any small LoRA whose target modules exist in the Qwen4 pack
 works; note in the receipt that it is not the course adapter.
 
@@ -199,7 +203,8 @@ Gates: `/health` up; `curl :8181/v1/models` lists the lora name; a chat completi
 `{"model": "course", "messages": [...]}` answers; `GET /api/status`'s recipe shows the `lora` block and
 `tools/recipe-check.py http://127.0.0.1:8181` reads clean.
 
-**Step 3 -- hot-mount route.** On the SAME engine (it was started hot-mount-capable):
+**Step 3 -- hot-mount route.** On the SAME engine (it was started hot-mount-capable). The engine's own route, by
+hand:
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8181/v1/load_lora_adapter \
@@ -207,7 +212,10 @@ curl -sS -X POST http://127.0.0.1:8181/v1/load_lora_adapter \
   -d '{"lora_name": "course2", "lora_path": "/home/jiulu/models/lora/<another-or-same>"}'
 ```
 
-Expect **200, plain-text body** (not JSON). Then `{"model": "course2", ...}` answers. `model=base:course2`
+Or through section 7's endpoint, which writes the bytes, checks them, and then sends this same request: `curl -F
+name=course2 -F file=@course.zip :8080/api/lora/upload`. Expect **200, plain-text body** (not JSON) from the
+engine; the endpoint wraps that as `{"engine": 200, ...}` and answers 502 when the engine did not take it, so a
+stored-but-unloaded adapter cannot read as a load. Then `{"model": "course2", ...}` answers. `model=base:course2`
 must 404 -- record that too; it is the convention the eval harness depends on. Unload with
 `/v1/unload_lora_adapter`. If the engine was started WITHOUT `LORA=1`, load returns an error naming the env
 gate -- that failure is also worth a line in the receipt.
@@ -228,7 +236,78 @@ plain-text 200 on load, the 404 for `base:name`), hot-load seconds, and any plac
 from what section 3 predicted -- a deviation here is the one thing that could still force an education-line
 retrain, so it is the headline of the report either way.
 
-## 7. What is NOT in this change
+## 7. The upload endpoint (added on 120, 2026-12-12)
+
+Step 0 above says "put it at `~/models/lora/<name>/`", which presupposes someone with an ssh account on 120. The
+adapter is produced elsewhere (section 1: the training box, the dev Mac), and measured on this box the second
+route was closed: `ssh jiulu@192.168.1.100` from 120 answers `Permission denied (publickey,password)`. So the
+delivery needs a path that asks only for the door's key.
+
+```
+POST /api/lora/upload          multipart/form-data:  name=<adapter>  file=<zip | tar.gz | adapter files>
+                               load=1 (default) hand the engine its path; load=0 store and check only
+POST /api/lora/unload          name=<adapter>  [disk=1 to unlink it and prune the digest]
+GET    /api/lora               what is on disk, per name, with the check re-run; plus the unreferenced digests
+```
+
+Reached through the door as `:8080/api/lora/upload`, answered by the pages sidecar (`serve/webui.py`, `:8181`),
+which is where the door already sends `/api/*` (`PREFIX = (("/web/", PAGES), ("/api/", PAGES))`). Four reasons it
+lands there and nowhere else:
+
+* **It is keyed without a new rule.** `serve/gateway.py`'s `auth_group` keys every path it does not know, and
+  `/api/lora/*` is not in `OPEN_EXACT` -- the door's own stated principle is that a new route is "protected by
+  being unknown". An endpoint that writes files off the LAN gets that for free.
+* **Restart the sidecar, not the engine.** The launch line stays 1000 bytes; `LORA=1` would add 65 (`--enable-lora
+  --max-loras 2 --max-lora-rank 64 --max-cpu-loras 2`, measured byte-for-byte through `DRY=1 FORCE=1`).
+* **`do_POST` already answers one non-relayed endpoint** (`/api/notify`, "our own endpoint, never relayed to the
+  serve"), with the same shape of problem: a page-side action whose answer must outlive the request.
+* **The wheel has no upload route.** `entrypoints/serve/lora/api_router.py` exposes only
+  `/v1/load_lora_adapter` and `/v1/unload_lora_adapter`, both taking `LoadLoRAAdapterRequest(lora_name, lora_path,
+  load_inplace, is_3d_lora_weight)` -- a path, never a file. Nothing is duplicated.
+
+**The store is content-addressed, because the same adapter arrives twice.** `serve/lib/lora-store.py` keeps
+`$LORA_DIR/.store/<sha256>/` and makes each name a symlink to it, so `$LORA_DIR/<name>` is what `lora_path`
+points at and two names over one adapter cost nothing. The digest is over the EXTRACTED set -- sorted (path,
+bytes) -- and not over the archive, which is what makes "zipped twice in a different order" the same adapter.
+Measured live against the production engine: a `.zip` with a top-level directory, the same two files as two
+`file=` parts, and a repeat of the first all produced `sha256 eb5642728...`, one directory in `.store`, and two
+names pointing at it. Repointing a name prunes the digest nothing points at any more; `GET /api/lora` lists what
+is left as orphans rather than deleting it, because an orphan is a fact about a request somebody made.
+
+**The check runs after the store and before the load.** Every failure this stack can predict about an adapter is
+visible in its config -- rank over `--max-lora-rank`, a target module the served pack has no layer for, a
+`base_model_name_or_path` that is not the pack on disk -- and the ones it cannot predict (does this quantised pack
+take the LoRA path at all?) only answer at load. So: store, check, **load only if the check passes**. The pack's
+leaf names come from its own `model.safetensors.index.json` (177 leaves on this box), not from a list in a note,
+and the check compares against the model the engine says it is serving (`/v1/models`' `root`), or `$LORA_PACK`.
+
+Status splits stored from loaded, which is the point:
+
+| | |
+|---|---|
+| 200 | stored and loaded (or `load=0`) |
+| 422 | stored, and the check failed -- the engine was never asked |
+| 502 | stored, valid, and the engine did not load it -- **today every upload**, since the production engine has no `--enable-lora` and answers `404 {"detail":"Not Found"}` |
+| 413 | over `LORA_MAX_MB` (512 default), checked on the assembled bytes and not only on `Content-Length` |
+| 400 | the name (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, so no `../etc`) or the parts |
+
+Every upload appends a row to `$LORA_LEDGER` (`~/logs/lora-uploads.jsonl`): name, sha256, bytes, files,
+published/deduped/shared, replaced, pruned, the checks, the engine's status and body, and why the load did or did
+not happen. The reply carries the same, so "uploaded" and "loaded" are never one word.
+
+**The same rules run before an upload.** `tools/lora_check.py <path>` loads the same module and checks a
+directory, a `.zip` or a `.tar.gz` without writing anything: `0` passed, `1` a check failed, `4` it could not run
+("invalid" and "unverified" are different facts). That is Step 0's first look at a delivered adapter, and it costs
+seconds rather than a boot.
+
+Knobs: `LORA_DIR` (`~/models/lora`), `LORA_LEDGER`, `LORA_MAX_MB` (512), `LORA_MAX_RANK` (64 -- what
+`serve/native.sh` passes as `--max-lora-rank`), `LORA_PACK`, `LORA_ENGINE`, `LORA_LOAD_TIMEOUT`.
+
+What it does NOT do: it does not boot-mount anything (that is `LORA_MODULES`, section 2), it does not validate
+the safetensors tensors against the pack's shapes (only their presence -- the shapes are vLLM's problem at load),
+and it does not survive a lost engine: the store is on disk, the loaded state is not.
+
+## 8. What is NOT in this change
 
 * No kernels, no plugin code: LoRA rides stock vLLM's path; `r9700_vllm`'s LoRA-adjacent names
   (`kv_lora_rank`, MTP `lora_rank` columns in hc.py) are a different thing that happens to share a word.

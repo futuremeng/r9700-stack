@@ -35,11 +35,13 @@ import re
 import secrets
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1179,6 +1181,69 @@ def _load_percept_usage():
 
 
 PERCEPT_USAGE = _load_percept_usage()
+
+
+def _load_sibling(name, rel):
+    """A dash-named sibling module, or None. The shape _load_percept_usage() already uses; a file name with a dash
+    in it is not importable by name, and the alternative -- copying the parser into this file -- leaves two of them.
+    Measured on this box 2026-12-12: loading serve/percept-api.py costs 0.049 s and 57 module globals, and its
+    module level is stdlib only (email, wave, http.server, subprocess), so the cost is the stat and nothing more.
+    """
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / rel)
+    if spec is None:
+        return None
+    m = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(m)
+        return m
+    except Exception:                                             # noqa: BLE001
+        return None
+
+
+# The upload's rules (serve/lib/lora-store.py) and its form parser (serve/percept-api.py's parse_multipart, the
+# stdlib MIME parser behind /v1/audio/transcriptions). Both are loaded, never copied, so a change to either reaches
+# the endpoint -- and so the endpoint and tools/lora_check.py cannot drift apart on what a valid adapter is.
+LORA_STORE = _load_sibling("lora_store", "lib/lora-store.py")
+PERCEPT_API = _load_sibling("percept_api", "percept-api.py")
+_LORA_PACK = {"at": 0.0, "engine": None, "pack": None, "leaves": None}
+
+
+def lora_cfg(engine=None, ttl=60.0):
+    """The store's knobs, pointed at THIS serve: the engine is the upstream this monitor relays to, and the pack is
+    $LORA_PACK or else the root the engine's own /v1/models reports -- checked against the model actually being
+    served, not against a path written down in a note. Cached for ttl seconds because every listing would
+    otherwise ask the engine.
+    """
+    if LORA_STORE is None:
+        return None
+    c = LORA_STORE.cfg()
+    if engine:
+        c["engine"] = engine.rstrip("/")
+    now = time.time()
+    if c["pack"] is None and now - _LORA_PACK["at"] > ttl:
+        pack, _ = LORA_STORE.pack_from_engine(c["engine"], timeout=min(c["timeout"], 10.0))
+        _LORA_PACK.update(at=now, engine=c["engine"], pack=pack, leaves=LORA_STORE.pack_leaves(pack) if pack else None)
+        # No engine-equality precondition here. The first version required _LORA_PACK["engine"] == c["engine"], and
+        # the record starts at None, so the one comparison that mattered -- the first -- was always false and the
+        # pack was never fetched: GET /api/lora reported pack=None and the target check answered "NOT CHECKED" on a
+        # box whose engine names its root in /v1/models. Found on this box 2026-12-12.
+    if c["pack"] is not None:
+        _LORA_PACK.update(at=now, engine=c["engine"], pack=c["pack"], leaves=LORA_STORE.pack_leaves(c["pack"]))
+    c["pack"] = _LORA_PACK["pack"]
+    c["leaves"] = _LORA_PACK["leaves"]
+    return c
+
+
+def lora_listing(engine=None):
+    c = lora_cfg(engine)
+    if c is None:
+        return {"error": {"message": "serve/lib/lora-store.py did not load", "type": "server"}}
+    out = LORA_STORE.listing(c["root"], leaves=c["leaves"], max_rank=c["max_rank"], pack=c["pack"])
+    out["engine"] = c["engine"]
+    out["pack"] = str(c["pack"]) if c["pack"] else None
+    out["max_rank"] = c["max_rank"]
+    return out
 
 
 def percept_defaults():
@@ -3587,6 +3652,94 @@ class H(BaseHTTPRequestHandler):
                 self.rfile.readline()
         return raw
 
+    # -- the LoRA upload: the one place a body arrives as FILES, and the de-duplicated store behind it
+    def lora_write(self, path):
+        """POST /api/lora/upload | /api/lora/unload.
+
+        Why the endpoint exists at all rather than an operator scp-ing a directory: the path vLLM wants is on THIS
+        box, and the adapter is produced on another one (notes/lora-injection.md §1: the training box, the dev
+        Mac). Someone with the door's key and no ssh account can therefore deliver an adapter, which is the whole
+        delivery problem -- and the door already groups this path KEYED (serve/gateway.py's auth_group: a path it
+        does not know is keyed, so a new route is protected by being unknown rather than by a new rule).
+
+        Why the check runs here and not only in tools/lora_check.py: the same adapter, the same rules, and the
+        answer arrives with the upload. An invalid one is STORED but NOT LOADED -- see serve/lib/lora-store.py for
+        why a failed check is kept rather than discarded.
+
+        Status: 200 stored and (asked-for) loaded, 422 stored and the check failed, 502 stored, valid, and the
+        engine did not load it, 413 over the cap, 400 the name or the parts. The split is the point: an upload
+        that reached the disk and not the model must not answer like one that reached both.
+        """
+        if not self.want_key():
+            return
+        if LORA_STORE is None:
+            return self.json(500, {"error": {"message": "serve/lib/lora-store.py did not load; the upload cannot "
+                                                        "run its rules", "type": "server"}})
+        c = lora_cfg(self.hub.cfg["upstream"])
+        raw = self.read_body()
+        declared = int(self.headers.get("Content-Length") or 0)
+        if declared and declared > c["max_bytes"]:
+            return self.json(413, {"error": {"message": f"{declared} bytes is over the "
+                                                         f"{c['max_bytes'] // 1048576} MiB cap (LORA_MAX_MB)"}})
+        try:
+            fields, parts = PERCEPT_API.parse_multipart(self.headers.get("Content-Type") or "", raw)
+        except Exception as e:                                            # noqa: BLE001 -- ApiError or the MIME parser
+            code = getattr(e, "status", 400)
+            return self.json(code, {"error": {"message": str(e), "type": getattr(e, "typ", "invalid_request_error"),
+                                              "param": getattr(e, "param", None)}})
+
+        name = (fields.get("name") or "").strip()
+        if path.endswith("/unload"):
+            bad = LORA_STORE.bad_name(name)
+            if bad:
+                return self.json(400, {"error": {"message": bad}})
+            rep = LORA_STORE.engine_unload(c["engine"], name, timeout=c["timeout"])
+            pruned, disk = [], False
+            if (fields.get("disk") or "").strip() in ("1", "true", "yes"):
+                link = c["root"] / name
+                if link.is_symlink():
+                    link.unlink()
+                    disk = True
+                pruned = LORA_STORE.prune(c["root"])
+            return self.json(200, {"name": name, "engine": rep["code"], "engine_body": rep["body"][:400],
+                                   "disk": disk, "pruned": pruned})
+
+        bad = LORA_STORE.bad_name(name)
+        if bad:
+            return self.json(400, {"error": {"message": bad}})
+        if not parts:
+            return self.json(400, {"error": {"message": "no file= part; send the adapter as one .zip/.tar.gz, or as "
+                                                         "adapter_config.json and adapter_model.safetensors in two "
+                                                         "parts. curl -F name=course -F file=@course.zip"}})
+        files, notes = {}, []
+        try:
+            if len(parts) == 1:
+                fn, data = next(iter(parts.values()))
+                files, note = LORA_STORE.unpack(fn, data, c["max_bytes"])
+                if note:
+                    notes.append(note)
+            else:
+                for fn, data in parts.values():
+                    files[Path(fn).name] = data
+                total = sum(len(v) for v in files.values())
+                if total > c["max_bytes"]:
+                    return self.json(413, {"error": {"message": f"{total} bytes is over the "
+                                                                 f"{c['max_bytes'] // 1048576} MiB cap (LORA_MAX_MB)"}})
+        except (ValueError, zipfile.Error, tarfile.Error) as e:
+            return self.json(400, {"error": {"message": f"{type(e).__name__}: {e}"}})
+
+        load = (fields.get("load") or "1").strip().lower() not in ("0", "false", "no")
+        row = LORA_STORE.put(c["root"], name, files, leaves=c["leaves"], max_rank=c["max_rank"], pack=c["pack"],
+                             engine=c["engine"], load=load, timeout=c["timeout"], ledger=c["ledger"],
+                             note="; ".join(notes) or "")
+        code = 200 if (row["valid"] and (row["loaded"] or not load)) else (422 if not row["valid"] else 502)
+        return self.json(code, {"name": name, "sha256": row["sha256"], "bytes": row["bytes"],
+                                "files": row["files"], "published": row["published"], "deduped": row["deduped"], "shared": row["shared"],
+                                "replaced": row["replaced"], "pruned": row["pruned"], "valid": row["valid"],
+                                "checks": row["checks"], "loaded": row["loaded"], "engine": row["engine"],
+                                "engine_body": row["engine_body"], "why": row["why"],
+                                "ledger": str(c["ledger"])})
+
     # -- routing
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path).path
@@ -3604,6 +3757,8 @@ class H(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             if not self.want_key():
                 return
+            if path == "/api/lora":
+                return self.json(200, lora_listing())
             r = q.get("id", [None])[0]
             if path == "/api/requests" and r:
                 d = self.hub.record_detail(r)
@@ -3630,6 +3785,8 @@ class H(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if path == "/api/notify":
             return self.notify_write()          # our own endpoint, never relayed to the serve
+        if path == "/api/lora/upload" or path == "/api/lora/unload":
+            return self.lora_write(path)        # ditto: the one place a body arrives as FILES, not tokens
         return self.forward("POST")
 
     def do_DELETE(self):
