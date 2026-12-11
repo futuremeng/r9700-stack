@@ -465,5 +465,94 @@ class TheInstancesKnob(unittest.TestCase):
                          f"avail {avail / 1024 ** 3:.1f} GiB vs 4 tables {4 * table / 1024 ** 3:.2f} GiB")
 
 
+class TheFp8ResiduesSection(unittest.TestCase):
+    """notes/qwen4-35b-a3b.md's "Where fp8 actually remains" is a SUMMARY, and a summary is the thing most likely to
+    drift: three fp8 residues (the dense trunk, the KV cache, the PLE table), each with a reason, and two tables of
+    bytes whose shares invert between capacity and traffic. So the tables are recomputed here, the knobs it names are
+    checked against the tree, and every measured figure it leans on has to exist somewhere ELSE in the repo -- a
+    summary whose number is only in the summary is a number with no source.
+    """
+
+    def setUp(self):
+        self.note = read("notes", "qwen4-35b-a3b.md")
+        i = self.note.index("## Where fp8 actually remains")
+        self.sec = self.note[i:self.note.index("## Effect, not bits", i)]
+        self.pf = read("tools", "quant_preflight.py")
+
+    def test_the_two_byte_tables_are_recomputed_not_quoted(self):
+        """Capacity and traffic split the same model in opposite directions -- experts are 83.0% of resident bytes and
+        13.3% of a step's traffic, because only top-8 of 256 are read. Both tables come from the same constants, and
+        the pair is cross-checked against the selftest's own anchors (3.53 GiB a step, dense 79.6%) so the literals
+        below are the tool's arithmetic and not a second opinion."""
+        params = float(re.search(r"(?m)^DENSE_PARAMS = ([0-9.e+-]+)", self.pf).group(1))
+        head = float(re.search(r"(?m)^HEAD_PARAMS = ([0-9.e+-]+)", self.pf).group(1))
+        gib = 1024 ** 3
+        res = {"experts": 40 * 256 * 3 * 2048 * 512 * 0.5, "trunk": params * 2, "head": head * 0.53125}
+        step = {"experts": 40 * 8 * 3 * 2048 * 512 * 0.5, "trunk": params * 2, "head": head * 0.53125}
+        rt, st = sum(res.values()), sum(step.values())
+        self.assertAlmostEqual(st / gib, 3.53, delta=0.01, msg="the tool's own anchor moved")
+        self.assertAlmostEqual(res["trunk"] / st, 0.796, delta=0.002, msg="...and the other one")
+        # Counted, not found -- the same trap as §4b's steps/s: the headline shares are quoted twice each (once in the
+        # table, once in prose or the capacity list), so rewriting ONE copy of "83.0%" left every check green. Measured
+        # 2026-12-11: mutating the first occurrence and seeing nothing fail is what this count is for.
+        expect = {f"{res['experts'] / 1e9:.2f} GB": 2, f"{res['experts'] / rt:.1%}": 2, f"{rt / 1e9:.2f} GB": 1,
+                  f"{res['trunk'] / 1e9:.2f} GB": 1, f"{res['head'] / 1e9:.2f} GB": 1,
+                  f"{step['trunk'] / gib:.2f}": 1, f"{step['experts'] / gib:.2f}": 1, f"{step['head'] / gib:.2f}": 1,
+                  f"{step['trunk'] / st:.1%}": 2}
+        for needle, times in expect.items():
+            with self.subTest(needle=needle):
+                self.assertGreaterEqual(self.sec.count(needle), times,
+                                        f"where fp8 quotes {needle!r} {times}x; it now quotes it "
+                                        f"{self.sec.count(needle)}x")
+
+    def test_every_knob_the_section_names_exists_somewhere_in_the_tree(self):
+        """The knob block was read off the live process; a knob that exists nowhere but that note is a typo."""
+        tree = self.sec + read("serve", "native.sh") + read("bench", "quant_ab.sh")
+        named = set(re.findall(r"R9K_[A-Z0-9_]+", self.sec))
+        self.assertGreaterEqual(len(named), 10, "the section should name the production residues, not a sample")
+        for knob in sorted(named):
+            with self.subTest(knob=knob):
+                hits = [p for p in ("serve/native.sh", "r9700_vllm/dense.py", "tools/quant_preflight.py",
+                                    "bench/quant_ab.sh", "r9700_vllm/__init__.py")
+                        if knob in read(*p.split("/"))]
+                self.assertTrue(hits, f"{knob} is named in the note and lives in no source file")
+
+    def test_the_measured_figures_it_leans_on_have_a_home_other_than_the_summary(self):
+        """Each of these is quoted in the section and measured elsewhere. If one is edited here and not there, the
+        section is now the only record and nobody will know which of the two is right."""
+        elsewhere = {
+            "the AOT cache collision": ("serve/native.sh", "0ffa2afb"),
+            "the crash it causes": ("serve/native.sh", "assert_size_stride(arg9_1, (3072, 2048)"),
+            "the QAT claim": ("notes/qwen4-35b-a3b.md", "about 3.6x smaller than BF16 K/V"),
+            "the allocation-only pool": ("notes/qwen4-35b-a3b.md", "2,509,549"),
+            "the falsified block size": ("notes/qwen4-35b-a3b.md", "1056 for *both* dtypes"),
+            "Octave's bytes": ("notes/qwen4-35b-a3b.md", "196 B at 3.06 b/value"),
+            "our nvfp4 per K+V token": ("notes/qwen4-35b-a3b.md", "288 B per K+V token"),
+            "the prefill bound": ("notes/quant-ab-window.md", "0.17% of the 2.56 TB/s"),
+            "the instances gate": ("notes/percard-plan.md", "76.29 GiB fp8"),
+            "the dense arm's speed": ("notes/quant-ab-window.md", "1572 vs 1523"),
+            "the dense arm's quality": ("notes/quant-ab-window.md", "94.00% (188)"),
+        }
+        for what, (path, needle) in elsewhere.items():
+            with self.subTest(what=what):
+                self.assertIn(needle, read(path), f"{what}: {needle!r} is not in {path}")
+
+    def test_the_summary_agrees_with_its_sources_where_it_repeats_them(self):
+        """The check above proves each figure has a home; this one proves the summary did not RE-state it differently.
+        Same string, in the section and in its source -- a figure that drifts by one digit in the summary is the
+        failure mode a summary actually has, and "the source still says the right thing" does not catch it."""
+        pairs = [("2,509,549", "notes/qwen4-35b-a3b.md"), ("+49.1%", "notes/qwen4-35b-a3b.md"),
+                 ("196 B at 3.06 b/value", "notes/qwen4-35b-a3b.md"), ("288 B", "notes/qwen4-35b-a3b.md"),
+                 ("1.491", "notes/qwen4-35b-a3b.md"), ("1056", "notes/qwen4-35b-a3b.md"),
+                 ("about 3.6x smaller than BF16 K/V", "notes/qwen4-35b-a3b.md"),
+                 ("0.17%", "notes/quant-ab-window.md"), ("1572 vs 1523", "notes/quant-ab-window.md"),
+                 ("76.29 GiB fp8", "notes/percard-plan.md"), ("0ffa2afb", "serve/native.sh"),
+                 ("assert_size_stride(arg9_1, (3072, 2048)", "serve/native.sh")]
+        for needle, path in pairs:
+            with self.subTest(needle=needle):
+                self.assertIn(needle, self.sec, "the summary should carry the figure, not just point at it")
+                self.assertIn(needle, read(path), f"...and so should {path}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

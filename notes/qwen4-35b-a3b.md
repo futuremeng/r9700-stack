@@ -1242,6 +1242,93 @@ backend") but **only `minimax_m3` reads it** -- no qwen4_exp use. qwen4_exp's ow
 "the optional e4m3 compressed indexer cache" (`models/qwen4_exp/common/qsa_cache.py:731-737`) while our patch deliberately
 keeps those side caches bf16. Making the indexer's compressed cache e4m3 is a candidate follow-up, unmeasured.
 
+## Where fp8 actually remains: three different things the word is standing for (read off the live process, 2026-12-11)
+
+Asked plainly -- "why fp8 and not fp4?" -- the question is really three questions, because production is not an fp8
+serve with an fp4 option. It is an fp4 serve with three fp8 residues, each for a different reason, and only one of the
+three is a speed lever. The knob list below was read from the RUNNING process (`/proc/254050/environ`, `cmdline`), not
+from a config file, so it is what this box is serving rather than what a launcher defaults to:
+
+```
+R9K_FP8_MOE_TO_MXFP4=1   R9K_TARGET_LMHEAD=mxfp4   R9K_DRAFT_LMHEAD=mxfp4
+R9K_HC_FP8=r9k   R9K_HC_FP8_DOWN=1   R9K_HC_FREE_BF16=1   R9K_FP8_BLOCK=block   R9K_FP8_QA=1   R9K_AR_QUANT=1
+R9K_MTP_QUANT_ROWS=32768   R9K_QSA_KVF8=1   --kv-cache-dtype fp8_e4m3        (no R9K_DENSE_MXFP4)
+```
+
+### 1. Weights: the biggest block is ALREADY fp4, and it is the one that matters for capacity
+
+| resident weight bytes (config arithmetic, `tools/quant_preflight.py`'s own constants) | bytes | share |
+|---|---|---|
+| **experts -- all 256, MXFP4** (`R9K_FP8_MOE_TO_MXFP4=1`) | 16.11 GB | **83.0%** |
+| dense trunk -- attn qkv/o, linear-attn in/out, shared expert (**16 bit on disk today**) | 3.02 GB | 15.6% |
+| head (`R9K_TARGET_LMHEAD=mxfp4`, and the drafter's too) | 0.27 GB | 1.4% |
+| total | 19.40 GB | |
+
+Per step the split inverts, and that inversion is the whole reason the two tables are both here: only top-8 of 256
+experts are read, so the **traffic** is dominated by the trunk.
+
+| weight bytes per step (3.53 GiB total) | GiB | share |
+|---|---|---|
+| dense trunk | 2.81 | **79.6%** |
+| experts, top-8 (MXFP4) | 0.47 | 13.3% |
+| head | 0.25 | 7.1% |
+
+So "why not fp4" on the weights means: **why not the remaining 15.6% of resident bytes / 79.6% of traffic** -- the
+dense trunk. It has an arm (`R9K_DENSE_MXFP4=1`, `r9700_vllm/dense.py::quantize_after_load`), it has been measured, and
+it is off by default for four reasons that are each checkable:
+
+| | measured |
+|---|---|
+| speed | **+3.2%** at @32x300 (1572 vs 1523, three samples each) against a sample-to-sample spread of 2.0% (base) and 1.1% (dense) -- marginal; and at depth the bound in `notes/quant-ab-window.md` §4b puts it at **0.1-0.4%**, because chunked prefill at 8192 tokens/chunk amortises one weight read over 8192 tokens (0.17% of spec bandwidth) |
+| quality | GSM8K-200 **190 -> 188**; se ~1.5 pp at n=200, so noise -- which also means it does not prove the arm is free |
+| power | 249 -> 253 W/card for +3.2% = **+1.6% per watt** |
+| cost of the arm itself | the dtype swap happens AFTER load, and vLLM's AOT compile-cache key covers model/shapes/rank but NOT which modules carry a quant method: the dense arm loaded the SAME artifact hash as production (`torch_aot_compile/0ffa2afb...`, a graph compiled against bf16 weights) and died in profile_run on `assert_size_stride(arg9_1, (3072, 2048), ...)`. Hence `VLLM_DISABLE_COMPILE_CACHE=1` for the arm -- one cold compile, and nothing written back into production's cache |
+
+### 2. KV cache: fp8_e4m3 is the LOWEST RUNG WE HAVE, not a preference
+
+This is the part with the most measured history behind it (gate G17, gate G18, and the section above about the QAT
+recipe), summarised so it stops being three places to look:
+
+| | |
+|---|---|
+| what the checkpoint was trained for | **native NVFP4 KV** -- QAT, "about 3.6x smaller than BF16 K/V", QSA indexer cache in fp8 (G17 CLAIM VERIFIED 2026-12-04; the pack agrees by absence: no `fp4`/`e2m1`/`nvfp4` string, zero KV scale tensors) |
+| what the pinned wheel accepts | AMD QSA whitelists `auto`/`bfloat16` only -- `nvfp4`, `nvfp4_4over6`, `mxfp4` AND `fp8_e4m3` all False. **fp8 runs only because `R9K_QSA_KVF8=1` walks it past those guards** |
+| what our nvfp4 KV is | **allocation-only** (G18 P1+P2 done 2026-12-04; P3 writer `amd/ops/qsa_prepare.py:_to_dst_dtype` and P4 reader `kernels/r9k_qsa.hip` unwritten). The plugin raises rather than serving garbage, and the launcher refuses `KVDTYPE=nvfp4` BEFORE the GPUs are taken (`R9K_KVF4_FORCE=1` is the escape) |
+| what allocation-level measurement says | dummy weights, TP4/32k/eager/util 0.96: pool **2,509,549 -> 3,742,105 = +49.1%** (7,620 -> 5,110 B/token/rank). Two predictions falsified: the attention block is **1056 for both dtypes** (the 448/896/1792 doubling model was Flash-Next's), and the gain is **1.491x** not 1.60/1.78 because the GDN state and the bf16 indexer caches do not shrink |
+| what upstream did meanwhile | main's AMD QSA takes fp8 natively AND ships **Octave**, a 3-4 bit KV format with **RDNA4 HIP kernels** (`rocm_octave_rdna4_attn.py`, WMMA on RDNA4): 196 B at 3.06 b/value, 216, 248 per (token, KV head) -- against our 144 B a side = **288 B at 4.5 b/value**. More bits, bigger cache, and its kernels already exist while ours are still to be written |
+
+**The recorded decision point, unchanged:** before writing `r9k_qsa_attn_f4`, weigh "port the merged Triton writer +
+write our own 4.5-bit reader" against "chase a newer wheel for a 3-3.9 bit KV that already has RDNA4 kernels".
+
+### 3. The PLE table: fp8 in HOST RAM, and the knob that made it a question
+
+19.07 GiB fp8 -> 10.13 GiB at MXFP4 (0.53125 B/element: 0.5 for e2m1 plus 1/32 for the e8m0 group scale), saving
+**8.94 GiB**. Unmeasured, and until 2026-12-11 it only mattered if someone ran more than one engine. `INSTANCES=N` in
+`tools/quant_preflight.py` turns "could we run four" into a gate result:
+
+```
+$ INSTANCES=4 python3 tools/quant_preflight.py --selftest
+[BAD] host_ram  MemAvailable 15.8 GiB, ... INSTANCES=4 needs 4 x that = 76.29 GiB fp8 / 40.53 GiB MXFP4;
+                headroom is 0.83 tables
+```
+
+Four engines at TP1 pin 19.07 GiB a rank where TP4 pins 4.77 -- same 76.29 total, so **TP degree does not buy host
+RAM back**. Which is why the 2026-12-11 decision to stay on TP4 needed no new measurement: the shape that was kept is
+the shape the RAM supports.
+
+### Capacity and speed are different levers, and only one of them is left
+
+| fp4 applied to | buys | state |
+|---|---|---|
+| experts | **capacity** -- 16.11 GB, 83.0% of resident | serving today |
+| dense trunk | **speed** | +3.2% at concurrency, 0.1-0.4% at depth; arm measured, default off |
+| KV cache | **capacity** -- +49.1% pool at allocation level, extrapolated production pool ~4.33M tokens | blocked on two kernels, and upstream Octave may pre-empt it |
+| PLE table | host RAM (only matters past one engine) | unmeasured |
+
+So on a TP4 box the largest unspent fp4 item is **KV, not weights** -- and it buys how many tokens fit, not how fast
+they arrive, which is exactly what the 4x256k regime is short of (prefill-serialised, `--max-num-batched-tokens 8192`,
+3.18 tok/s aggregate at 4x260864). That is the queue, and the Octave question above is the first step in it.
+
 ## Effect, not bits: the reproducibility gate gets a verdict-level sibling, and the DP2 verdict moves to throughput (2026-12-04)
 
 The user's push-back was correct and it caught me doing the thing this note warns about elsewhere: I disqualified the
@@ -1291,7 +1378,10 @@ MODEL=$HOME/models/Qwen4-35B-A3B-FP8-shim CTX=256k TP=2 DP=2 bash serve/native.s
 
 1. 4 cards, one engine, one served name `Qwen4-35B-A3B`, no aliases (repo policy; bench reads `/v1/models`
    through `bench/served_model.py`).
-2. FP8 pack first; NVFP4 later only if KV headroom says so.
+2. FP8 pack first; NVFP4 later only if KV headroom says so. **Refined 2026-12-11, not re-litigated:** the weights are
+   already NVFP4 where the bytes are (83.0% of resident is MXFP4 experts; the trunk's fp4 arm measures +3.2% at
+   concurrency and 0.1-0.4% at depth), so "later" is about the **KV cache**, which is blocked on a writer and a reader
+   rather than on quality. See "Where fp8 actually remains" below, and the TP4-vs-replicas decision it sides with.
 3. Bridge now via the composed dir; dismantle it when the engine moves to 0.34 (where the rename is native --
    at the known cost that the #64110 rename breaks two plugin imports; that is upgrade work, scheduled later).
 4. Every number in the launcher's `FAM=qwen4moe` block is marked UNMEASURED until this box measures it --
