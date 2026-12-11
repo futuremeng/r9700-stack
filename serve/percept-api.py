@@ -281,10 +281,18 @@ def read_body(handler, limit_bytes):
 
 
 def parse_multipart(ctype, body):
-    """(fields, files) from a multipart/form-data body, through the stdlib's own MIME parser."""
+    """(fields, files) from a multipart/form-data body, through the stdlib's own MIME parser.
+
+    Files are keyed by their PART name, which is right when there is one (`files["file"]`, what
+    /v1/audio/transcriptions reads) and wrong when there are several: two `-F file=@a -F file=@b` both arrive named
+    "file", and the second silently replaced the first. Found on this box 2026-12-12 through POST /api/lora/upload,
+    where sending adapter_config.json and adapter_model.safetensors as two parts stored one file and then refused
+    the adapter for want of a config. So a repeated part name gets a suffix (`file`, `file#2`, ...) and the first
+    key is untouched -- the audio front's `files["file"]` still reads the same entry it always did.
+    """
     msg = email.message_from_bytes(
         b"MIME-Version: 1.0\r\nContent-Type: " + ctype.encode("utf-8", "replace") + b"\r\n\r\n" + body)
-    fields, files = {}, {}
+    fields, files, seen = {}, {}, {}
     if not msg.is_multipart():
         raise ApiError(400, "this endpoint takes multipart/form-data with a file= part; the body arrived as "
                             "one part. LiteLLM and the OpenAI SDK send it correctly; a hand-rolled curl needs "
@@ -298,7 +306,9 @@ def parse_multipart(ctype, body):
         data = part.get_payload(decode=True) or b""
         fn = part.get_filename()
         if fn is not None:
-            files[name] = (fn, data)
+            n = seen.get(name, 0)
+            seen[name] = n + 1
+            files[name if n == 0 else f"{name}#{n + 1}"] = (fn, data)
         else:
             fields[name] = data.decode("utf-8", "replace").strip()
     return fields, files
