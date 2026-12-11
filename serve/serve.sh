@@ -36,16 +36,22 @@ CKEY=$( (env | grep -E '^(R9K|VLLM)_' | sort; echo "${MTP-3}${MODEL:+ $MODEL}${D
 # recommended defaults (VM with >=256 GB RAM): all experts in host memory, LRU cache on every layer, fp8 LM heads
 : ${R9K_EXPERT_CACHE_SLOTS:=270}; : ${R9K_TARGET_LMHEAD:=fp8}; : ${R9K_DRAFT_LMHEAD:=fp8}
 export R9K_EXPERT_CACHE_SLOTS R9K_TARGET_LMHEAD R9K_DRAFT_LMHEAD
-# forward every R9K_* plugin knob from the caller's environment into the container
-for v in $(env | grep -o '^R9K_[A-Z0-9_]*'); do MNT+=(-e "$v=${!v}"); done
-# and every VLLM_* variable (stock vLLM env knobs, e.g. VLLM_KV_CACHE_LAYOUT)
-for v in $(env | grep -o '^VLLM_[A-Z0-9_]*'); do MNT+=(-e "$v=${!v}"); done
 ARGS=()
 # LoRA injection (education line -- notes/lora-injection.md): same knobs as serve/native.sh. LORA=1 opens the
 # hot-mount route, LORA_MODULES=name=path[,name=path] pins boot adapters. The adapter paths are HOST paths, so
 # each gets a read-only mount or the engine inside the container cannot see it; VLLM_ALLOW_RUNTIME_LORA_UPDATING
 # is exported before the VLLM_* forwarding loop below picks it up into DOCKER_ARGS. Requests address an adapter
 # as model=<lora_name>.
+#
+# THIS BLOCK SITS ABOVE THE TWO FORWARDING LOOPS ON PURPOSE, and it did not until 2026-12-11. It arrived below
+# them -- the loops are at what was lines 40-42, the block at 44-68 -- so `export VLLM_ALLOW_RUNTIME_LORA_UPDATING=1`
+# ran AFTER the loop had already copied every VLLM_* name into MNT. Measured by replaying those exact lines in their
+# own order: MNT carried 0 entries for that name while the shell's own environment had it set to 1, and moving the
+# block above the loops makes it 1. The failure is silent and half-shaped: --enable-lora and the caps DO reach the
+# container (they are ARGS, assembled later), so the serve comes up with LoRA enabled and no router for it --
+# vllm/entrypoints/serve/lora/api_router.py only attaches POST /v1/load_lora_adapter when that variable is set in
+# the process, so every hot mount 404s inside a container whose flags say otherwise. serve/native.sh never had this:
+# its export precedes the exec line and the child inherits. tests/test_lora_injection.py holds the order.
 : ${LORAS:=2}; : ${LORARANK:=64}; : ${LORACPU:=2}
 if [ "${LORA:-0}" = 1 ] || [ -n "${LORA_MODULES:-}" ]; then
   ARGS+=(--enable-lora --max-loras "$LORAS" --max-lora-rank "$LORARANK" --max-cpu-loras "$LORACPU")
@@ -66,6 +72,10 @@ if [ "${LORA:-0}" = 1 ] || [ -n "${LORA_MODULES:-}" ]; then
   fi
   export VLLM_ALLOW_RUNTIME_LORA_UPDATING=1
 fi
+# forward every R9K_* plugin knob from the caller's environment into the container
+for v in $(env | grep -o '^R9K_[A-Z0-9_]*'); do MNT+=(-e "$v=${!v}"); done
+# and every VLLM_* variable (stock vLLM env knobs, e.g. VLLM_KV_CACHE_LAYOUT)
+for v in $(env | grep -o '^VLLM_[A-Z0-9_]*'); do MNT+=(-e "$v=${!v}"); done
 # ATTN=<backend> (e.g. TRITON_ATTN) for the target; DRAFT_ATTN=<backend> for a separate drafter (must support
 # full cudagraphs or vLLM runs the draft eagerly)
 [ -n "$ATTN" ] && ARGS+=(--attention-backend "$ATTN")
