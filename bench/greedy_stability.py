@@ -171,14 +171,57 @@ if os.environ.get("MODE") == "answers":
     ]
 
     def extract(text, kind, expect):
+        """The answer a reply gives: the last number for `num`, the LAST-occurring listed word for `word`.
+
+        Word matching is on WORD BOUNDARIES, and it was not until 2026-12-11. It used to be `text.rfind(word)`,
+        a bare substring search -- and probe 8 ("If all Bloops are Razzies ... are all Bloops definitely
+        Lazzies? yes or no", correct answer YES) came back as moved-and-wrong with answers ['no','yes']:
+
+            probe  8: agree=10/12 correct=2/12 DEFECT answers=['no', 'yes'] expect=yes|no reasoning~62
+
+        Eight raw replies, printed to settle it: the model answered **yes** in all eight (the word "yes" sits at
+        index 2 every time), and `rfind("no")` matched inside **"not"** -- this family's yes/no answers routinely
+        end with a caveat like "(Note: the reverse doesn't hold: not all Lazzies are Bloops)". So the probe was
+        reporting whether the reply happened to contain the letters n-o inside another word, and grading that as a
+        defect. Measured on the live serve at MTP=2, REPS=12: 5 of 8 replies contained "not", 3 did not, and the
+        split followed exactly.
+
+        This is the same failure the file's own header warns about -- "a gate that grades the plumbing instead of
+        the answer is worse than no gate" -- one level down: the grader was reading plumbing (substring positions)
+        where it meant to read an answer. Lookarounds rather than \b because two of the listed words start or end
+        in a non-word character (`3^4`, `4^3`).
+
+        EARLIEST occurrence wins, and getting there took three measurements because two of them were mine:
+          1. boundaries fixed but `max(hits)` kept -> probe 8 still read agree=6/12 DEFECT. Twelve raw replies
+             printed: all twelve opened "**Yes.**" at index 2, and most also carried a standalone `no` LATER inside
+             the caveat ("the converse fails: not all Lazzies are Bloops"). The last-occurrence rule read the
+             caveat as the verdict.
+          2. first positions but still `max(hits)` -> STILL wrong, and this is the part worth writing down:
+             `max` over `(pos, word)` tuples compares position FIRST, so switching pos[-1] to pos[0] changed which
+             occurrence was compared without changing WHICH WORD won. yes@2 vs no@300 still selected "no".
+             Reproduced three times (agree=7/12 correct=5/12) while 36 hand-run samples of the same question all
+             extracted "yes" -- the disagreement between my replication and the tool is what found it, because I had
+             written `y < n` by hand instead of reusing max().
+        So: earliest occurrence, smallest position. This family leads with its verdict; the residual risk is a reply
+        that echoes the question before answering (`3^4|4^3`), which is why `answers=[...]` prints per probe rather
+        than only in the summary -- an extraction that guesses wrong should be visible beside the number it made.
+        """
         if kind == "num":
             nums = re.findall(r"-?\d[\d,]*\.?\d*", text)
             if not nums:
                 return None
             return nums[-1].replace(",", "")
-        hits = [(text.lower().rfind(w.strip().lower()), w.strip()) for w in expect.split("|")]
-        hits = [(i, w) for i, w in hits if i >= 0]
-        return max(hits)[1] if hits else None
+        low = text.lower()
+        hits = []
+        for w in expect.split("|"):
+            w = w.strip().lower()
+            if not w:
+                continue
+            pos = [m.start() for m in re.finditer(rf"(?<!\w){re.escape(w)}(?!\w)", low)]
+            if pos:
+                hits.append((pos[0], w))
+        # min, not max: the tuple's first element is a position and max() would compare it -- see the docstring.
+        return min(hits)[1] if hits else None
 
     def ok(got, expect):
         if got is None:
