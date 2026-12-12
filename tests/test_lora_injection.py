@@ -166,7 +166,15 @@ class TestRecipeFace(unittest.TestCase):
         self.assertIsInstance(m, dict, "METAONLY wrote no lora object -- the launcher's face is missing")
         self.assertIs(m["enable_lora"], True)
         self.assertEqual(m["boot_modules"], ["course_s32"])
-        self.assertEqual((m["max_loras"], m["max_lora_rank"], m["max_cpu_loras"]), (2, 64, 2))
+        self.assertEqual((m["max_loras"], m["max_lora_rank"], m["max_cpu_loras"]), (2, 64, 4))
+        self.assertGreaterEqual(m["max_cpu_loras"], m["max_loras"],
+                                "max_cpu_loras below max_loras is refused AT BOOT: vllm/config/lora.py:121-126"
+                                ' raises "max_cpu_loras (%d) must be >= max_loras (%d)". The defaults used to be'
+                                " (2, 2) because KnowledgeLora/run_eval.py runs that pair, and one raised cap away"
+                                " from a refusal is not a default; the host half is the cheap half (76,755,704 B of"
+                                " adapter weights at r=32, against 4.22 GiB a slot on the device).")
+        self.assertIs(m["fully_sharded"], False, "the shard flag is off unless asked for, and the recipe says so")
+        self.assertEqual(m["boot_module_count"], 1)
 
     def test_hot_mount_only_records_an_empty_list_not_a_missing_key(self):
         m = recipe_meta({"LORA": "1"})

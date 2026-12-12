@@ -866,11 +866,28 @@ fi
 # model=<lora_name> -- the adapter registers under its own name, never base:lora_name (that 404s).
 #
 #   LORA=1 LORA_MODULES=course_s32=/home/jiulu/models/lora/s32 GPUS=0 TP=1 PORT=8181 bash serve/native.sh
-#   LORAS=2 LORARANK=64 LORACPU=2  defaults; the values the education eval harness runs with (its --max-loras 2
+#   LORAS=2 LORARANK=64 LORACPU=4  the defaults; the caps are the education eval harness's own (its --max-loras 2
 #   --max-lora-rank 64 --max-cpu-loras 2 line in KnowledgeLora/run_eval.py) -- rank 32 adapters fit the 64 cap.
-: ${LORAS:=2}; : ${LORARANK:=64}; : ${LORACPU:=2}
+#
+# THREE KNOBS, BECAUSE THE THREE NUMBERS ARE NOT THE SAME NUMBER. LORAS is how many adapters can be RESIDENT (one
+# slot each, in the punica stacks); LORACPU is how many the host keeps, i.e. how many a request can warm up to reach
+# without an eviction; LORARANK is the ceiling every adapter is padded to, and each adapter is charged its own rank,
+# not the ceiling -- measured, TP4 against production's 7.85 GiB baseline: (1,32) = 4.22 GiB, (2,64) = 16.86 GiB,
+# ratio 4.00 = (2*64)/(1*32). So a second book at rank 32 costs 4.22 GiB of card, and per BOOK the host half is the
+# cheap half: ~/models/lora/q4m32_shim/adapter_model.safetensors is 76,755,704 B (73.2 MiB) at r=32. That is why
+# LORACPU defaults to 4 and not to LORAS -- and why it may never be BELOW LORAS: vllm/config/lora.py:121-126 raises
+# "max_cpu_loras (2) must be >= max_loras (4)" at boot, so a smaller pool is not a saving, it is a refusal.
+#
+# LORASHARD=1 adds --fully-sharded-loras (vllm/config/lora.py:37, default False; engine/arg_utils.py:1589). It
+# divides the rank across TP, so the LoRA bytes divide too: (2,64) at TP4 is 16.86/4 = 4.21 GiB, the SAME as (1,32)
+# unsharded, because (2*64)/4 = 32 units. Two caveats, both read off the wheel and not guessed: it is mutually
+# exclusive with VLLM_LORA_ENABLE_DUAL_STREAM, which vllm/config/lora.py:129-134 turns OFF when both are set; and
+# upstream says TRITON is the MoE path that supports it (vllm-project/vllm#61286, fix #61301 -- the TRT-LLM LoRA path
+# asserts "add_inputs=False is only supported when fully_sharded=False" at profile_run). This box runs Triton/punica.
+: ${LORAS:=2}; : ${LORARANK:=64}; : ${LORACPU:=4}; : ${LORASHARD:=0}
 if [ "${LORA:-0}" = 1 ] || [ -n "${LORA_MODULES:-}" ]; then
   ARGS+=(--enable-lora --max-loras "$LORAS" --max-lora-rank "$LORARANK" --max-cpu-loras "$LORACPU")
+  [ "$LORASHARD" = 1 ] && ARGS+=(--fully-sharded-loras)
   if [ -n "${LORA_MODULES:-}" ]; then
     # One --lora-modules flag, space-separated name=path entries (vllm's LoRAModulePath parser).
     _LM_OK=1; _LM_VALUES=()
@@ -886,14 +903,26 @@ if [ "${LORA:-0}" = 1 ] || [ -n "${LORA_MODULES:-}" ]; then
     done
     if [ "$_LM_OK" != 1 ] && [ "${DRY:-0}" != 1 ]; then exit 2; fi
     [ "${#_LM_VALUES[@]}" -gt 0 ] && ARGS+=(--lora-modules "${_LM_VALUES[@]}")
+    # How many books a launch can hold at once, said where the books are named. Pinning more adapters than LORAS is
+    # not an error -- all of them register, and requests name any of them (model=<lora_name>) -- but only LORAS can be
+    # resident simultaneously, and the rest arrive when one is evicted. That is a scheduling fact a reader of the
+    # launch line cannot see, so it is printed rather than left to be discovered by a slow first request.
+    if [ "${#_LM_VALUES[@]}" -gt "$LORAS" ]; then
+      echo "r9700: note -- LORA_MODULES pins ${#_LM_VALUES[@]} adapters into --max-loras $LORAS slots: all register,"
+      echo "       at most $LORAS are resident at once; the rest wait for an eviction (scheduler.py:941-950 skips a"
+      echo "       request rather than admitting it past the cap)."
+    fi
+    _LMNAMES=$(IFS=,; echo "${_LM_VALUES[*]%%=*}" | sed 's/,/, /g')
+    _LMN=${#_LM_VALUES[@]}
+  else
+    _LMN=0
   fi
   export VLLM_ALLOW_RUNTIME_LORA_UPDATING=1
   # The recipe's LoRA face: what the flags carry, which adapters were pinned at boot, and the env name the
   # hot-mount router is gated on -- so a recipe file answers what the engine's measured config does not.
-  _LMNAMES=$(IFS=,; echo "${_LM_VALUES[*]%%=*}" | sed 's/,/, /g')
-  LORA_REC=$(printf '{"enable_lora": true, "max_loras": %d, "max_lora_rank": %d, "max_cpu_loras": %d, "boot_modules": [%s], "hot_mount": "VLLM_ALLOW_RUNTIME_LORA_UPDATING=1, requests use model=<lora_name>"}' \
-    "$LORAS" "$LORARANK" "$LORACPU" "${_LMNAMES:+$(printf '"%s",' ${_LM_VALUES[*]%%=*} | sed 's/,$//')}")
-  echo "r9700: LoRA on -- enable-lora, max_loras=$LORAS max_lora_rank=$LORARANK max_cpu_loras=$LORACPU, hot-mount route live${LORA_MODULES:+, boot modules: ${_LM_VALUES[*]}}"
+  LORA_REC=$(printf '{"enable_lora": true, "max_loras": %d, "max_lora_rank": %d, "max_cpu_loras": %d, "fully_sharded": %s, "boot_modules": [%s], "boot_module_count": %d, "hot_mount": "VLLM_ALLOW_RUNTIME_LORA_UPDATING=1, requests use model=<lora_name>"}' \
+    "$LORAS" "$LORARANK" "$LORACPU" "$([ "$LORASHARD" = 1 ] && echo true || echo false)" "${_LMNAMES:+$(printf '"%s",' ${_LM_VALUES[*]%%=*} | sed 's/,$//')}" "$_LMN")
+  echo "r9700: LoRA on -- enable-lora, max_loras=$LORAS max_lora_rank=$LORARANK max_cpu_loras=$LORACPU fully_sharded=$LORASHARD, hot-mount route live${LORA_MODULES:+, boot modules: ${_LM_VALUES[*]}}"
   echo "       requests address an adapter as model=<lora_name>; unload with POST /v1/unload_lora_adapter"
 else
   LORA_REC='{"enable_lora": false}'
