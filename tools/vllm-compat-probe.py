@@ -44,6 +44,12 @@ PIECES = [
     ("attn:triton3d",  "r9700_vllm.attn.triton3d",      "attention backend CUSTOM = triton-attn + split-KV spec verify"),
     ("spec:mtp",       "r9700_vllm.spec.mtp_rocm",      "MTP k>1 attention-type allowlist patch"),
     ("compat:qsa_kvfp8", "r9700_vllm.compat.qsa_kvfp8", "QSA main KV cache as fp8_e4m3 patch"),
+    ("compat:qsa_kvf4",  "r9700_vllm.compat.qsa_kvf4",  "QSA KV as nvfp4 (allocation/page math; gate G18)"),
+    ("compat:fp8_moe_mxfp4", "r9700_vllm.compat.fp8_moe_mxfp4", "R9K_FP8_MOE_TO_MXFP4=1 -- fp8 MoE experts converted to mxfp4"),
+    ("compat:fp8_linear_rowwise", "r9700_vllm.compat.fp8_linear_rowwise", "R9K_FP8_LINEAR_ROWWISE=1 -- row-wise fp8 linear path"),
+    ("spec:dmtp",       "r9700_vllm.spec.dmtp_spec",    "R9K_DMTP_DRAFT=1 -- T1 injection on the wheel's DFlash2 speculator"),
+    ("spec:dflash_allowlist", "r9700_vllm.spec.dflash_allowlist", "gate G22 -- method=dflash is not refused at config time"),
+    ("layer:dense",     "r9700_vllm.dense",             "R9K_DENSE_MXFP4 -- opt-in 4 bit for the bf16 dense trunk"),
     ("compat:mm_last_turn", "r9700_vllm.compat.mm_last_turn", "only the last chat turn's images get processed"),
     ("compat:gate",    "r9700_vllm.compat.gate",        "the launch gate's own reader"),
     ("moe:exl3_place", "r9700_vllm.moe.exl3_placement", "load-time expert placement for EXL3 packs"),
@@ -57,11 +63,25 @@ APPLY = {
     "ops": "register",
     "attn:triton3d": "register",
     "spec:mtp": "patch",
+    "spec:dflash_allowlist": "patch",
+    "spec:dmtp": "install_speculator_hook",
     "compat:qsa_kvfp8": "patch",
+    "compat:qsa_kvf4": "patch",
+    "compat:fp8_moe_mxfp4": "patch",
+    "compat:fp8_linear_rowwise": "patch",
     "compat:mm_last_turn": "patch",
     "models:glm5": "patch",
     "models:dsv41": "patch",
     "moe:exl3_place": "install",      # env-gated: False with R9K_EXL3_EP_MAP unset is expected
+    # The five below are env-gated on the production line, so a False is the expected answer with the knob unset and
+    # a True is the answer when it is set: what the row proves either way is that the patch still FINDS its target,
+    # which is the part a vLLM upgrade silently moves. "layer:dense" has no apply function -- pattern() names a
+    # string, and the pass itself runs from the model's load_weights.
+    "spec:dflash_allowlist": "patch",
+    "spec:dmtp": "install_speculator_hook",
+    "compat:fp8_moe_mxfp4": "patch",
+    "compat:fp8_linear_rowwise": "patch",
+    "compat:qsa_kvf4": "patch",
 }
 
 
@@ -77,6 +97,33 @@ def probe_env(base: dict) -> dict:
     env["HIP_VISIBLE_DEVICES"] = ""
     env["CUDA_VISIBLE_DEVICES"] = ""
     return env
+
+
+def torch_imports(timeout: int = 120) -> tuple[bool, str]:
+    """Can THIS interpreter import torch, in the probe's own environment and with the cards hidden?
+
+    Measured 2026-12-12: run without LD_LIBRARY_PATH on the openmpi trees, this tool reported
+
+        1/24 import clean, 23 do not   [vllm 0.32.0+rocm723, torch 2.13.0+git733fca1]
+
+    with 23 rows reading "FAIL ... OSError: libmpi_cxx.so.40: cannot open shared object file" -- a sentence about the
+    SHELL, printed in a column labelled "what it attaches to"'s verdict, next to a header claiming torch 2.13.0. A
+    reviewer reading that concludes the plugin broke, when the only broken thing was the environment: torch's own
+    loader wants libmpi_cxx.so.40, which lives under $HOME/opt/openmpi and is not on the default path. Same shape as
+    every other gate here -- three states, PASS / FAIL / N/A, and the third one names its own cause.
+    """
+    env = probe_env(os.environ)
+    t0 = time.time()
+    try:
+        p = subprocess.run([sys.executable, "-c", "import torch; print(torch.__version__)"],
+                           capture_output=True, text=True, timeout=timeout, env=env,
+                           cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    except subprocess.TimeoutExpired:
+        return False, f"import torch did not finish within {timeout}s"
+    if p.returncode == 0:
+        return True, (p.stdout or "").strip().splitlines()[-1] if (p.stdout or "").strip() else ""
+    err = (p.stderr or "").strip().splitlines()
+    return False, (err[-1][:150] if err else f"rc {p.returncode}")
 
 
 def run_one(name: str, module: str, timeout: int, apply: bool = False) -> tuple[str, str, float]:
@@ -130,8 +177,11 @@ def tally(results: dict) -> dict:
     """Counts over probe verdicts. Split out of main() because the counting is the part that can lie: a patch that
     returns None (register()-style, no contract) must not be counted with the patches that declined, and a clean
     import whose apply function was never called is neither."""
-    out = dict(total=len(results), imported=0, failed=0, applied=0, declined=0, no_contract=0)
+    out = dict(total=len(results), imported=0, failed=0, applied=0, declined=0, no_contract=0, unusable=0)
     for verdict, _detail, _dt in results.values():
+        if verdict.startswith("n/a"):
+            out["unusable"] += 1
+            continue
         if not verdict.startswith("ok"):
             out["failed"] += 1
             continue
@@ -175,7 +225,26 @@ def main() -> int:
           + (", apply functions called)" if args.apply else ", import only)") + "\n")
 
     names = [n for n, _, _ in PIECES]
+    tok, tokwhy = torch_imports()
     results = {}
+    if not tok:
+        print("probe         torch does not import in this environment:\n"
+              f"              {tokwhy}\n"
+              "              Every row below is N/A, not a finding: the piece was never reached, and a FAIL here\n"
+              "              would be a sentence about LD_LIBRARY_PATH. Run it with\n"
+              "                LD_LIBRARY_PATH=$HOME/opt/openmpi/usr/x86_64-linux-gnu:$HOME/opt/openmpi/usr/lib/x86_64-linux-gnu\n")
+        for n, _m, _what in PIECES:
+            results[n] = ("n/a", tokwhy, 0.0)
+        t = dict(total=len(results), imported=0, failed=0, applied=0, declined=0, no_contract=0, unusable=len(results))
+        print("%-21s %-24s %s" % ("piece", "verdict", "what it attaches to"))
+        for n, _m, what in PIECES:
+            # The row reads its verdict out of the SAME dict the tally counts, so a row and a number cannot disagree:
+            # the first version printed a literal "n/a" here, and a mutation charging the rows as FAILs left the table
+            # looking green while the tally counted twenty-four failures.
+            print("%-21s %-24s %s" % (n, results[n][0], what))
+        print(f"\n0/{t['total']} probed, {t['unusable']} unusable (torch does not import)   "
+              f"[vllm {vv}, torch {tv}]")
+        return 3
     if args.jobs > 1:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=args.jobs) as ex:
