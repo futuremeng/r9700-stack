@@ -440,6 +440,17 @@ fi
 # `|| echo 000` presented that as a plausible-looking code. Measured 2026-12-12, window q4lora4s: load, answer, scoped
 # and unload all read "000 (no stderr)" while health and models read 200 on the same base, no .err travelled into the
 # receipt, and the reason landed in ./POST.err in the repo root. A mis-ordered call is now NAMED, not swallowed.
+# One rule, not a list. The receipt directory is "$OUT" and every gate writes "$OUT.<name>" BESIDE it, so the
+# collection used to be a hand-written list of eight gate names plus a glob for the .err files -- and window
+# q4lora4t6's directory (2026-12-12) held those eight bodies, six empty .err files, and NOT ONE of the numbers:
+# no cold pair, no .fan.rows, no .mix.rows, no thrash/mix bodies, and not one per-book body (load:book_b and its
+# family), all of which sat one level up under the same prefix. The list is gone; the glob is the receipt.
+collect_receipt() {                        # $1 = the OUT prefix; the directory "$1" is the receipt
+  local out=${1:-} f
+  [ -d "$out" ] || return 0
+  for f in "$out".*; do [ -f "$f" ] && mv -f "$f" "$out/${f#"$out".}"; done
+  return 0
+}
 code_of() {
   case "${2:-}" in
     http://*|https://*)
@@ -543,14 +554,20 @@ fan_verdict() {                            # $1=rows-file $2=book-label-patterns
   # Both halves are matched the same way, against the LABEL: the rows are labelled "thrash-book_a-3" and
   # "mix-base", so an exact match on the model name finds nothing and quietly reports "base rows mean 0ms (n=0)".
   [ -s "$f" ] || { printf 'FAIL\tno rows in %s -- the fan-out never ran\n' "$f"; return; }
-  local n ok bsum bn wsum wn slow slowlab
+  local n ok bsum bn wsum wn slow slowlab bh wh
   n=$(wc -l < "$f"); ok=$(awk -F'\t' '$2==200' "$f" | wc -l)
   IFS=$'\t' read -r bsum bn <<< "$(awk -F'\t' -v b="$books" 'BEGIN{n=split(b,w," ")} {for(i=1;i<=n;i++) if ($1 ~ w[i]) {s+=$3; c++}} END{printf "%d\t%d", s+0, c+0}' "$f")"
   IFS=$'\t' read -r wsum wn <<< "$(awk -F'\t' -v b="$base" 'BEGIN{n=split(b,w," ")} {for(i=1;i<=n;i++) if ($1 ~ w[i]) {s+=$3; c++}} END{printf "%d\t%d", s+0, c+0}' "$f")"
   IFS=$'\t' read -r slow slowlab <<< "$(awk -F'\t' 'BEGIN{m=-1} $3>m{m=$3; l=$1} END{printf "%d\t%s", m, l}' "$f")"
+  # An EMPTY HALF IS NAMED, not averaged. `bsum/bn ? : 0` printed "base rows mean 0ms (n=0)" for the thrash batch,
+  # whose six rows are all books -- a mean of a set with nothing in it, next to a PASS (measured window q4lora4t6,
+  # 2026-12-12: "book rows mean 19461ms (n=6), base rows mean 0ms (n=0)"). Zero is a measurement; the absence of
+  # rows matching a pattern is a gap, and a gap says which pattern found nothing.
+  bh=$([ "$bn" != 0 ] && printf 'mean %sms (n=%s)' "$((bsum / bn))" "$bn" || printf 'no row matched [%s] of the %s' "$books" "$n")
+  wh=$([ "$wn" != 0 ] && printf 'mean %sms (n=%s)' "$((wsum / wn))" "$wn" || printf 'no row matched [%s] of the %s' "$base" "$n")
   if [ "$ok" = "$n" ]; then
-    printf 'PASS\t%s requests, %s answered; book rows mean %sms (n=%s), base rows mean %sms (n=%s); slowest %sms (%s)\n' \
-      "$n" "$ok" "$((bn ? bsum / bn : 0))" "$bn" "$((wn ? wsum / wn : 0))" "$wn" "$slow" "$slowlab"
+    printf 'PASS\t%s requests, %s answered; book rows %s, base rows %s; slowest %sms (%s)\n' \
+      "$n" "$ok" "$bh" "$wh" "$slow" "$slowlab"
   else
     printf 'FAIL\t%s requests, only %s answered: %s -- a batch wider than --max-loras lost requests it should have run\n' \
       "$n" "$ok" "$(awk -F'\t' '$2!=200{printf "%s=%s ", $1, $2}' "$f")"
@@ -810,8 +827,7 @@ else
   else
     gate idle_cost SKIP "PROBE=0; the price of --enable-lora when idle is unmeasured"
   fi
-  for f in health models load answer scoped unload rc status; do [ -f "$OUT.$f" ] && mv "$OUT.$f" "$OUT/$f"; done
-  for f in "$OUT".*.err; do [ -f "$f" ] && mv "$f" "$OUT/${f#*.}" 2>/dev/null; done   # the reason with the code
+  collect_receipt "$OUT"
 fi
 
 # ---------------------------------------------------------------------------------------------------- the restore
@@ -944,6 +960,9 @@ rec = {
  # the wheel's modular_kernel.py:591 fails closed on it ("kernel does not support LoRA") -- measured 2026-12-12.
  "r9k_env": {k: v for k, v in sorted(os.environ.items()) if k.startswith("R9K_")},
  "gates": rows, "failed": len(bad), "passed": len([r for r in rows if r["status"] == "PASS"]),
+ # What is actually in the receipt directory, counted rather than asserted: a gate can PASS and its body can be
+ # missing, and this is the count that tells the two apart.
+ "receipt_files": (sorted(os.listdir(out)) if os.path.isdir(out) else []),
  "skipped": len([r for r in rows if r["status"] == "SKIP"]), "not_applicable": len(na),
  "not_applicable_which": [r["gate"] for r in na],
  "witness": {"boot_log": log, "meta": meta, "dir": out,

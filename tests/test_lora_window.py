@@ -625,6 +625,18 @@ class TheFan(unittest.TestCase):
         self.assertIn("base rows mean 205ms (n=2)", det, det)
         self.assertIn("slowest 300ms (mix-base)", det, det)
 
+    def test_an_empty_half_is_named_rather_than_averaged(self):
+        """The thrash batch fires books only, and `bsum/bn ? : 0` printed "base rows mean 0ms (n=0)" beside a PASS.
+        Zero is a measurement; no row matching the pattern is a gap, and the gap names the pattern. Measured window
+        q4lora4t6, 2026-12-12: "book rows mean 19461ms (n=6), base rows mean 0ms (n=0)" -- a set with nothing in
+        it, reported as though it had been measured at zero."""
+        f = self.rows("allbooks", "thrash-book_a-0\t200\t19417\nthrash-book_b-1\t200\t19471\n")
+        st, det = self.sh('fan_verdict %s "book_a book_b" "Qwen4-35B-A3B"' % repr(f))[:2]
+        self.assertEqual("PASS", st, det)
+        self.assertIn("book rows mean 19444ms (n=2)", det, det)
+        self.assertIn("no row matched [Qwen4-35B-A3B] of the 2", det, det)
+        self.assertNotIn("0ms", det, "an empty half averaged to zero")
+
     def test_a_row_that_did_not_answer_is_named(self):
         f = self.rows("bad", "book_a\t200\t120\nbook_a\t400\t80\nbase\t200\t90\n")
         st, det = self.sh('fan_verdict %s "book_a" "base"' % repr(f))[:2]
@@ -725,6 +737,41 @@ class TheFan(unittest.TestCase):
                          "a bare wait(): it waits for the arm, not for the rows")
         self.assertEqual(2, len(re.findall(r"wait \$FAN_PIDS", blk)), "both fan-outs wait on their own pids")
         self.assertEqual(2, len(re.findall(r'(?m)^\s*FAN_PIDS=""', blk)), "the second batch resets the list")
+
+    def test_the_receipt_carries_every_body_and_not_a_hand_list(self):
+        """collect_receipt is RUN here on a fixture: per-book bodies, the rows files and the reason files all have
+        to land in the receipt directory. The old collection was a hand list of eight gate names, and window
+        q4lora4t6's directory held those eight bodies and six EMPTY .err files with no cold pair, no fan rows and
+        no per-book bodies anywhere -- the measurements sat one level up under the same prefix."""
+        # group(0), not group(1): the closing brace is OUTSIDE the lazy group, and a function without it reads as
+        # "unexpected end of file" rather than as a wrong number.
+        fn = re.search(r"(?ms)^collect_receipt\(\).*?^\}$", SH).group(0)
+        self.assertNotRegex(fn, r"health models load answer", "the hand list is still in there")
+        out = self.tmp / "out"
+        out.mkdir()
+        (out / "index.json").write_text("{}")                 # inside the directory: untouched
+        parent = self.tmp
+        for n in ("out.a", "out.load:book_b", "out.fan.rows", "out.a.err", "out.thrash.out.x"):
+            (parent / n).write_text(n + "\n")
+        script = ("set -u\n" + fn + "\nmkdir -p \"$OUT\"\nfor n in a load:book_b fan.rows a.err thrash.out.x; do"
+                  + " printf 'x\\n' > \"$OUT.$n\"; done\ncollect_receipt \"$OUT\"\n"
+                  + "ls -1 \"$OUT\" | sort\necho --\nls -1 \"$OUT\".* 2>/dev/null | sort\n")
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, cwd=str(self.tmp), timeout=60,
+                           env=dict(os.environ, OUT="out"))
+        self.assertEqual(0, r.returncode, r.stderr[-300:])
+        got, _, left = r.stdout.partition("--")
+        names = sorted(got.split())
+        self.assertEqual(["a", "a.err", "fan.rows", "index.json", "load:book_b", "thrash.out.x"], names,
+                         "the directory carries the bodies, the rows and the reason: %r" % names)
+        self.assertEqual([], [x for x in left.split() if x], "left beside the directory: %r" % left)
+
+    def test_the_receipt_counts_what_is_actually_in_it(self):
+        """A gate can PASS while its body is missing, and the receipt directory of q4lora4t6 proved it: eight bodies,
+        six empty .err files, none of the numbers. So index.json carries the count of what the directory holds."""
+        m = re.search(r'(?m)^ "receipt_files": (.*)$', SH)
+        self.assertIsNotNone(m, "index.json never says what is in the receipt directory")
+        self.assertIn("os.listdir(out)", m.group(1), m.group(1))
+        self.assertIn("os.path.isdir(out)", m.group(1), "a DRY receipt has no directory to list")
 
     def test_the_gate_list_carries_the_three_new_questions(self):
         lst = re.search(r'(?m)^GATE_LIST="([^"]+)"$', SH)
@@ -842,7 +889,9 @@ class TheBooks(unittest.TestCase):
         body = self.code_of_body()
         self.assertIn('2>"$2.err"', body, "the reason travels with the code")
         self.assertNotIn("2>/dev/null || echo 000", SH, "the swallow is still here")
-        self.assertIn('for f in "$OUT".*.err', SH, "and the .err files are kept beside the bodies")
+        # The .err glob became the general glob, and the reason files still travel: collect_receipt moves EVERY
+        # "$OUT."* file into the receipt directory, .err included (see TheFan's fixture test).
+        self.assertIn('for f in "$out".*; do [ -f "$f" ]', SH, "the reason files are kept beside the bodies")
         self.assertNotIn("2>/dev/null", body, "the swallow came back inside the function")
 
     def test_a_url_in_the_out_file_slot_is_named_not_swallowed(self):
