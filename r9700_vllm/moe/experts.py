@@ -46,6 +46,22 @@ CFG_DOWN = _cfg("R9K_MOE_CFG2", (4, 2, 1))
 CFG_GATE_UP_BY_N = {320: (1, 8, 1)}
 
 
+
+def _punica_weights(w: torch.Tensor, N: int, K: int) -> torch.Tensor:
+    """w re-shaped as punica reads it, with nothing copied and nothing read.
+
+    punica uses w1/w2 for ONE thing: its tuned-config lookup, `E, _, N = w2_shape` at fused_moe.py:1434, keyed by
+    (E, N, dtype) (punica_gpu.py:601 and its w2 twin). Our w1/w2 are the PACKED mxfp4 tensors -- [E, N*K/8] int32,
+    scales interleaved -- so the packed shape unpacks to two values, not three, and the first --enable-lora boot
+    reached that line and died on it: "ValueError: not enough values to unpack (expected 3, got 2)",
+    punica_gpu.py:601, 06:49:18 on 2026-12-12.
+
+    as_strided hands the lookup the LOGICAL (E, N, K). The strides deliberately overlap (row stride, then 1, 1)
+    rather than describing the packed layout, because only `.shape` is ever read; keeping the strides small is what
+    bounds how far an accidental read could reach into the storage.
+    """
+    return torch.as_strided(w, (w.shape[0], N, K), (w.shape[1], 1, 1))
+
 def _legal(cfg: tuple[int, int, int], W) -> tuple[int, int, int]:
     if cfg is CFG_GATE_UP and "R9K_MOE_CFG1" not in os.environ:
         cfg = CFG_GATE_UP_BY_N.get(W.N, cfg)
@@ -255,8 +271,8 @@ class R9700Mxfp4Experts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     topk_ids=topk_ids,
                     topk_weights=topk_weights,
                     expert_map=expert_map,
-                    w1=w1,
-                    w2=w2,
+                    w1=_punica_weights(w1, N1, K1),
+                    w2=_punica_weights(w2, N2, K2),
                     num_tokens=M,
                     top_k_num=topk,
                 )
@@ -292,7 +308,12 @@ class R9700Mxfp4Experts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             # same way, and the shared-expert fold below adds on top of both.
             self.apply_w2_lora(
                 lc,
-                y=down,
+                # (M, topk, N2), not the flat (M*topk, N2): punica asserts
+                # `output.shape[0] == topk_weights.shape[0]` (fused_moe_lora_op.py:1483) and does the top-k
+                # reduction itself, so its y is shaped by TOKENS -- the same shape Triton's intermediate_cache3
+                # has (triton_moe.py:338, and the same buffer it accumulates into at 594). moe_sum below reads
+                # the same three-dimensional view, so the delta lands where the base MoE output will be summed.
+                y=down.view(M, topk, N2),
                 x=act,
                 topk_weights=topk_weights,
                 sorted_token_ids_lora=lora_tables[0],
@@ -300,8 +321,8 @@ class R9700Mxfp4Experts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 num_tokens_post_padded_lora=lora_tables[2],
                 token_lora_mapping=lora_tables[3],
                 num_tokens=M,
-                w1=w1,
-                w2=w2,
+                w1=_punica_weights(w1, N1, K1),
+                w2=_punica_weights(w2, N2, K2),
                 top_k_num=topk,
             )
         if FUSED_SUM and hasattr(K.lib(), "r9k_moe_sum"):

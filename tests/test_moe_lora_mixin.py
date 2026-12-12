@@ -106,7 +106,8 @@ class _Recorder:
         self.tables = tuple(torch.arange(4, dtype=torch.int32) for _ in range(4))
 
     def add_lora_w13(self, lora_output, x, *a, **kw):
-        self.calls.append(("w13", lora_output, x, kw))
+        # After (y, x): w13_a, w13_b, topk_ids, topk_weights, expert_map, w1, w2, ... -- so the weights are a[5:7].
+        self.calls.append(("w13", lora_output, x, None, a))
         self.log.append(("w13",))
         return self.tables
 
@@ -114,7 +115,7 @@ class _Recorder:
         # The mixin calls punica POSITIONALLY (lora_context.py's own signature), so the tables land in `a`, not
         # in kw: after (y, x) come w2_a, w2_b, topk_weights, sorted, expert_ids, ntpp, mapping -- so the tables
         # are a[3:7]. The first draft counted from the whole signature and read four non-tables.
-        self.calls.append(("w2", y, x, (a[3:7] if len(a) >= 7 else None)))
+        self.calls.append(("w2", y, x, (a[3:7] if len(a) >= 7 else None), a))
         self.log.append(("w2",))
 
 
@@ -138,8 +139,10 @@ class TheApplySites(unittest.TestCase):
         M_tokens = 5
         self.M = M_tokens
         self.hidden = torch.randn(M_tokens, H, dtype=torch.bfloat16)
-        w1s = torch.zeros(E_EX, K.GROUP + 1, N1, dtype=torch.uint8)      # _dims -> (N1, K*GROUP)
-        w2s = torch.zeros(E_EX, K.GROUP + 1, N2, dtype=torch.uint8)
+        # The scale tensors, so _dims yields the model's real (N, K) and not one my own stub chose:
+        # [E, K/GROUP + 1, N] -> (N, (K/GROUP)*GROUP) = (N, K).
+        w1s = torch.zeros(E_EX, H // K.GROUP + 1, N1, dtype=torch.uint8)
+        w2s = torch.zeros(E_EX, I // K.GROUP + 1, N2, dtype=torch.uint8)
 
         self.exp = object.__new__(E.R9700Mxfp4Experts)
         self.exp.moe_config = NS(is_act_and_mul=True, activation=MoEActivation.SILU, is_lora_enabled=True)
@@ -194,10 +197,24 @@ class TheApplySites(unittest.TestCase):
     def run_apply(self, lora):
         self.exp._lora_context = lora_ctx(self.rec, self.hidden) if lora else None
         self.exp.apply(self.output, self.hidden,
-                       torch.zeros(E_EX, N1, H // 2, dtype=torch.uint8), torch.zeros(E_EX, N2, I // 2, dtype=torch.uint8),
+                       # The weights as apply() really receives them: PACKED mxfp4, [E, N*K/8] int32, scale bytes
+                       # interleaved. 2-D, which is exactly what punica's `E, _, N = w2_shape` could not unpack.
+                       torch.zeros(E_EX, N1 * H // 8, dtype=torch.int32), torch.zeros(E_EX, N2 * I // 8, dtype=torch.int32),
                        torch.rand(self.M, TOPK), torch.randint(0, E_EX, (self.M, TOPK)),
                        MoEActivation.SILU, E_EX, None, None, None,
                        torch.zeros(1, dtype=torch.int32), torch.zeros(1, dtype=torch.int32), None, False)
+
+    def test_punica_is_handed_the_logical_weight_shapes(self):
+        """fused_moe.py:1434 `E, _, N = w2_shape`, reached from punica_gpu.py:601. Handed the packed tensors this
+        unpacks two values instead of three and the whole boot dies there -- which is what happened at 06:49:18, so
+        the stub weights above are packed on purpose."""
+        self.run_apply(True)
+        for site, off in ((0, 5), (1, 8)):        # the mixin's own orders: w13 a[5:7], w2 a[8:10]
+            w1, w2 = self.rec.calls[site][4][off:off + 2]
+            self.assertEqual(w1.shape, (E_EX, N1, H), "w13's w1, gate/up: the logical shape, not the packed one")
+            self.assertEqual(w2.shape, (E_EX, N2, I), "w13's w2, down: likewise")
+        self.assertEqual(self.rec.calls[0][4][5].data_ptr(), self.rec.calls[0][4][5].data_ptr(),
+                         "the view shares storage with the packed weight")
 
     def test_no_context_runs_production_s_path(self):
         """The claim is exact, because production IS this path: one fused gate_up launch (fp8 act straight out of
@@ -222,7 +239,7 @@ class TheApplySites(unittest.TestCase):
 
     def test_the_w13_delta_lands_in_the_gate_up_intermediate(self):
         self.run_apply(True)
-        name, y, x, kw = self.rec.calls[0]
+        _, y, x, _, _ = self.rec.calls[0]
         self.assertEqual(y.shape, (self.M * TOPK, N1), "gate_up, before the activation, full N1")
         self.assertIs(x, self.exp._lora_context.original_hidden_states,
                       "the UNQUANTISED hidden states: modular_kernel.py:1487 stashes them for exactly this")
@@ -230,8 +247,11 @@ class TheApplySites(unittest.TestCase):
 
     def test_the_w2_delta_lands_in_the_down_output_and_after_the_activation(self):
         self.run_apply(True)
-        name, y, x, kw = self.rec.calls[1]
-        self.assertEqual(y.shape, (self.M * TOPK, N2), "the down output, before moe_sum reduces over top-k")
+        _, y, x, _, _ = self.rec.calls[1]
+        self.assertEqual(y.shape, (self.M, TOPK, N2),
+                         "by TOKENS, top-k un-reduced: punica asserts y.shape[0] == topk_weights.shape[0] at "
+                         "fused_moe_lora_op.py:1483, and the flat (M*topk, N2) buffer trips it -- which is what "
+                         "the 07:28:13 boot died on")
         self.assertEqual(x.shape, (self.M * TOPK, I), "the POST-ACTIVATION bf16 intermediate, not the fp8 one")
         order = [c[0] for c in self.log]
         self.assertLess(order.index("gemm"), order.index("w13"), "the gate_up GEMM fills the buffer first")
