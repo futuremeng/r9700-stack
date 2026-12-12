@@ -599,6 +599,21 @@ class TheBooks(unittest.TestCase):
         launcher then refuses. The append is now conditional on there being something to append."""
         self.assertIn('[ "$LORA_MOUNT" = 1 ] && [ -n "$ADAPTER" ] && {', SH)
 
+    def test_the_header_names_the_books_the_gates_will_address(self):
+        """Measured 2026-12-12, window q4lora4s: the header read the scalar $ADAPTER, so a window pinned in
+        LORA_MODULES printed "adapter (none: the mechanism runs on whatever is in $LORA_DIR)" on one line and a
+        pre-flight that listed [book_a] and PASSED four lines further down. The same file disagreeing with itself,
+        in the same run, and the receipt's own first line was the one that lied."""
+        env = dict(os.environ, LOCAL_ENV="/dev/null", DRY="1", STOP_ACK="0",
+                   LORA_MODULES="book_a=%s/models/lora/q4m32_shim" % os.environ["HOME"])
+        r = subprocess.run(["bash", "bench/lora_window.sh", "q4lora4hdr"], cwd=ROOT, env=env, timeout=600,
+                           capture_output=True, text=True)
+        head = (r.stdout + r.stderr).split("pre-flight", 1)[0]
+        self.assertEqual(0, r.returncode, head[-500:])
+        self.assertIn("book_a=", head, head[-500:])
+        self.assertIn("LORA_MODULES", head, "the header says which knob the books came from, not merely a path")
+        self.assertNotIn("(none:", head, "the header claims no books while the pre-flight checks one")
+
     def test_the_receipt_carries_the_book_budget(self):
         """Three numbers, not one: slots on the card, the rank each is padded to, and the host pool. "units" is the
         product, because the measured cost is linear in it (0.132 GiB per unit at TP4, unsharded)."""
@@ -708,6 +723,90 @@ code_of() { cp "$PAYLOAD" "$2" 2>/dev/null; printf '%s' "${CODE:-200}"; }
                         "the server is cleared after the Monitor it is there to protect has started")
         self.assertIn('gate pages SKIP', SH, "the three exits that boot nothing say NA rather than pass")
         self.assertGreaterEqual(SH.count("gate pages SKIP"), 3, "fewer than three NA rows")
+
+
+class TheCheckGate(unittest.TestCase):
+    """The `check` gate asks "is this the PRODUCTION recipe?" of an arm that booted with --enable-lora, so rc=1 is the
+    expected answer and reading its LAST LINE was reading the wrong sentence: measured 2026-12-12, window q4lora4s,
+    the reason that travelled into the receipt was "the engine on :8180 no answer", a sentence about PRODUCTION that was
+    down for the whole window (tools/recipe-check.py:412). The gate now COUNTS the deviations and separates the ones
+    this window set from the ones nobody set.
+
+    Run, not read, against the shape the real receipt has -- nine deviations, seven flags and two knobs, every one a
+    knob the window set.
+    """
+
+    ARM_RC = """PRODUCTION recipe on the measured knobs and the environment (http://127.0.0.1:8182) -- arm shape
+  --enable-lora: this tree passes nothing, the live process was launched with one or more of them
+  --fully-sharded-loras: this tree passes nothing, the live process was launched with one or more of them
+  --lora-modules: this tree passes nothing, the live process was launched with one or more of them
+  --max-cpu-loras: this tree passes '4', the live process was launched with '4'
+  --max-lora-rank: this tree passes '64', the live process was launched with '64'
+  --max-loras: this tree passes '2', the live process was launched with '2'
+  --max-model-len: this tree passes '262144', the live process was launched with '32768'
+  max_model_len: this tree says '262144', the live process says '32768'
+  enable_lora: this tree says False, the live process says True
+  exposure: 0.0.0.0:8080 WARN -- NOT the front door
+  the engine on :8180 no answer
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.block = SH.split("  # MARK:check-begin", 1)[1].split("  # MARK:check-end", 1)[0]
+        assert cls.block.strip(), "the marked check block is empty -- the split anchors moved"
+        cls.tmp = Path(tempfile.mkdtemp(prefix="r9k-check-"))
+
+    def rows(self, rc_text, code="200", rcc="1", arm_webui="same"):
+        # `$OUT.rc` is a PREFIX's extension, not a directory's child: the window's OUT is "bench/results/x-20260…",
+        # and the gate reads "$OUT.rc". Here OUT is the temp dir, so the file is "<dir>.rc" -- writing "<dir>/rc"
+        # left the gate reading an empty file, which is the shape `foreign = 0` then passes.
+        (Path(str(self.tmp) + ".rc")).write_text(rc_text)
+        head = "set -u\nPY=%s\nOUT=%s\nBASE='http://127.0.0.1:8182'\nARM_WEBUI=%s\ncode=%s\nrcc=%s\n" % (
+            repr(sys.executable), repr(str(self.tmp)), repr(arm_webui), code, rcc)
+        stubs = '''gate() { printf '%s\\t%s\\t%s\\n' "$1" "${2:-}" "${3:-}"; }
+code_of() { printf '%s' "$code"; }
+'''
+        script = head + stubs + self.block
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(0, r.returncode, "the block died: %s" % r.stderr[-400:])
+        rows = {}
+        for line in r.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                rows[(parts[0], parts[1])] = parts[2] if len(parts) > 2 else ""
+        self.assertTrue(rows, "no gate row: %r %r" % (r.stdout[-300:], r.stderr[-300:]))
+        return rows
+
+    def test_an_arm_that_differs_only_on_its_own_knobs_passes(self):
+        rows = self.rows(self.ARM_RC)
+        self.assertIn(("check", "PASS"), rows, rows)
+        self.assertIn("10 deviation", rows[("check", "PASS")], rows)
+        self.assertIn(str(self.tmp) + ".rc", rows[("check", "PASS")],
+                      "the PASS points at the file the deviations were read from")
+
+    def test_one_deviation_nobody_set_is_the_failure(self):
+        rows = self.rows(self.ARM_RC + "  util: this tree says '0.96', the live process says '0.5'\n")
+        self.assertIn(("check", "FAIL"), rows, rows)
+        self.assertIn("util", rows[("check", "FAIL")], "the FAIL names the offender, not the count alone")
+        self.assertIn("1 deviation", rows[("check", "FAIL")], "and its count")
+
+    def test_an_empty_receipt_is_not_a_pass(self):
+        """The needle the gate replaced (`tail -1`) read the last line of a file that may be EMPTY: foreign=0 and
+        nown=0 then satisfied `foreign = 0`, and an arm whose recipe-check printed nothing passed."""
+        rows = self.rows("no answer, nothing readable\n")
+        self.assertIn(("check", "FAIL"), rows, rows)
+        self.assertIn("0 deviation", rows[("check", "FAIL")], rows)
+
+    def test_a_door_that_does_not_answer_is_still_na(self):
+        rows = self.rows(self.ARM_RC, code="404")
+        self.assertIn(("check", "NA"), rows, rows)
+        self.assertIn("404", rows[("check", "NA")], "the NA carries the code")
+        self.assertIn("WEBUI", rows[("check", "NA")], "and the knob that explains it")
+
+    def test_a_recipe_check_of_zero_passes_without_counting(self):
+        rows = self.rows(self.ARM_RC, rcc="0")
+        self.assertIn(("check", "PASS"), rows, rows)
+        self.assertIn("rc=0", rows[("check", "PASS")], rows)
 
 
 if __name__ == "__main__":

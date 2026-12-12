@@ -253,7 +253,16 @@ GATES_FILE=$GATES                                        # the receipt is genera
 echo "lora window '$LABEL'  --  $SERVED_NAME, TP=$TP on GPU $GPUS, port $PORT, CTX=$CTX"
 echo "  receipts  $OUT"
 echo "  boot log  $LOG"
-[ -n "$ADAPTER" ] && echo "  adapter   $ADAPTER" || echo "  adapter   (none: the mechanism runs on whatever is in \$LORA_DIR)"
+# The header must name the books the gates will address. It used to read the scalar $ADAPTER alone, so a window
+# pinned in LORA_MODULES printed "adapter (none: ...)" directly above a pre-flight that listed [book_a] and passed --
+# the same file disagreeing with itself, measured 2026-12-12 in q4lora4s.
+if [ -n "$ADAPTER" ]; then
+  echo "  adapter   $ADAPTER"
+elif [ -n "$LORA_MODULES" ]; then
+  echo "  adapter   $LORA_MODULES   (name=path in \$LORA_MODULES, checked below; the gates address these, not \$ADAPTER)"
+else
+  echo "  adapter   (none: the mechanism runs on whatever is in \$LORA_DIR)"
+fi
 [ "$STOP_ACK" = 1 ] || echo "  NOTE      STOP_ACK=1 is required to stop production; without it this is pre-flight only."
 
 # ------------------------------------------------------------------------------------------ pre-flight (runs in DRY)
@@ -538,17 +547,40 @@ except Exception as e: print('(<no answer: %s>)' % e)" 2>/dev/null)
   # The arm's own door, if it has one. tools/recipe-check.py asks <url>/api/status, which is the Monitor's endpoint:
   # an arm booted WEBUI=off answers 404 there and the gate reported that as "no status ... rc=2", reading a missing
   # page as a wrong recipe. NA is the honest third state.
+  #
+  # rc=1 is NOT a failure of the arm. recipe-check asks "is this the PRODUCTION recipe?", and an arm that booted with
+  # --enable-lora is meant to answer no. Measured 2026-12-12, window q4lora4s: seven flags and two knobs differed, and
+  # every one of them was a knob this window set (--enable-lora, --fully-sharded-loras, --lora-modules,
+  # --max-cpu-loras, --max-lora-rank, --max-loras, --max-model-len). The gate counted them instead of reading the last
+  # line -- which happened to be the exposure note, "the engine on :8180 no answer", a sentence about PRODUCTION that
+  # was down for the window, and it travelled into the receipt as the reason. A deviation nobody set is the FAIL.
   code=$(code_of "$BASE/api/status" "$OUT.status")
-  if [ "$code" = 200 ] && "$PY" tools/recipe-check.py "$BASE" >"$OUT.rc.txt" 2>&1; then
-    gate check PASS "tools/recipe-check.py rc=0 on the arm's own /api/status (WEBUI=$ARM_WEBUI)"
-  elif [ "$code" != 200 ]; then
+  rcc=0; "$PY" tools/recipe-check.py "$BASE" >"$OUT.rc" 2>&1 || rcc=$?
+  # MARK:check-begin
+  own_keys=" --enable-lora --fully-sharded-loras --lora-modules --max-cpu-loras --max-lora-rank --max-loras \
+            --max-model-len max_model_len enable_lora fully_sharded boot_modules port gpus tp maxlen served_name \
+            model served-model-name exposure "     # a trailing space too: the match is *" $k ", not *" $k"
+  # (tests/test_lora_window.py TheCheckGate runs this block against recipe-check's real output)
+  if [ "$code" != 200 ]; then
     gate check NA "$code from $BASE/api/status -- this arm has no pages behind it (WEBUI=$ARM_WEBUI), so there is no recipe file for recipe-check to compare"
+  elif [ "$rcc" = 0 ]; then
+    gate check PASS "tools/recipe-check.py rc=0 on the arm's own /api/status (WEBUI=$ARM_WEBUI)"
   else
-    gate check FAIL "rc=$?: $(tail -1 "$OUT.rc.txt")"
+    nown=0; foreign=0; fkeys=""
+    while read -r line; do
+      k=${line#"  "}; k=${k%%:*}; nown=$((nown + 1))
+      case "$own_keys" in *" $k "*) : ;; *) foreign=$((foreign + 1)); fkeys="$fkeys $k";; esac
+    done < <(grep -E '^  [A-Za-z0-9_.-]+: ' "$OUT.rc" 2>/dev/null)
+    if [ "$foreign" = 0 ] && [ "$nown" -gt 0 ]; then
+      gate check PASS "rc=$rcc: $nown deviation(s), every one a knob this window set (or a fact about the production it stopped) -- the arm is not production's recipe, which is the point ($OUT.rc)"
+    else
+      gate check FAIL "rc=$rcc: $foreign deviation(s) that are NOT this window's knobs:$fkeys ($nown read, $OUT.rc)"
+    fi
   fi
+  # MARK:check-end
 
   if [ "$LORA_FLAG" = 0 ]; then
-    code=$(code_of -X POST "$BASE/v1/chat/completions" "$OUT.answer" -H 'Content-Type: application/json' \
+    code=$(code_of "$BASE/v1/chat/completions" "$OUT.answer" -X POST -H 'Content-Type: application/json' \
            -d "{\"model\": \"$SERVED_NAME\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 16}")
     [ "$code" = 200 ] && gate answer PASS "the contrast arm answers on $SERVED_NAME: $code" \
       || gate answer FAIL "the contrast arm's own serve answered $code"
@@ -570,7 +602,7 @@ except Exception as e: print('(<no answer: %s>)' % e)" 2>/dev/null)
   else
     gate idle_cost SKIP "PROBE=0; the price of --enable-lora when idle is unmeasured"
   fi
-  for f in health models load answer scoped unload rc; do [ -f "$OUT.$f" ] && mv "$OUT.$f" "$OUT/$f"; done
+  for f in health models load answer scoped unload rc status; do [ -f "$OUT.$f" ] && mv "$OUT.$f" "$OUT/$f"; done
   for f in "$OUT".*.err; do [ -f "$f" ] && mv "$f" "$OUT/${f#*.}" 2>/dev/null; done   # the reason with the code
 fi
 
