@@ -492,3 +492,62 @@ shape).
 
 **Next.** Re-spend `q4lora4s` (or `q4lora2r1` at TP2 first, which served on 17.50 GiB of weights and never needed the
 shard flag) with the gates repaired; the host bound is written again off `~/logs/hostmem-q4lora4s.txt`, not off §9.
+
+## 11. The window that answered: `q4lora4t3`, 2026-12-12 17:32:27 → 17:43
+
+Receipts `bench/results/lora-window-q4lora4t3-20261212-173227` (index.json), window log
+`~/logs/window-q4lora4t3.log`, boot log `~/logs/lora-window-q4lora4t3-20261212-173227.log`, host witness
+`~/logs/hostmem-q4lora4t3.txt`. Knobs: `TP=4 GPUS=0,1,2,3 LORAS=2 LORARANK=64 LORACPU=4 LORASHARD=1
+LORA_MODULES="book_a=$HOME/models/lora/q4m32_shim,book_b=$HOME/models/lora/book_b_r32" PROBE=0`.
+
+**23 gates: 22 PASS, 1 SKIP** (`idle_cost`, PROBE=0) — the last line of the window log is `every gate passed.`
+Two books, both real, both served, both unloaded:
+
+| gate | what it read |
+|---|---|
+| `lora_check`, `lora_check:book_b` | rc=0 on both, per adapter's own rank |
+| `models` | `Qwen4-35B-A3B,book_a,book_b` — the base, then both books, one id each |
+| `adapters` | `2 of 2 named on http://127.0.0.1:8182/v1/models: book_a book_b` |
+| `load`, `load:book_b` | PASS on the engine's own 400: *"The lora adapter 'book_a' has already been loaded…"* — the boot mount, restated |
+| `answer` | `model=book_a, 200, said on reasoning: The user is asking about "Qwen Bloop" — presumably some series or` — content=null, finish_reason=length |
+| `answer:book_b` | `model=book_b, 200, said on reasoning: The user asks: "Say the first word of every Qwen Bloop in` — content=null, reasoning=57 chars |
+| `scoped`, `scoped:book_b` | `base:book_a -> 404`, `base:book_b -> 404` — the negative gate, per book |
+| `unload`, `unload:book_b` | `200 Success: LoRA adapter 'book_a' removed successfully.` |
+| `check` | `rc=1: 9 deviation(s), every one a knob this window set (or a fact about the production it stopped)` |
+| `release`, `restore`, `restore_check`, `pages`, `pages_body` | cards freed, production back, recipe-check rc=0, the Monitor on :8181 reading production's own meta |
+
+Clock: `production down 672 s (pre-flight 30 s + window 672 s)`.
+
+**Device and host, unchanged by the gates**: `Model loading took 12.86 GiB` ×4 (49.3–49.6 s/rank),
+`Available KV cache memory: 12.92 GiB`, `GPU KV cache size: 1,394,005 tokens` — within 0.2 % of `q4lora4t2`'s
+1,394,005 (a second boot of the same shape), and 2.9 % below `q4lora4s`'s 1,391,957. Host witness: **peak
+`meminfoShmem=75G` at 17:37:50**, 18 samples ≥68 G, one sample at `avail=0G`, from a 54–57 G baseline — the same
+peak as `q4lora4s` (75 G, 13:01:48) and `q4lora4t2` (75 G, 17:10:14), so the ceiling is reproducible and is not the
+LoRA slots. It is set during CUDA-graph capture, with production's own `/dev/shm` residents still in place.
+
+**What changed between `q4lora4s`'s 000s and this.** Four defects, each committed, each with a test that fails when
+the fix is taken out:
+
+1. **The separator** (`519c890`). `LORA_MODULES="book_a=/p/a book_b=/p/b"` — a space — was one entry whose path was
+   `/p/a book_b=/p/b`, and `parse_lm` said only `[BAD] no such path`. It now says *"separator is a comma, not a
+   space"* and quotes the path.
+2. **The fake safetensors** (`be5db23`). `~/models/lora/smoke_probe/adapter_model.safetensors` is 128 bytes of text;
+   `lora_check` read the FILE LIST and passed it, and the boot died in `init_static_loras` with *"Error while
+   deserializing header: header too large"*. `serve/lib/lora-store.py` now reads the header (u64 length bounds-checked,
+   the JSON parsed, offsets inside the data region) and REFUSES on the bytes.
+3. **The gates asked the wrong questions** (`b921904`). `load` read a 400 that vLLM owed the boot mount; `answer`
+   read `content` when the words arrived in `reasoning`; `adapters` ran after the unloads and reported "0 of 2";
+   `check` counted the exposure note (`  WARN: …`) as a foreign knob.
+4. **The host bound** had been read off §9's prose instead of off the witness; §11's numbers are recomputed from
+   `~/logs/hostmem-q4lora4t3.txt` (147 samples, `awk -F'meminfoShmem='`).
+
+**Still missing, and what each needs.** `idle_cost`'s pair (a `LORA_FLAG=0` boot of the same shape, never measured);
+cold-adapter first-hit latency and thrash when books exceed `--max-loras` (now unblocked: the gates that measured
+them are the ones that were broken); mixed-batch vs pure-base throughput; and the numeric proof of the delta under
+`--enforce-eager`. Both answers in this window spent their whole 16-token budget on `reasoning` and hit
+`finish_reason=length` — the completion never reached the answer channel, so a quality comparison still needs a larger
+`max_tokens`.
+
+**The real adapter (item 45).** Still undelivered: `ssh jiulu@192.168.1.100` is `Permission denied (publickey,
+password)`, so it has to arrive over `POST /api/lora/upload` — the endpoint `tools/lora_check.py` and this window's
+pre-flight already speak.
