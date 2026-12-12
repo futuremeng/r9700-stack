@@ -386,3 +386,36 @@ and it does not survive a lost engine: the store is on disk, the loaded state is
 * No corpus/eval changes: the题集 and authored items stay in KnowledgeLora.
 * No stack.toml edit from this repo: 120 has no stackctl; the slot shape in section 2 is how its on-demand
   registration is to be done where 120's scheduling lives (gateway投作业, eviction, drain-restore).
+## 9. The bound, written before the spend (arm `q4lora4s`, 2026-12-12 12:5x)
+
+Every number below is recomputed off a log, not quoted from a note:
+
+| arm | TP | slots×rank | sharded | CTX | Model loading | KV cache | KV tokens | how it ended | source |
+|---|---|---|---|---|---|---|---|---|---|
+| production | 4 | — | — | 256k | **7.85 GiB** | **19.01 GiB** | 3,006,651 @262,144 | served | `~/logs/setup-084743.log` |
+| q4lora4 | 4 | 2×64 | no | 32k | **24.71 GiB** | — | — | punica `ValueError` | window log 064605 |
+| q4lora4r1 | 4 | 1×32 | no | 32k | **12.07 GiB** | **13.72 GiB** | 1,480,021 @32,768 | **`exit code: -9`** in "Capturing decode CUDA graphs (FULL)" | `~/logs/lora-window-q4lora4r1-20261212-074828.log` |
+| q4lora2r1 | 2 | 1×32 | no | 32k | 17.50 GiB | 7.86 GiB | 620,606 | served; 9 gates FAILED on tool defects | window log 080154 |
+
+The device arithmetic (unit-checked: the ratio is a count, not a coincidence):
+
+* delta over production's weights: `(1×32) = 12.07 - 7.85 = 4.22 GiB`; `(2×64) = 24.71 - 7.85 = 16.86 GiB`.
+* `16.86 / 4.22 = 3.995` — four, which is `(2×64) / (1×32)`. Rank is charged per adapter and slots multiply, so
+  the two knobs are the same axis. Hence `--fully-sharded-loras` (÷TP = 4 here) predicts:
+
+**q4lora4s = TP4, `LORAS=2 LORARANK=64 LORACPU=4 LORASHARD=1`, CTX=32k, one book (`q4m32_shim`), PROBE=0.**
+
+| what | predicted | band | read off |
+|---|---|---|---|
+| Model loading | **12.07 GiB** (= 7.85 + 16.86/4) | 11.5 – 13.0 | "Model loading took …" ×4 ranks |
+| KV cache | **13.7 GiB** (the same-shape arm's 13.72; the delta is unchanged, so the pool is too) | 13.0 – 14.5 | "Available KV cache memory:" |
+| host `Shmem` at capture | **≤62 GiB** | — | `tools/host_witness.sh`, same field names as `~/logs/hostmem*-*.txt` |
+| `lora_check` | **10/10 targets, ≤177 leaves** against the served pack | — | `tools/lora_check.py`, per book |
+
+**What would falsify it.** `Shmem` peaking above 68 GiB, or a second `-9`, says the shard flag does not move the
+*host* pressure at all — that the 4.22 GiB it buys back is device-side, and the next lever is whatever writes those
+shared bytes (the mxfp4 convert cache, `/dev/shm` at 6.70 GiB on this box) or a shorter `CGSIZES`. That is why the
+contrast is deliberately SAME-shape: q4lora4r1 at (1×32) unsharded and q4lora4s at (2×64) sharded carry the *same*
+device delta, so the only variable between the two logs is the flag. Production's own witness, taken before the stop,
+is `Shmem` **54–57 GiB** with `available` 21 GiB and swap 6 GiB used — which is why the threshold is 62 and not "the
+number looks small": on this box a large `shared` is the normal state, not the symptom.
