@@ -14,6 +14,7 @@ rot are tested here with the system python and no GPU:
   python3 tests/test_vllm_compat_probe.py
 """
 import importlib.util
+import os
 import pathlib
 import re
 import subprocess
@@ -115,6 +116,31 @@ r = subprocess.run([sys.executable, "tools/vllm-compat-probe.py", "--only", "ops
                    capture_output=True, text=True, cwd=REPO, timeout=180)
 line = r.stdout.strip().splitlines()[0] if r.stdout.strip() else ""
 ck("--only prints name<TAB>verdict<TAB>seconds", re.match(r"^ops\t(FAIL|ok|timeout)\t\d", line), repr(r.stdout[:200]))
+
+# 6b. the third state. Measured 2026-12-12, run from a shell without LD_LIBRARY_PATH on the openmpi trees:
+#     "1/24 import clean, 23 do not", every row "FAIL ... OSError: libmpi_cxx.so.40" -- a sentence about the shell,
+#     printed as a verdict about the plugin. torch_imports() is the guard, and a run whose interpreter cannot import
+#     torch has to say N/A and exit 3 rather than charge every piece.
+env_no_mpi = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+r = subprocess.run([sys.executable, "tools/vllm-compat-probe.py", "--timeout", "60"],
+                   capture_output=True, text=True, cwd=REPO, timeout=400, env=env_no_mpi)
+ok, why = p.torch_imports()
+ck("a run whose interpreter cannot import torch says so, not twenty-three FAILs",
+   r.returncode == 3 and "N/A, not a finding" in r.stdout and "0/" in r.stdout,
+   (r.returncode, r.stdout[-300:], r.stderr[-200:]))
+ck("the N/A run's rows are n/a, never FAIL",
+   [l.split()[0] for l in r.stdout.splitlines() if re.match(r"^\S+\s+n/a\s", l)] and
+   not [l for l in r.stdout.splitlines() if re.match(r"^\S+\s+FAIL", l)],
+   r.stdout[-300:])
+ck("torch_imports agrees with the tool's own header", ok == ("torch does not import" not in r.stdout),
+   (ok, why, r.stdout[:120]))
+
+# 6c. The table and the tally have to be one source. Measured: printing a literal "n/a" in the row loop survived
+#     every behavioural check above, because a mutation that charged the rows as FAILs then left the TABLE green
+#     while the tally counted twenty-four failures -- two numbers, one finding, and nothing comparing them.
+ck("the N/A table reads its verdicts from the tally's own dict",
+   'print("%-21s %-24s %s" % (n, results[n][0], what))' in (REPO / "tools" / "vllm-compat-probe.py").read_text(),
+   "the row loop must print results[n][0], not a literal")
 
 print("failures:", FAILS[0])
 sys.exit(1 if FAILS[0] else 0)
