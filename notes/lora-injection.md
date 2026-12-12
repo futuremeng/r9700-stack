@@ -261,6 +261,53 @@ plain-text 200 on load, the 404 for `base:name`), hot-load seconds, and any plac
 from what section 3 predicted -- a deviation here is the one thing that could still force an education-line
 retrain, so it is the headline of the report either way.
 
+## 6b. What the window measured on 120 (2026-12-12) -- and the one thing missing
+
+`bench/lora_window.sh` ran for real three times. The mechanism half of §6 works; what stops it is the box's own
+quantisation, and now it is named rather than assumed.
+
+| arm | TP | experts | `--enable-lora` | what the boot said |
+|---|---|---|---|---|
+| production (standing) | 4 | MXFP4 (`R9K_FP8_MOE_TO_MXFP4=1`) | off | `Model loading took 7.85 GiB`, `Available KV cache memory: 19.01 GiB`, `GPU KV cache size: 3,006,651 tokens` (`~/logs/setup-032004.log`) |
+| q4lora | 1 | MXFP4 | on | `torch.OutOfMemoryError: Tried to allocate 512.00 MiB ... 31.53 GiB is allocated by PyTorch` on a **31.86 GiB** card, at `qwen4_exp/amd/model.py:237` -> `fused_moe/routed_experts.py:207` -> `quantization/fp8.py:565` |
+| q4lora | 2 | MXFP4 | on | `ValueError: R9700Mxfp4Experts does not support this MoE deployment since kernel does not support LoRA.` |
+| q4fp8 | 2 | fp8-block (`=0`) | on | `Using TRITON Fp8 MoE backend`, `MoE model detected. Using fused MoE LoRA implementation`, then OOM at `lora/layers/fused_moe.py:167 _create_lora_a_weights` (128 MiB asked, 82 MiB free) |
+| q4fp8tp4 | 4 | fp8-block (`=0`) | on | `Model loading took **28.3 GiB** memory` on all four ranks, then `Available KV cache memory: **-1.08 GiB**` |
+
+**The two facts that decide the delivery.**
+
+1. *The switch is `R9K_FP8_MOE_TO_MXFP4`, not the box.* With it on, the experts are our libr9k kernel
+   `R9700Mxfp4Experts`, which does not carry `LoRAExpertsMixin`; the wheel's
+   `modular_kernel.py:591` (`elif moe_config.is_lora_enabled and not cls.supports_lora()`) fails closed with
+   `_make_reason("LoRA")` -> "kernel does not support LoRA". `TritonExperts` DOES mix it in (`triton_moe.py:65`),
+   and with the knob off the engine says so: "Using TRITON Fp8 MoE backend" then "fused MoE LoRA implementation".
+   So LoRA and the MXFP4 experts are mutually exclusive today, by capability, cleanly and by name.
+
+2. *Turning the experts back to fp8 costs 20.45 GiB a rank, and no TP gives it back.* 28.3 GiB at TP4 against
+   production's 7.85, with the budget at `0.96 x 31.86 = 30.59 GiB` leaving the KV pool at **-1.08 GiB** -- the
+   serve cannot reach serving at any rank count, and the TP2 attempt died in the LoRA stacks before it got there.
+   (Whether 28.3 GiB is TP-invariant is NOT measured: the TP2 arm never printed its own "Model loading took" line,
+   having died inside `_create_lora_a_weights`. What is measured is that it did not fit.)
+
+So the missing half of "LoRA into production" is not the endpoint (§7), the store, the check or the gates -- those
+ran, and `tools/lora_check.py` passed the real r=32 adapter against the served pack (`10/10 targets are layers of
+the served pack (177 leaves)`). It is **`LoRAExpertsMixin` on `R9700Mxfp4Experts`**: teach the libr9k grouped GEMM
+path the mixin's `set_lora_context` / `apply_w13_lora` / `apply_w2_lora` plumbing, and `--enable-lora` stops
+costing the experts. Until then the honest statement is: the adapter is deliverable to the box, checkable, and
+loadable *given a serve without MXFP4 experts* -- which this box, at this quantisation, cannot afford.
+
+**Also measured, and it cost a window each.** The stop is `bash stop.sh --engine --yes` at the repo root (mode 644,
+so `./stop.sh` says "Permission denied"); the restore is `bash setup.sh --launch native`, NOT `bench/relaunch.sh`
+(its eight `R9K_*` exports and its `after-up.sh` make production read as ten deviations); the arm's port is 8182,
+not this box's MONITOR 8181; `READY_SECS` was an iteration count and polled a dead engine for 75 minutes; and the
+window's own environment travelled into its restore twice -- `LOCAL_ENV_DROP` sent production to the DOOR's port
+8080 (`OSError: [Errno 98] Address already in use`) and `R9K_FP8_MOE_TO_MXFP4=0` would have travelled the other way
+into production's recipe. The restore now runs as `eval env $RESTORE_UNSET bash setup.sh --launch native`, and the
+receipt carries the `R9K_*` the arm really ran with.
+
+Downtime, from the receipts' own clocks: 392 s, 1061 s and 605 s for the three arms above, each ending with
+production answered and `tools/recipe-check.py http://127.0.0.1:8180` at rc=0.
+
 ## 7. The upload endpoint (added on 120, 2026-12-12)
 
 Step 0 above says "put it at `~/models/lora/<name>/`", which presupposes someone with an ssh account on 120. The
