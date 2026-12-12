@@ -445,7 +445,14 @@ code_of() {
       # BOTH lines to stderr: a gate reads its code off stdout, so a guard that printed its complaint to stdout handed
       # the prose back as the code -- which is the very mistake the guard exists to catch.
       echo "code_of: the second argument ('$2') is a URL, not an out-file -- the url and the out-file come first, curl's own options after them (measured: a leading '-X POST' made four gates read 000)" >&2 ;;
-    *) curl -s -o "$2" -w '%{http_code}' "${@:3}" "$1" 2>"$2.err" || echo 000 ;;
+    *)
+      # EXACTLY three digits, however curl behaved. `|| echo 000` here printed a SECOND "000" beside the one curl's
+      # own -w prints when nothing answered, and window q4lora4t4's receipt read "mix-base=000000" for six dead
+      # requests: a six-digit code is not a code, and it is the kind of number a reader skims past.
+      local c
+      c=$(curl -s -o "$2" -w '%{http_code}' "${@:3}" "$1" 2>"$2.err")
+      c=$(printf '%s' "$c" | grep -E '^[0-9]{3}$' | tail -1)
+      printf '%s\n' "${c:-000}" ;;
   esac
 }
 
@@ -514,7 +521,15 @@ cold_verdict() {                          # $1=code $2=cold-ms $3=warm-ms $4=nam
     printf 'PASS\t%s cold hit %sms, warm %sms (delta %sms), reload %s -- the copy is real and the second hit skips it\n' \
       "$nm" "$cold" "$warm" "$((warm - cold))" "$rc"
   else
-    printf 'FAIL\t%s cold hit after reload: %s (reload %s, %sms) -- it never answered\n' "$nm" "$code" "$rc" "$cold"
+    # "It never answered" is a claim about the DOOR, and it is only true of 000. A 500 is an answer -- the engine
+    # spoke, and said EngineDeadError -- so window q4lora4t4's book_b row, which was really "a worker was OOM-killed
+    # mid-reload", has to say 500 rather than join the six-digit zeros.
+    case "$code" in
+      ""|000) printf 'FAIL\t%s cold hit after reload: %s (reload %s, %sms) -- nothing answered; is the arm still up?\n' \
+              "$nm" "${code:-000}" "$rc" "$cold" ;;
+      *)      printf 'FAIL\t%s cold hit after reload: %s (reload %s, %sms) -- the arm answered, and not with 200\n' \
+              "$nm" "$code" "$rc" "$cold" ;;
+    esac
   fi
 }
 
@@ -567,7 +582,7 @@ arm_holders() {
 # the books are RESIDENT (asked before anything unloads them), then each book is POSTed, answered, scoped and
 # unloaded. Measured 2026-12-12, window q4lora4t2: `adapters` sat after `unload` and reported "0 of 2 resident",
 # which was true of the moment it was asked and false of the claim a reader takes from it.
-GATE_LIST="health models recipe adapters load answer scoped unload cold thrash mixed check idle_cost"
+GATE_LIST="health models recipe adapters load answer scoped thrash mixed unload cold check idle_cost"
 
 if [ "$DRY" = 1 ]; then
   for g in $GATE_LIST; do gate "$g" SKIP "DRY: '$g' runs against the boot printed above"; done
@@ -646,27 +661,6 @@ else
              -d "{\"model\": \"$SERVED_NAME:$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}")
       [ "$code" = 404 ] && gate "scoped$tag" PASS "base:$nm -> 404, as the eval harness needs" \
         || gate "scoped$tag" FAIL "base:$nm -> $code (it must be 404: an adapter reachable as base:name is not scoped)"
-
-      code=$(code_of "$BASE/v1/unload_lora_adapter" "$OUT.unload$tag" -X POST -H 'Content-Type: application/json' \
-             -d "{\"lora_name\": \"$nm\"}")
-      [ "$code" = 200 ] && gate "unload$tag" PASS "$nm: 200 $(head -c 80 "$OUT.unload$tag" 2>/dev/null | tr '\n' ' ')" \
-        || gate "unload$tag" FAIL "$nm: $code"
-
-      # THE COLD HIT, asked after the unload above: the book has left the device, the host pool still holds it, so
-      # this reload + first request is the copy the scheduler pays, and the second request is the same request
-      # without it. Asking the FIRST hit of a boot-mounted book would be asking about a book that never left.
-      code=$(code_of "$BASE/v1/load_lora_adapter" "$OUT.cold$tag" -X POST -H 'Content-Type: application/json' \
-             -d "{\"lora_name\": \"$nm\", \"lora_path\": \"$pa\"}")
-      rcode=$code
-      c0=$(date +%s%3N)
-      code=$(code_of "$BASE/v1/chat/completions" "$OUT.coldhit$tag" -X POST -H 'Content-Type: application/json' \
-             -d "{\"model\": \"$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}")
-      c1=$(date +%s%3N)
-      code=$(code_of "$BASE/v1/chat/completions" "$OUT.warmhit$tag" -X POST -H 'Content-Type: application/json' \
-             -d "{\"model\": \"$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}")
-      c2=$(date +%s%3N)
-      IFS=$'\t' read -r st det <<< "$(cold_verdict "$code" "$((c1 - c0))" "$((c2 - c1))" "$nm" "$rcode")"
-      gate "cold$tag" "$st" "$det"
     done
 
     # WIDER THAN THE CEILING. --max-loras is how many DISTINCT adapters one step admits, and the scheduler SKIPS a
@@ -708,6 +702,38 @@ else
       gate mixed SKIP "one book and the base is the pair the `answer` gate already measured"
     fi
     # MARK:fan-end
+
+    # THE DESTRUCTIVE HALF, last: unload and then the cold hit, which is a reload. It goes after the fan-outs
+    # because a reload is what killed this arm -- window q4lora4t4, 2026-12-12: book_a's cold pair measured
+    # 211ms cold / 122ms warm, then book_b's reload put the host at meminfoShmem=76G avail=0G (the witness, the second
+    # highest reading of any TP4 boot) and VllmWorker-1 died at 20:30:18 with exit code -9, so thrash and mixed read
+    # six requests, none answered. A gate order that asks the wide batch AFTER the reload spends the measurement on
+    # the arm's corpse; the order is now the order the receipts read in.
+    for i in "${!LM_NAMES[@]}"; do
+      nm=${LM_NAMES[$i]}; pa=${LM_PATHS[$i]}
+      tag=""; [ "$i" != 0 ] && tag=":$nm"
+
+      code=$(code_of "$BASE/v1/unload_lora_adapter" "$OUT.unload$tag" -X POST -H 'Content-Type: application/json' \
+             -d "{\"lora_name\": \"$nm\"}")
+      [ "$code" = 200 ] && gate "unload$tag" PASS "$nm: 200 $(head -c 80 "$OUT.unload$tag" 2>/dev/null | tr '\n' ' ')" \
+        || gate "unload$tag" FAIL "$nm: $code"
+
+      # THE COLD HIT, asked after the unload above: the book has left the device, the host pool still holds it, so
+      # this reload + first request is the copy the scheduler pays, and the second request is the same request
+      # without it. Asking the FIRST hit of a boot-mounted book would be asking about a book that never left.
+      code=$(code_of "$BASE/v1/load_lora_adapter" "$OUT.cold$tag" -X POST -H 'Content-Type: application/json' \
+             -d "{\"lora_name\": \"$nm\", \"lora_path\": \"$pa\"}")
+      rcode=$code
+      c0=$(date +%s%3N)
+      code=$(code_of "$BASE/v1/chat/completions" "$OUT.coldhit$tag" -X POST -H 'Content-Type: application/json' \
+             -d "{\"model\": \"$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}")
+      c1=$(date +%s%3N)
+      code=$(code_of "$BASE/v1/chat/completions" "$OUT.warmhit$tag" -X POST -H 'Content-Type: application/json' \
+             -d "{\"model\": \"$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}")
+      c2=$(date +%s%3N)
+      IFS=$'\t' read -r st det <<< "$(cold_verdict "$code" "$((c1 - c0))" "$((c2 - c1))" "$nm" "$rcode")"
+      gate "cold$tag" "$st" "$det"
+    done
   fi
 
   # The arm's own door, if it has one. tools/recipe-check.py asks <url>/api/status, which is the Monitor's endpoint:

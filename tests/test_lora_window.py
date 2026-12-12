@@ -395,6 +395,17 @@ class TheGates(unittest.TestCase):
         res_at, unload_at = body.index('gate adapters'), body.index('v1/unload_lora_adapter')
         self.assertLess(res_at, unload_at, "the residency block must sit above the unloads in the body, not only in the list")
 
+    def test_the_fan_out_sits_above_the_unloads_in_the_body(self):
+        """q4lora4t4, 2026-12-12: book_a's cold pair measured 211ms/122ms, book_b's reload put the host at
+        meminfoShmem=76G avail=0G, VllmWorker-1 died with exit code -9 at 20:30:18, and thrash and mixed then read
+        "6 requests, only 0 answered". The body's order is the claim, so the fan-out block is pinned above the
+        unload in the SCRIPT, not only in GATE_LIST."""
+        body = SH.split('elif [ "$T_UP" = 0 ]; then', 1)[1]
+        fan, unl, cold = (body.index("# MARK:fan-begin\n"), body.index("v1/unload_lora_adapter"),
+                          body.index('gate "cold$tag"'))
+        self.assertLess(fan, unl, "the wide batch is fired while every book is still mounted")
+        self.assertLess(unl, cold, "and the cold hit is the last thing the arm is asked")
+
     def test_the_recipe_is_read_off_the_launch_not_off_the_plan(self):
         self.assertIn("r9700-web-meta", SH)
         self.assertIn("$META", SH)
@@ -519,6 +530,43 @@ class TheVerdicts(unittest.TestCase):
         self.assertIn("no answer to read", det, det)
 
 
+class TheCodeOf(unittest.TestCase):
+    """code_of()'s output contract: three digits, one line. Window q4lora4t4's receipt read "mix-base=000000" for six
+    dead requests, because curl's own -w prints 000 when nothing answered and `|| echo 000` appended a second one.
+    A six-digit code is not a code, and it is the sort of number a reader skims past as "some failure"."""
+
+    @classmethod
+    def setUpClass(cls):
+        m = re.search(r"(?m)^code_of\(\)(.*?)^\}$", SH, re.S)
+        assert m, "no code_of() to read"
+        cls.fn = m.group(0)
+        cls.tmp = Path(tempfile.mkdtemp(prefix="r9k-codeof-"))
+
+    def code(self, stub, url="http://127.0.0.1:9/x", out=None):
+        out = out or (self.tmp / "body")
+        script = ("set -u\n" + self.fn + "\n"
+                  "curl() { " + stub + "; }\n"
+                  + "code_of " + repr(url) + " " + repr(str(out)) + " -X POST -d '{}'\n")
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=120)
+        return r.stdout, r.stderr
+
+    def test_a_dead_door_is_three_zeros_and_not_six(self):
+        out, _ = self.code("printf '000'; return 7")
+        self.assertEqual("000", out.rstrip("\n"), out)
+
+    def test_a_dead_door_with_no_word_at_all_is_still_three_zeros(self):
+        out, _ = self.code("true")
+        self.assertEqual("000", out.rstrip("\n"), out)
+
+    def test_two_zero_lines_collapse_to_one(self):
+        out, _ = self.code("printf '000\\n000'")
+        self.assertEqual("000", out.rstrip("\n"), out)
+
+    def test_a_live_door_passes_its_code_through(self):
+        out, _ = self.code("printf '200'")
+        self.assertEqual("200", out.rstrip("\n"), out)
+
+
 class TheFan(unittest.TestCase):
     """The three measurements the q4lora4s window was blocked on: a real cold hit, a batch wider than the ceiling,
     and a mixed batch. All three are verdict functions inside the same MARK:verdicts block, so they are CALLED here
@@ -552,7 +600,17 @@ class TheFan(unittest.TestCase):
     def test_a_cold_hit_that_never_answered_fails(self):
         st, det = self.sh('cold_verdict 000 0 0 book_a 200')[:2]
         self.assertEqual("FAIL", st, det)
-        self.assertIn("never answered", det, det)
+        self.assertIn("nothing answered", det, det)
+
+    def test_a_cold_hit_that_met_a_corpse_says_500_rather_than_nothing(self):
+        """q4lora4t4, book_b: the reload took 17441ms and answered 500, because VllmWorker-1 was OOM-killed at
+        20:30:18 while the host sat at meminfoShmem=76G avail=0G. "It never answered" is a claim about the door and
+        is only true of 000; a 500 means the arm spoke, so the row has to carry the code."""
+        st, det = self.sh('cold_verdict 500 17441 0 book_b 200')[:2]
+        self.assertEqual("FAIL", st, det)
+        self.assertIn("the arm answered, and not with 200", det, det)
+        self.assertIn("500", det, det)
+        self.assertNotIn("nothing answered", det, det)
 
     def test_a_fan_reports_both_halves_separately(self):
         """book rows mean 105ms (n=2), base rows mean 205ms (n=2) from 120/90 and 300/110. The base half is matched
@@ -636,8 +694,10 @@ class TheFan(unittest.TestCase):
         names = lst.group(1).split()
         for g in ("cold", "thrash", "mixed"):
             self.assertIn(g, names, names)
-        self.assertLess(names.index("cold"), names.index("thrash"),
-                        "the cold hit is asked per book, inside the loop, before the fan-outs")
+        self.assertLess(names.index("thrash"), names.index("cold"),
+                        "the destructive gate goes LAST: a reload is what killed q4lora4t4's arm, and a fan-out "
+                        "asked after it spends the measurement on a corpse")
+        self.assertLess(names.index("unload"), names.index("cold"), "cold is a reload, so it follows the unload")
         self.assertIn('gate cold SKIP "contrast arm', SH)
         self.assertIn('gate "cold$tag" "$st" "$det"', SH,
                       "the cold verdict is emitted under the per-book name, one row per book, not once for the arm")
