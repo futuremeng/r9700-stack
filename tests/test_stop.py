@@ -54,10 +54,17 @@ gated = (ROOT / "serve/gateway.sh").read_text()
 pat_g = re.search(r'^PAT="([^"]+)"', gated, re.M)
 ck("serve/gateway.sh grew the PAT= line stop.sh reads -- before it, the door was the one process the honest "
    "tail could not count", pat_g is not None, gated[:0] or "no PAT=")
-nf = (ROOT / "serve/native-flashnext.sh").read_text()
-engine_pats = set(re.findall(r"pkill -9 -f '([^']*)'", nf))
+# WHICH launcher stops the engine is a family fact, and it moved without this test moving: the patterns were read off
+# serve/native-flashnext.sh alone, so on a box whose engine is stopped by serve/native.sh (qwen4moe, :312) the set
+# came back EMPTY and the gate printed "set() vs VLLM[::]|vll[m] serve" -- a FAIL that named no pattern, i.e. the
+# symptom rather than the receipt. Read every engine launcher there is; a third family then joins without an edit.
+engine_pats = set()
+for _f in sorted((ROOT / "serve").glob("native*.sh")):
+    engine_pats |= set(re.findall(r"pkill -9 -f '([^']*)'", _f.read_text()))
 left = re.search(r"left\(\) \{ count '([^']*)'; \}", SRC).group(1)
-ck("stop.sh's vLLM counter covers both pkill patterns the engine launcher kills with",
+ck("the engine launchers were read, and each one kills something stop.sh can count",
+   engine_pats, f"no pkill -9 -f '<pat>' in {[p.name for p in sorted((ROOT / 'serve').glob('native*.sh'))]}")
+ck("stop.sh's vLLM counter covers every pkill pattern the engine launchers kill with",
    engine_pats and all(p in left.split("|") for p in engine_pats), f"{engine_pats} vs {left}")
 for s in ("embed-watch.sh", "webui.sh", "embed.sh"):
     p = re.search(r'^PAT="([^"]+)"', (ROOT / "serve" / s).read_text(), re.M)
