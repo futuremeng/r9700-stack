@@ -64,6 +64,44 @@ for p in _files("bench", "tools"):
 ck("no bench/ or tools/ file carries a model name in its own source",
    not _offenders, "; ".join(_offenders[:4]))
 
+# 1b. The override is CHECKED, not trusted. Measured 2026-12-12: bench/probe32.sh under the LoRA window posted the
+# literal `<path>` -- a help-text placeholder from serve/native.sh's own usage line, which reaches a command line as a
+# value the moment it does -- 208 times (32*3 + 32*2 + 16*3, its eight waves), and the engine answered
+# "The model `<path>` does not exist. Valid aliases: Qwen4-35B-A3B." every time. Nothing printed the name it was about
+# to post, and the count gate (`idle_cost`: "0 of 8 waves produced a number") was the only thing that noticed.
+# The ids come from a stub here, so this costs no serve: the shape under test is the comparison, not the HTTP.
+import served_model as SM
+_real_ids, _real_model = SM.served_ids, os.environ.get("MODEL")
+try:
+    SM.served_ids = lambda *a, **k: ["Qwen4-35B-A3B"]
+    os.environ["MODEL"] = "Qwen4-35B-A3B"
+    ck("an override the serve DOES advertise is honoured",
+       SM.resolve("http://stub") == "Qwen4-35B-A3B", repr(SM.resolve("http://stub")))
+    os.environ["MODEL"] = "<path>"
+    try:
+        _got = SM.resolve("http://stub")
+        _why = "returned %r instead of refusing" % _got
+    except SystemExit as e:
+        _got, _why = None, str(e)
+    ck("...and an override the serve does NOT advertise is refused, naming what it does",
+       _got is None and "Qwen4-35B-A3B" in _why, _why[:120])
+    _rc = SM.main(["--url", "http://stub", "--want", "<path>"])
+    ck("the shell's half (served_model.py --want) says the same, with a nonzero rc",
+       _rc == 1, "rc=%s" % _rc)
+    ck("...and rc=0 for the name that is served",
+       SM.main(["--url", "http://stub", "--want", "Qwen4-35B-A3B"]) == 0)
+finally:
+    SM.served_ids = _real_ids
+    if _real_model is None:
+        os.environ.pop("MODEL", None)
+    else:
+        os.environ["MODEL"] = _real_model
+_lw = (Path(ROOT, "bench") / "lora_window.sh").read_text().split("set -uo pipefail", 1)[1]
+ck("the LoRA window asks the same question of the name it posts, before the clock",
+   'bench/served_model.py --url "$CHECK_ENGINE" --want "$SERVED_NAME"' in _lw
+   and _lw.index("gate model FAIL") < _lw.index("bash stop.sh --engine --yes"),
+   "a window that posts a name nobody serves spends the window proving it")
+
 # 2. The resolver and the launcher must agree about the box's one name, or a green bench run is measuring something
 #    the launcher did not start.
 _ltxt = Path(ROOT, "serve", "native.sh").read_text()

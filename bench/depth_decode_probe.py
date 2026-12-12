@@ -17,11 +17,12 @@ BASE = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8180").rstrip("/
 DEPTH = int(os.environ.get("DEPTH", "950000"))
 MAXOUT = int(os.environ.get("MAXOUT", "64"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    from served_model import resolve
-    SERVED = resolve(BASE)
-except Exception:
-    SERVED = os.environ.get("SERVED_NAME", "Qwen4-35B-A3B")
+from served_model import resolve          # the name comes from the SERVE, and resolve() fails loudly: an
+                                          # unreachable serve or an empty /v1/models is a SystemExit carrying
+                                          # the reason. The `try/except Exception` that sat here fell back to a name
+                                          # remembered in this file -- a probe that reached no model, reported as a
+                                          # measurement.
+SERVED = resolve(BASE)
 
 random.seed(20261206)  # fixed filler: run 2 must reproduce run 1's tokens exactly for a cache hit
 WORDS = "the quick brown fox jumps over lazy dog while computing engines measure depth in tokens per second".split()

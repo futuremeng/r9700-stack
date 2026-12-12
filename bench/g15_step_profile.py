@@ -35,11 +35,12 @@ DEPTHS = [parse_depth(d) for d in DEPTHS_RAW.split(",")]
 
 # Resolve model name from the serve
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    from served_model import resolve
-    MODEL = resolve(BASE)
-except Exception:
-    MODEL = "default"
+from served_model import resolve          # the name comes from the SERVE, and resolve() fails loudly: an
+                                          # unreachable serve or an empty /v1/models is a SystemExit carrying
+                                          # the reason. The `try/except Exception` that sat here fell back to a name
+                                          # remembered in this file -- a probe that reached no model, reported as a
+                                          # measurement.
+MODEL = resolve(BASE)
 
 WORDS = ("stone water sky field iron glass root dust fog salt pine coal clay reed moss flint ember harbor "
          "ladder window curtain anchor orchard valley bridge lantern counter harvest winter meadow").split()

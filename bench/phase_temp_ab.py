@@ -46,11 +46,12 @@ SEED_BASE = int(os.environ.get("SEED_BASE", "1000"))
 TAG_END = chr(60) + chr(47) + "think" + chr(62)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    from served_model import resolve
-    SERVED = resolve(BASE)
-except Exception:
-    SERVED = os.environ.get("SERVED_NAME", "Qwen4-35B-A3B")
+from served_model import resolve          # the name comes from the SERVE, and resolve() fails loudly: an
+                                          # unreachable serve or an empty /v1/models is a SystemExit carrying
+                                          # the reason. The `try/except Exception` that sat here fell back to a name
+                                          # remembered in this file -- a probe that reached no model, reported as a
+                                          # measurement.
+SERVED = resolve(BASE)
 
 TEMPLATE = "/home/jiulu/models/Qwen4-35B-A3B-FP8-Abliterated/tokenizer-compat/chat_template.jinja"
 

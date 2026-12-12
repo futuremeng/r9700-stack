@@ -18,11 +18,12 @@ BASE = os.environ.get("BASE", "http://127.0.0.1:8080")
 FRAMES = int(os.environ.get("FRAMES", "8"))
 CODE = os.environ.get("CODE", "VIDEO-7391")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    from served_model import resolve
-    SERVED = resolve(BASE)
-except Exception:
-    SERVED = os.environ.get("SERVED_NAME", "Qwen4-35B-A3B")
+from served_model import resolve          # the name comes from the SERVE, and resolve() fails loudly: an
+                                          # unreachable serve or an empty /v1/models is a SystemExit carrying
+                                          # the reason. The `try/except Exception` that sat here fell back to a name
+                                          # remembered in this file -- a probe that reached no model, reported as a
+                                          # measurement.
+SERVED = resolve(BASE)
 
 
 def make_mp4(path, n_frames=8, code=CODE, w=640, h=360):

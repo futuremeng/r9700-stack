@@ -38,6 +38,7 @@ The rows go through the same `shared_decode` the Monitor applies, so the fixture
 rather than stubbing it.
 """
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -231,6 +232,20 @@ def main(argv):
     # works on a laptop with no GPU, no serve and no journal. It fills GAPS only: a live box's own cards, ring and
     # version still win, so the same command gives a real verdict on the box and a complete one off it.
     if "--synth" in argv:
+        # The name inside a SYNTHETIC row is data, and it is the same drift class as a request body's: a fixture
+        # naming yesterday's checkpoint renders a Monitor talking about a model this box does not serve (it said
+        # "Qwen4-35B-A3B-FP8-MXFP4" against a box serving "Qwen4-35B-A3B", found by tests/test_served_names.py on
+        # 2026-12-12). So it asks the serve like every other tool here, and "fixture" is the honest name for a row
+        # nobody ever served -- the same third state tools/lora_check.py gives an unchecked field.
+        synth_name = os.environ.get("SERVED_NAME", "")
+        if not synth_name:
+            sys.path.insert(0, str(HERE.parent / "bench"))
+            try:
+                from served_model import served_ids
+                synth_name = (served_ids(base) or [""])[0]
+            except Exception:
+                synth_name = ""
+        synth_name = synth_name or "fixture"
         if not keep:
             # 12 rows, one per context band plus the three states the list exists for: a preempted 160k prompt, a
             # 503 and a cached-prefix repeat. Bands come from LEN_BANDS so a change to them moves the fixture.
@@ -239,7 +254,7 @@ def main(argv):
             for i, (ptok, ctok) in enumerate(plan):
                 st = 1769990000 + i * 137
                 keep.append({"id": f"cmpl-{1000 + i}", "seq": i + 1, "path": "/v1/chat/completions",
-                             "model": "Qwen4-35B-A3B-FP8-MXFP4", "state": "done", "started_at": st,
+                             "model": synth_name, "state": "done", "started_at": st,
                              "wallclock_s": round(ctok / 180 + 2, 2), "first_token_s": round(0.4 + i * 0.11, 2),
                              "load_s": 0.05, "queue_s": round(0.02 * i, 3), "stream": i % 2 == 0,
                              "http_status": 200, "response_format": "stream" if i % 2 else "none",
@@ -249,7 +264,7 @@ def main(argv):
                                          "prompt_per_second": round(9000 + i * 137, 1)},
                              "boot": "1769990000-4242"})
             keep.append({"id": "cmpl-1999", "seq": 900, "path": "/v1/completions", "state": "preempted",
-                         "model": "Qwen4-35B-A3B-FP8-MXFP4", "started_at": 1769992000, "wallclock_s": 18.4,
+                         "model": synth_name, "started_at": 1769992000, "wallclock_s": 18.4,
                          "first_token_s": 10.7, "load_s": 0.05, "queue_s": 3.2, "stream": True,
                          "http_status": 200, "response_format": "stream",
                          "usage": {"prompt_tokens": 160_000, "completion_tokens": 120,
@@ -257,7 +272,7 @@ def main(argv):
                          "timings": {"predicted_per_second": 42.0, "prompt_per_second": 14_900.0},
                          "boot": "1769990000-4242"})
             keep.append({"id": "cmpl-2000", "seq": 901, "path": "/v1/chat/completions", "state": "error",
-                         "model": "Qwen4-35B-A3B-FP8-MXFP4", "started_at": 1769992100, "wallclock_s": 0.9,
+                         "model": synth_name, "started_at": 1769992100, "wallclock_s": 0.9,
                          "first_token_s": None, "load_s": 0.04, "queue_s": 0.0, "stream": False,
                          "http_status": 503, "response_format": "none", "usage": None, "timings": None,
                          "boot": "1769990000-4242"})

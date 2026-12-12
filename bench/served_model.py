@@ -9,7 +9,17 @@ does serve), and the tool that noticed was a bench, not the serve. The serve has
 Resolution order:
 
   MODEL=<name>                       explicit override: A/B against a second engine, a LoRA, a parked checkpoint
+                                     -- CHECKED against /v1/models, see resolve()
   otherwise the FIRST id on /v1/models
+
+What the check costs and what it saved. Measured 2026-12-12: bench/probe32.sh under the LoRA window posted the
+literal `<path>` 208 times -- 32x3 + 32x2 + 16x3, exactly the eight waves -- and the engine answered
+"The model `<path>` does not exist. Valid aliases: Qwen4-35B-A3B." every time
+(~/logs/lora-window-q4lora2r1-20261212-080154.log, serving.py:79, NotFoundError, param='model', 404), while
+`POST /v1/load_lora_adapter` appears zero times in the same log. `<path>` is a help-text placeholder (serve/native.sh's
+"CHAT_TEMPLATE=<path> overrides" line, tools/lora_check.py's usage) and becomes a value the moment it reaches a
+command line; nothing in the run printed the name it was about to post, and the only gate that noticed was the one
+that COUNTS (`idle_cost`: "0 of 8 waves produced a number"). So an override is now read off the serve's own list.
 
 The first id is the canonical one by construction, not by luck: vLLM builds `base_model_paths` in the order
 `--served-model-name` is given, and its serving layer answers `base_model_paths[0].name` as *the* model name, so
@@ -24,6 +34,7 @@ benches carry both shapes.
 
 import json
 import os
+import sys
 import urllib.error
 import urllib.request
 
@@ -53,11 +64,21 @@ def served_ids(base: str, timeout: int = 10):
 
 
 def resolve(base: str, timeout: int = 10) -> str:
-    """The model name to ask this serve for. Fails loudly rather than guessing a name."""
+    """The model name to ask this serve for. Fails loudly rather than guessing a name.
+
+    MODEL= overrides the lookup, and the override is CHECKED: a name the serve does not advertise is refused here,
+    naming the ids it does advertise, instead of being posted 208 times and failing 208 times. The unreachable-serve
+    case is served_ids()'s own SystemExit, which is the same rule seen from the other side -- a bench that reached no
+    model should not report a number.
+    """
+    ids = served_ids(base, timeout=timeout)
     env = os.environ.get("MODEL")
     if env:
+        if ids and env not in ids:
+            raise SystemExit(
+                f"MODEL={env!r} is not an id this serve advertises ({', '.join(ids)}). Refusing to post a name "
+                f"nobody serves -- unset MODEL to take the first id, or name one of the above.")
         return env
-    ids = served_ids(base, timeout=timeout)
     if not ids:
         raise SystemExit(f"{root_of(base)}/v1/models answered with no model ids -- MODEL=<name> overrides the lookup")
     return ids[0]
@@ -84,6 +105,44 @@ def window_of(base: str, timeout: int = 10):
     return None
 
 
+def main(argv=None):
+    """One name, asked of one serve, printed: the shell's half of the same implementation.
+
+      served_model.py --url http://127.0.0.1:8182 [--want NAME]
+
+    No --want: prints the name a bench would post (MODEL= wins, else the first id). --want: asserts NAME is an id,
+    printing the ids either way, rc=0/1. bench/lora_window.sh uses it twice -- once against production in the
+    pre-flight, so a wrong name is caught before the clock starts, and once against the arm after the adapters are
+    loaded, so the gate says which names the engine actually carries.
+    """
+    argv = list(sys.argv[1:] if argv is None else argv)
+    base, want = "http://localhost:8080", None
+    i = 0
+    while i < len(argv):
+        if argv[i] in ("--url", "--want") and i + 1 < len(argv):
+            if argv[i] == "--url":
+                base = argv[i + 1]
+            else:
+                want = argv[i + 1]
+            i += 2
+        else:
+            i += 1
+    ids = served_ids(base)
+    env = os.environ.get("MODEL")
+    name = env if (env and (want is None or want == env)) else (ids[0] if ids else "")
+    print("MODEL=%s" % (want or name or "<none>"))
+    print("  ids on %s: %s" % (root_of(base), ", ".join(ids) or "(none)"))
+    if want is not None:
+        if want not in ids:
+            print(f"FAIL: {want!r} is not among them")
+            return 1
+        print(f"  ok: {want!r} is an id this serve advertises")
+    elif not name:
+        print("FAIL: no name to post")
+        return 1
+    return 0
+
+
 def served_card(base: str, timeout: int = 10):
     """(id, checkpoint path) of the first model the serve advertises.
 
@@ -102,3 +161,7 @@ def served_card(base: str, timeout: int = 10):
         if isinstance(d, dict) and d.get("id"):
             return d["id"], d.get("root") or ""
     raise SystemExit(f"{root}/v1/models answered with no model cards")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())          # the guard has to be after main()
