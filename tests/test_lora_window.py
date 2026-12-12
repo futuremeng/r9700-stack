@@ -184,9 +184,13 @@ class TheBoxEnv(unittest.TestCase):
         self.assertIn("PORT", m.group(0))
         self.assertIn("export LOCAL_ENV_DROP", SH, "localenv.sh reads the drop-list from the environment")
         # Positions of the STATEMENTS, not of the words: the comment above the source mentions the name twice.
-        drop = SH.index("\nLOCAL_ENV_DROP=${LOCAL_ENV_DROP")
-        src = SH.index('. "$ROOT/serve/lib/localenv.sh"')
-        port = SH.index("PORT=${PORT:-")
+        # Anchored at line starts: the comment above the source quotes BOTH names, so plain index() found the
+        # comment's copy of `PORT=${PORT:-8182}` first and the ordering read backwards.
+        drop = re.search(r"(?m)^LOCAL_ENV_DROP=\$\{LOCAL_ENV_DROP", SH)
+        src = re.search(r'(?m)^\. "\$ROOT/serve/lib/localenv.sh"', SH)
+        port = re.search(r"(?m)^PORT=\$\{PORT:-", SH)
+        self.assertIsNotNone(drop and src and port, "one of the three statements is not at a line start")
+        drop, src, port = drop.start(), src.start(), port.start()
         self.assertLess(drop, src, "the drop-list has to be set before the file is read")
         self.assertLess(src, port, "and the arm's own default after it, or the file's port wins")
 
