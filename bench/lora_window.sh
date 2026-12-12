@@ -11,17 +11,20 @@
 #                                                               idle_cost is measured against, not against TP4
 #          LORA_NAME=<n> LORA_PATH=<p>                         # what the adapter gates POST, apart from the mount
 #          KEEP=1                                             # leave the test engine up at the end (no restore)
-#          TP=1 GPUS=0 PORT=8182 CTX=32k SERVED_NAME=Qwen4-35B-A3B
+#          TP=2 GPUS=0,1 PORT=8182 CTX=32k SERVED_NAME=Qwen4-35B-A3B
 #          PROBE=1                                            # bench/probe32.sh too: the IDLE COST of --enable-lora
 #          LORAS=2 LORARANK=64 LORACPU=2 READY_SECS=900
 #
 # WHAT THIS WINDOW IS FOR (notes/lora-injection.md §6). Production is Qwen4-35B-A3B TP4 256k at UTIL 0.96 on all
 # four cards, measured 2026-12-12: each card holds 34,208,743,424 B total and 34.1 GB used -- 99.7% -- so there is
-# no room for a second engine beside it and the downtime clock has to start at the production kill. One card is
-# enough for the mechanism: the pack's resident weights are 19.40 GB = 18.07 GiB against a TP!=4 budget of
-# 31.86 x 0.94 = 29.95 GiB, leaving ~11.9 GiB for KV, graphs and activations. That boot is NOT the production
-# shape -- native.sh's own TP!=4 defaults are NSEQ=8, NBT=4096, UTIL=0.94 -- so no throughput number taken here is
-# a production number, and the receipt says so rather than letting one be quoted.
+# no room for a second engine beside it and the downtime clock has to start at the production kill. TWO CARDS, not
+# one: this header used to claim one card was enough, from "the pack's resident weights are 19.40 GB", and the first
+# real boot of this window answered -- torch.OutOfMemoryError at expert-weight creation, with 31.53 GiB already
+# allocated by PyTorch on a 31.86 GiB card. Production's own workers read "Model loading took 7.85 GiB" per rank at
+# TP4, and the experts shard across TP, so the weights total ~31.4 GiB: the pack's ON-DISK bytes are not its
+# resident bytes. See TP=${TP:-2} below for the arithmetic and the traceback. That boot is NOT the production shape
+# -- native.sh's own TP!=4 defaults are NSEQ=16, NBT=4096, UTIL=0.94 -- so no throughput number taken here is a
+# production number, and the receipt READS both shapes off the two launches' own records rather than quoting them.
 #
 # THE CLOCK. `bash stop.sh --engine --yes` takes the engine, its Monitor page and its tmux session down and leaves
 # the door and the CPU sidecars standing: the door fronting a stopped engine is honest (its /health is the engine's
@@ -93,8 +96,16 @@ LORA_MOUNT=${LORA_MOUNT:-1}
 # What the adapter gates POST, set independently of the boot mount (LORA_MODULES is both, when it is set).
 LORA_NAME=${LORA_NAME:-}
 LORA_PATH=${LORA_PATH:-}
-TP=${TP:-1}
-GPUS=${GPUS:-0}
+# TP=2, GPUS=0,1 -- NOT one card. Production's own workers read "Model loading took 7.85 GiB memory" at TP4
+# (~/logs/setup-032004.log, 2026-12-12 03:22:30, all four ranks), and the experts shard across TP, so the weights
+# total 4 x 7.85 = 31.4 GiB against a card of 31.86 GiB and a budget of 0.94 x 31.86 = 29.95 GiB. TP1 was tried
+# first and died in expert-weight creation, not in KV: "torch.OutOfMemoryError: ... Tried to allocate 512.00 MiB.
+# GPU 0 has a total capacity of 31.86 GiB of which 64.00 MiB is free. Of the allocated memory 31.53 GiB is
+# allocated by PyTorch" at vllm/models/qwen4_exp/amd/model.py:237 -> fused_moe/routed_experts.py:207 ->
+# quantization/fp8.py:565. An earlier estimate that one card fits, from the pack's on-disk size, was the wrong
+# basis: on-disk bytes are not resident bytes.
+TP=${TP:-2}
+GPUS=${GPUS:-0,1}
 # 8182, not 8181: this box's MONITOR is 8181 (native.env's WEBUI_PORT), and native.sh's port map REFUSES a launch
 # whose engine port belongs to something else -- measured 2026-12-12, `PORT=8181 ... DRY=1` printed "the port map
 # says no" and no launch line, while 8182 and 8190 both print one.
@@ -112,6 +123,8 @@ READY_SECS=${READY_SECS:-900}
 CHECK_ENGINE=${CHECK_ENGINE:-http://127.0.0.1:8180}
 BASE=http://127.0.0.1:$PORT
 META=$HOME/r9700-web-meta-$PORT.json
+PROD_META=${PROD_META:-$HOME/r9700-web-meta-8180.json}    # production's own record, read for the receipt's witness
+                                                           # line. It survives the stop: the record is a file.
 PATH_IN_SEEN=${LORA_NAME:-}                                 # what the adapter gates were aimed at, for the receipt
 PROMPT='Say the first word of every Qwen Bloop in one line.'
 
@@ -124,7 +137,7 @@ gate() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" >>"$GATES";
          printf '  %-12s %-4s %s\n' "$1" "$2" "${3:-}" >&2;
          [ "$2" = FAIL ] && BAD=$((BAD + 1)); return 0; }
 GATES=$(mktemp "${TMPDIR:-/tmp}/lora-gates.XXXXXX"); BAD=0
-T_START=$(date +%s); T_DOWN=""; T_UP=0; T_END=""
+T_START=$(date +%s); T_DOWN=""; T_UP=0; T_END=""; BOOT_WHY=""
 
 if [ "$DRY" = 1 ]; then IDX=$(mktemp "${TMPDIR:-/tmp}/lora-index.XXXXXX"); else IDX="$OUT/index.json"; mkdir -p "$OUT"; fi
 GATES_FILE=$GATES                                        # the receipt is generated from this file, not from memory
@@ -207,16 +220,26 @@ elif [ "$STOP_ACK" != 1 ]; then
 else
   say "boot" "${BOOT_ENV[*]} setsid bash serve/native.sh"
   env "${BOOT_ENV[@]}" setsid bash serve/native.sh >"$LOG" 2>&1 &
-  for _ in $(seq "$READY_SECS"); do
+  PID=$!
+  # The deadline is in SECONDS, because the knob is called READY_SECS: `seq "$READY_SECS"` with a 5 s sleep was 900
+  # ITERATIONS, i.e. 75 minutes of polling an engine that had already died. Measured 2026-12-12: the boot OOMed in
+  # expert-weight creation at 04:40:43 and the window was still polling at 05:5x. And it has to notice the death:
+  # native.sh ends in `exec vllm serve`, so $! is the API server, and its exit is the boot failing rather than
+  # taking time.
+  DEADLINE=$(( $(date +%s) + READY_SECS ))
+  while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     curl -sf "$BASE/v1/models" >/dev/null 2>&1 && break
+    kill -0 "$PID" 2>/dev/null || break
     sleep 5
   done
-  if ! curl -sf "$BASE/v1/models" >/dev/null 2>&1; then
-    say "boot" "NOT ANSWERING after ${READY_SECS}s -- see $LOG"
-    tail -5 "$LOG" | sed 's/^/    /'
-    T_UP=0
-  else
+  if curl -sf "$BASE/v1/models" >/dev/null 2>&1; then
     T_UP=$(date +%s); say "up at" "$(date -d @$T_UP '+%H:%M:%S'), $((T_UP - T_DOWN)) s after the kill"
+  else
+    BOOT_WHY="the ${READY_SECS}s deadline passed with the launcher still alive (pid $PID)"
+    kill -0 "$PID" 2>/dev/null || BOOT_WHY="the launcher exited (pid $PID) before the serve ever answered"
+    say "boot" "NOT UP: $BOOT_WHY -- see $LOG"
+    grep -m3 -E "OutOfMemoryError|Error|ERROR .*\[(core|model_runner)" "$LOG" | tail -3 | sed 's/^/    /'
+    T_UP=0
   fi
 fi
 
@@ -229,7 +252,7 @@ if [ "$DRY" = 1 ]; then
 elif [ "$STOP_ACK" != 1 ]; then
   for g in $GATE_LIST; do gate "$g" SKIP "pre-flight only: production was not stopped, so nothing was booted"; done
 elif [ "$T_UP" = 0 ]; then
-  for g in $GATE_LIST; do gate "$g" FAIL "the engine never answered on :$PORT within ${READY_SECS}s ($LOG)"; done
+  for g in $GATE_LIST; do gate "$g" FAIL "${BOOT_WHY:-the engine never answered} on :$PORT ($LOG)"; done
 else
   code=$(code_of "$BASE/health" "$OUT.health")
   [ "$code" = 200 ] && gate health PASS "/health $code" || gate health FAIL "/health $code"
@@ -350,10 +373,20 @@ fi
 # ---------------------------------------------------------------------------------------------------- the receipt
 "$PY" - "$IDX" "$GATES_FILE" "$LABEL" "$TS" "$OUT" "$LOG" "$META" "$T_START" "${T_DOWN:-}" "${T_UP:-0}" \
        "${T_END:-}" "$PORT" "$TP" "$GPUS" "$CTX" "$SERVED_NAME" "$ADAPTER" "$LORA_MODULES" "$PROBE" "$KEEP" "$DRY" \
-       "$LORA_FLAG" "$LORA_MOUNT" "$PATH_IN_SEEN" <<'PY'
+       "$LORA_FLAG" "$LORA_MOUNT" "$PATH_IN_SEEN" "$PROD_META" "$META" <<'PY'
 import json, os, sys, time
 (idx, gates, label, ts, out, log, meta, t0, tdown, tup, tend,
- port, tp, gpus, ctx, served, adapter, modules, probe, keep, dry, lora_flag, lora_mount, adapter_seen) = sys.argv[1:]
+ port, tp, gpus, ctx, served, adapter, modules, probe, keep, dry, lora_flag, lora_mount, adapter_seen,
+ prod_meta, arm_meta) = sys.argv[1:]
+def shape(path):
+    """The launch's own record: gpus/tp/maxlen/nseq/nbt, or the fact that there is no record."""
+    try:
+        d = json.load(open(os.path.expanduser(path)))
+    except Exception as e:
+        return "UNREADABLE (%s: %s)" % (path, type(e).__name__)
+    return "TP%s gpus=%s max-len %s nseq %s nbt %s" % (d.get("tp"), d.get("gpus"), d.get("maxlen"),
+                                                       d.get("nseq"), d.get("nbt"))
+
 rows = []
 for line in open(gates):
     n, s, d = (line.rstrip("\n").split("\t") + ["", "", ""])[:3]
@@ -371,8 +404,12 @@ rec = {
  "gates": rows, "failed": len(bad), "passed": len([r for r in rows if r["status"] == "PASS"]),
  "skipped": len([r for r in rows if r["status"] == "SKIP"]),
  "witness": {"boot_log": log, "meta": meta, "dir": out,
-             # the boot this arm is NOT: production's own shape, quoted so a number taken here cannot be read as one
-             "production_shape": "TP4 max-len 262144 nseq 32 nbt 8192 util 0.96; this arm is TP%d nseq 8 nbt 4096 util 0.94"},
+             # Both shapes are READ, from the records the two launches wrote, because a number typed into this file
+             # is a number nobody rechecked: the first draft hardcoded "nseq 32 ... nseq 8" and the arm actually
+             # booted --max-num-seqs 16. What the launcher wrote is what ran.
+             "production_shape": shape(prod_meta), "arm_shape": shape(arm_meta),
+             "not_comparable": "any throughput taken on the arm is this arm's: fewer ranks, a shorter context, a "
+                               "smaller batch budget than production. Only the two arms of THIS window share a shape."},
 }
 if dry == "1":
     print("--- what index.json would contain ---")

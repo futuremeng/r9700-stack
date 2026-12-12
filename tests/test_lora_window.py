@@ -170,6 +170,67 @@ class TheMountKnobs(unittest.TestCase):
         self.assertIn("ADAPTER_PATH=${LORA_PATH:-", SH)
         self.assertIn("PATH_IN_SEEN=$PATH_IN", SH, "the receipt names what the gates were aimed at")
 
+class TheWitness(unittest.TestCase):
+    """The receipt's two shapes are read from the launches' own records. The first draft typed them in, and the arm
+    it described booted --max-num-seqs 16 while the text said 8."""
+
+    def test_the_shapes_are_read_not_typed(self):
+        self.assertIn("def shape(path):", SH)
+        self.assertIn('shape(prod_meta)', SH)
+        self.assertIn('shape(arm_meta)', SH)
+        self.assertNotIn('"TP4 max-len 262144 nseq 32', SH, "the hardcoded pair is still here")
+        self.assertIn("UNREADABLE", SH, "a missing record reads as missing, not as a default")
+
+    def test_the_production_port_is_named_once_and_the_arm_s_follows(self):
+        self.assertIn("PROD_META=${PROD_META:-$HOME/r9700-web-meta-8180.json}", SH)
+        self.assertIn('"$PROD_META" "$META"', SH)
+
+
+class TheBootArm(unittest.TestCase):
+    """The arm has to be the arm that fits, and the wait has to be in the unit its knob is named after."""
+
+    def test_the_wait_is_a_deadline_not_an_iteration_count(self):
+        self.assertIn("DEADLINE=$(( $(date +%s) + READY_SECS ))", SH,
+                      "READY_SECS is seconds; `seq \"$READY_SECS\"` with a 5 s sleep is 75 minutes")
+        self.assertNotIn('for _ in $(seq "$READY_SECS")', SH)
+        self.assertIn("sleep 5", SH)
+
+    def test_the_boot_notices_the_launcher_dying(self):
+        """An OOM at second 60 is a failure at second 60, not a serve that is still coming up. native.sh ends in
+        `exec vllm serve`, so the window's own child pid IS the API server."""
+        self.assertIn("PID=$!", SH)
+        # Twice, and the first of them breaks the wait: `assertIn` alone stayed green when the wait's guard was
+        # replaced by `sleep 0`, because the DIAGNOSIS half of the same expression still carries the needle. The
+        # header-vs-body trap again, in a file whose header quotes the very lines being asserted.
+        self.assertGreaterEqual(SH.count('kill -0 "$PID"'), 2, "the guard appears only where it does not matter")
+        wait = SH.split("PID=$!", 1)[1].split("done", 1)[0]
+        self.assertIn('kill -0 "$PID" 2>/dev/null || break', wait, "the wait does not notice the launcher dying")
+        m = re.search(r'BOOT_WHY="the launcher exited', SH)
+        self.assertIsNotNone(m, "the two failures are not told apart")
+        self.assertIn("${BOOT_WHY:-", SH, "the gates report why, not just that")
+
+    def test_the_default_arm_is_the_one_that_fits(self):
+        """Recomputed from the numbers the comment quotes, not transcribed from it: production's own workers read
+        7.85 GiB a rank at TP4, so the weights total 31.4 GiB against a 31.86 GiB card and a 29.95 GiB budget at
+        util 0.94. One card cannot hold the model, which is what the first attempt of this window measured."""
+        m = re.search(r"(?m)^TP=\$\{TP:-([0-9]+)\}", SH)
+        g = re.search(r"(?m)^GPUS=\$\{GPUS:-([0-9,]+)\}", SH)
+        self.assertIsNotNone(m and g, "TP/GPUS have no default")
+        tp, gpus = int(m.group(1)), g.group(1).split(",")
+        self.assertEqual(len(gpus), tp, f"TP={tp} needs TP cards, GPUS names {len(gpus)}")
+        # rsplit, not split: the header says "See TP=${TP:-2} below", so the FIRST mention is a comment above the
+        # arithmetic and cutting there left `head` without a single number to check.
+        head = SH.rsplit("TP=${TP:-", 1)[0]
+        per_rank = float(re.search(r"took ([0-9]+\.[0-9]+) GiB", head).group(1))
+        card = float(re.search(r"a card of ([0-9]+\.[0-9]+) GiB", head).group(1))
+        util, budget = (float(x) for x in re.search(r"a budget of ([0-9.]+) x [0-9.]+ = ([0-9.]+) GiB", head).groups())
+        self.assertAlmostEqual(util * card, budget, places=2, msg="the budget the comment quotes is not util x card")
+        total = per_rank * 4                       # production is TP4 and the experts shard across TP
+        self.assertGreater(total, budget, "one card holds the whole model: TP1 could work, and the default says otherwise")
+        self.assertLess(per_rank * tp, budget, f"this arm's own weights do not fit at TP{tp}")
+        self.assertGreater(budget - per_rank * tp, 5.0, f"TP{tp} leaves under 5 GiB a card for KV at util {util}")
+
+
 
 class TheGates(unittest.TestCase):
     def test_the_negative_gate_is_there(self):
@@ -196,12 +257,12 @@ class TheGates(unittest.TestCase):
         self.assertIn("probe32.sh", SH)
 
     def test_the_receipt_names_the_shape_the_arm_is_not(self):
-        self.assertIn("production_shape", SH)
-        self.assertIn("nseq 8 nbt 4096 util 0.94", SH,
-                      "the arm's own defaults must be in the receipt, or its throughput reads as production's")
+        """Both shapes are read off the records, so the receipt cannot quote a shape nobody booted."""
+        self.assertIn('"production_shape": shape(prod_meta)', SH)
+        self.assertIn('"arm_shape": shape(arm_meta)', SH)
+        self.assertIn("not_comparable", SH, "the receipt says which numbers are comparable with which")
+        self.assertNotIn("TP4 max-len 262144 nseq 32", SH, "the typed-in pair is still here")
 
-
-class TheDryRun(unittest.TestCase):
     def test_dry_runs_and_touches_nothing(self):
         env = dict(os.environ, LOCAL_ENV="/dev/null", DRY="1")
         r = subprocess.run(["bash", "bench/lora_window.sh", "unittest"], capture_output=True, text=True,

@@ -183,25 +183,50 @@ are running before the 45 delivery
 and want a smoke test of the mechanism only, any small LoRA whose target modules exist in the Qwen4 pack
 works; note in the receipt that it is not the course adapter.
 
-**Step 1 -- stop production.** `bash serve/stop.sh` (or the kill half of the relaunch you use for T-style
-tests). Downtime clock starts.
+**Step 1 -- stop production.** `bash stop.sh --engine --yes`, at the REPO ROOT (`serve/stop.sh` does not exist, and
+`stop.sh` is mode 644 on this box, so `./stop.sh` answers "Permission denied" -- measured 2026-12-12). Downtime clock
+starts. It takes the engine, its Monitor page and its tmux session down and leaves the door and the CPU sidecars
+standing, which is the right half: the door fronting a stopped engine is honest, and the sidecars hold no GPU.
 
-**Step 2 -- boot-mount route.** One card is enough for the mechanism proof and leaves three cards for the
-rest of the box; TP4 is not required for LoRA verification:
+**Step 2 -- the arm.** `bash bench/lora_window.sh <label>` runs Steps 2-4 with the gates recorded, and it takes
+`STOP_ACK=1` before stopping anything. Its arm is **TP2 on GPUS=0,1**, not one card:
 
 ```bash
-GPUS=0 TP=1 PORT=8181 NAME=vllmlora LORA=1 \
-LORA_MODULES=course=/home/jiulu/models/lora/<delivered-name> \
-bash serve/native.sh
+STOP_ACK=1 PROBE=1 ADAPTER=~/models/lora/q4m32_shim LORA_MOUNT=0 LORA_NAME=q4m32_shim \
+  LORA_PATH=~/models/lora/q4m32_shim bash bench/lora_window.sh q4lora
 ```
 
-(`NAME`/`PORT` keep it off production's socket while both are up; `SERVED_NAME=Qwen4-35B-A3B` so the request
-convention matches the door's. On one 31.9 GiB card the 35B-A3B MXFP4+FP8 pack needs its production per-rank
-footprint -- if it does not fit one card at TP1, run `GPUS=0,1 TP=2`.)
+*Two cards, measured.* Production's own workers read **"Model loading took 7.85 GiB memory"** at TP4
+(`~/logs/setup-032004.log`, all four ranks, 2026-12-12 03:22:30), and the experts shard across TP, so the weights
+total **4 x 7.85 = 31.4 GiB** against a card of **31.86 GiB** and a budget of **0.94 x 31.86 = 29.95 GiB**. The TP1
+attempt of this window died in expert-weight creation, not in KV:
 
-Gates: `/health` up; `curl :8181/v1/models` lists the lora name; a chat completion
-`{"model": "course", "messages": [...]}` answers; `GET /api/status`'s recipe shows the `lora` block and
-`tools/recipe-check.py http://127.0.0.1:8181` reads clean.
+> `torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 512.00 MiB. GPU 0 has a total capacity of 31.86 GiB
+> of which 64.00 MiB is free. Of the allocated memory 31.53 GiB is allocated by PyTorch` --
+> `qwen4_exp/amd/model.py:237` -> `fused_moe/routed_experts.py:207` -> `quantization/fp8.py:565`
+
+The earlier claim that one card fits came from the pack's **on-disk** size (19.40 GB), which is not its resident
+size. At TP2 the arm holds ~15.7 GiB of weights a card and has ~14 GiB a card for KV, graphs and activations.
+
+*The port is 8182, not 8181.* 8181 is this box's MONITOR (`native.env`'s `WEBUI_PORT`), and native.sh's port map
+refuses a launch whose engine port belongs to something else: `PORT=8181 ... DRY=1` printed "the port map says no"
+and no launch line.
+
+*`LORA_MOUNT=0` on purpose.* It pre-flights the adapter and boots without `--lora-modules`, so the boot proves
+`--enable-lora` alone and the adapter's arrival is `POST /v1/load_lora_adapter`'s doing. Boot-mounting as well puts
+any failure of the model's own lora support in front of the hot-mount evidence.
+
+*`PROBE=1`, and a second arm.* `idle_cost` is only a claim about `--enable-lora` if the other side is measured on
+the same shape, so the window is run twice: `LORA_FLAG=0` boots the identical arm flagless (its line gate asserts
+the four flags are ABSENT -- 999 bytes against 1064). The probe is aimed at the arm, not the door: `bench/bench.py`
+used to hardcode `http://localhost:8080`, which during the window fronts a stopped engine, and `probe32.sh`'s last
+command is `cat`, so a probe that reached nothing still exited 0.
+
+Gates, all recorded in the receipt: `/health`; `/v1/models` names the served model; the launch's own meta file
+carries the `lora` block; `POST /v1/load_lora_adapter` -> **200 plain text, in seconds**; `{"model": "<adapter>"}`
+answers; **`{"model": "<base>:<adapter>"}` MUST 404** (the negative gate is what proves the scoping); unload -> 200;
+`tools/recipe-check.py` on the arm; the probe's eight waves; and the restore (`bash setup.sh --launch native`, NOT
+`bench/relaunch.sh` -- see the script's header for the ten env deviations that cost a window to discover).
 
 **Step 3 -- hot-mount route.** On the SAME engine (it was started hot-mount-capable). The engine's own route, by
 hand:
