@@ -551,3 +551,76 @@ them are the ones that were broken); mixed-batch vs pure-base throughput; and th
 **The real adapter (item 45).** Still undelivered: `ssh jiulu@192.168.1.100` is `Permission denied (publickey,
 password)`, so it has to arrive over `POST /api/lora/upload` — the endpoint `tools/lora_check.py` and this window's
 pre-flight already speak.
+
+## 12. The three measurements, at last: `q4lora4t6`, 2026-12-12 22:01:11 → 22:11
+
+Receipts `bench/results/lora-window-q4lora4t6-20261212-220111` (index.json, 27 gates), window log
+`~/logs/window-q4lora4t6.log`, boot log `~/logs/lora-window-q4lora4t6-20261212-220111.log`, host witness
+`~/logs/hostmem-q4lora4t6.txt`. Same shape as §11: `TP=4 GPUS=0,1,2,3 LORAS=2 LORARANK=64 LORACPU=4 LORASHARD=1
+MAXTIME=120 THRASH_N=6 MIX_N=6` and the same two books. `down_total_s` 615, `boot_s` 281, `pre_flight_s` 29.
+
+**27 gates: 24 PASS, 1 FAIL (`cold:book_b`), 1 SKIP (`idle_cost`, PROBE=0), 1 NA (`pages_body`, the payload read as
+`000` while production was still warming — the same claim reads 200 by hand at 22:12).** The three gates that §10
+blocked and §11 unblocked ran, and they are the reason for this section:
+
+| gate | what it read |
+|---|---|
+| `thrash` | `6 requests, 6 answered; book rows mean 19461ms (n=6), base rows mean 0ms (n=0); slowest 19471ms (thrash-book_b-1)` |
+| `mixed` | `6 requests, 6 answered; book rows mean 284ms (n=3), base rows mean 262ms (n=3); slowest 304ms (mix-base)` |
+| `cold` | `book_a cold hit 1046ms, warm 121ms (delta -925ms), reload 200` |
+| `cold:book_b` | `book_b cold hit after reload: 404 (reload 500, 31ms)` — the arm answered, and not with 200 |
+
+The rows behind the means, which are the actual receipt (they sat one level up from the receipt directory until
+`collect_receipt()` became a rule rather than a list):
+
+```
+.fan.rows    thrash-book_a-0 200 19417   thrash-book_a-2 200 19470   thrash-book_b-5 200 19469
+             thrash-book_a-4 200 19468   thrash-book_b-1 200 19471   thrash-book_b-3 200 19471
+.mix.rows    mix-base 200 229   mix-base 200 254   mix-book_b 200 283
+             mix-book_a 200 284   mix-book_a 200 287   mix-base 200 304
+```
+
+**What the numbers say.**
+
+1. **A batch wider than `--max-loras` loses nothing and costs latency.** Six concurrent rows over two resident
+   slots, all six answered 200 — the scheduler's skip path (`vllm/v1/core/sched/scheduler.py:897,941-950` admits at
+   most `max_loras` DISTINCT adapters per step) never dropped a request; it queued them. Every row landed at
+   19.417–19.471 s, a 54 ms spread, which is the shape of six requests released together at the end of one wait
+   rather than six finishing on their own. So the price of thrash on this box is ~19.4 s of latency per request, not
+   a lost request.
+2. **The mixed batch is where a serving line lives, and the book half is nearly free.** Book rows mean 284 ms, base
+   rows mean 262 ms, on the same six requests fired together: +22 ms, +8%, on rows that were themselves 260–300 ms.
+   The thrash figure is not the serving figure — it is what happens when the batch is deliberately wider than the
+   ceiling.
+3. **The cold hit is real and the warm hit skips it: 1046 ms cold against 121 ms warm, delta −925 ms.** §11's arm
+   quoted a reload of 17441 ms for book_b; here book_a's reload answered in well under a second. The reload cost is
+   measured, not asserted, but it moves with the host (see 4).
+
+**4. The host bound, reproduced a second time — on the reload path.** `VllmWorker-1 died unexpectedly (exit code:
+-9)` at 22:07:42 (boot log line 1531), during book_b's reload; `POST /v1/load_lora_adapter` answered 500 at
+22:07:51 with `RuntimeError: Executor failed.` over `EngineDeadError` / `RuntimeError: cancelled`, and the cold hit
+that followed read 404 because the adapter was no longer anywhere. The witness (143 samples, `awk -F'meminfoShmem='`)
+peaks at **76G with `avail=0G free=0G swap=7G`**, eleven samples at 75G, eight at `avail=0G` — the same worker, the
+same signal (−9) and the same ceiling as `q4lora4t4`'s 20:30:18, both times on the *second* book's reload. So the
+binding constraint is not the boot: `q4lora4t3` booted and ran 22 gates at the same knobs. It is the reload, and the
+levers are still `r9700_vllm/quant/convertcache.py`, `/dev/shm` (6.70 GiB cap), `serve/native.sh:79 CGSIZES`, or
+narrower books.
+
+**The two tool defects this window cost, both fixed (commits `36c8819`, `d94c045`).**
+
+1. **The fan waited on the arm, not on its rows.** A bare `wait` at the end of the thrash batch waits for *every*
+   child, and this window's other long-lived child is the arm it launched (`env "${BOOT_ENV[@]}" setsid bash
+   serve/native.sh &`). Window `q4lora4t5` wrote `.fan.rows` at 21:04 and sat in `do_wait` until it was killed at
+   21:45 — production down the whole time, `/proc/<pid>/wchan` reading `do_wait`, the mixed batch never fired. Now
+   `FAN_PIDS` collects `$!` per row and `wait $FAN_PIDS` waits on those, and `fire_one` passes
+   `--max-time "${MAXTIME:-120}"` because a row with no deadline holds that same wait.
+2. **The receipt kept the reason and not the measurement.** Collection was a hand list of eight gate names plus a
+   glob for `.err`; `q4lora4t6`'s directory held those eight bodies, six *empty* `.err` files, and none of the cold
+   pair, the rows or the per-book bodies. `collect_receipt()` now moves every `"$OUT."*` file, and index.json carries
+   `receipt_files` so "a gate PASSed and its body is missing" is countable. Beside it: an empty half of a fan no
+   longer averages to `0ms (n=0)` — it names the pattern that matched nothing.
+
+**Still missing.** `idle_cost`'s pair (`LORA_FLAG=0` on the same shape, never measured); `PROBE=1`; a reload that
+survives the host ceiling, which is the precondition for `cold:book_b` and every number after it; and the quality
+comparison, still 16 tokens of `reasoning` with `finish_reason=length` on both books. The real adapter (item 45)
+still arrives over `POST /api/lora/upload`.
