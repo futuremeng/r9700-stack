@@ -15,6 +15,7 @@
 #          PROBE=1                                            # bench/probe32.sh too: the IDLE COST of --enable-lora
 #          LORAS=2 LORARANK=64 LORACPU=4 LORASHARD=0 READY_SECS=900
 #          THRASH_N=6 MIX_N=6                                # how many concurrent rows the thrash and mixed batches fire
+#          MAXTIME=120                                       # seconds one fan-out request may take (--max-time)
 #                                                               (both need more than one book; one book SKIPs them)
 #
 # SEVERAL ADAPTERS, ONE LAUNCH. LORA_MODULES is a comma-separated name=path list, and serve/native.sh turns it into
@@ -559,7 +560,9 @@ fan_verdict() {                            # $1=rows-file $2=book-label-patterns
 fire_one() {                               # $1=label $2=base-url $3=code-cmd $4=rows-file $5=out-prefix $6=json-body
   local lab=$1 url=$2 pre=$3 f=$4 op=$5 body=$6 t0 t1 code
   t0=$(date +%s%3N)
-  code=$("$pre" "$url/v1/chat/completions" "$op.out.$lab" -X POST -H 'Content-Type: application/json' -d "$body")
+  # --max-time: a row with no deadline can hold the wait() in the fan block as long as a slow one does, and the
+  # gate reads the wait. ${MAXTIME:-120} seconds, named in the header's knobs.
+  code=$("$pre" "$url/v1/chat/completions" "$op.out.$lab" --max-time "${MAXTIME:-120}" -X POST -H 'Content-Type: application/json' -d "$body")
   t1=$(date +%s%3N)
   printf '%s\t%s\t%s\n' "$lab" "$code" "$((t1 - t0))" >> "$f"
 }
@@ -668,19 +671,27 @@ else
     # wider than the ceiling, fired at once, and the question is whether anything was lost rather than how fast it was.
     # MARK:fan-begin
     if [ "${#LM_NAMES[@]}" -gt 1 ]; then
+      # FAN_PIDS, not a bare `wait`. This window has one long-lived child of its own -- the arm it launched
+      # (`env "${BOOT_ENV[@]}" setsid bash serve/native.sh &`, kept for the death check) -- and a bare wait() waits
+      # for ALL children. Measured 2026-12-12, window q4lora4t5: every thrash curl had finished, .fan.rows held its
+      # rows at 21:04, and the window sat in do_wait until it was killed at 21:45 with production down and the mixed
+      # batch never fired. So the fan's own pids are collected, and --max-time bounds each row besides.
+      FAN_PIDS=""
       FAN=$OUT.fan; : > "$FAN.rows"
       k=0
       while [ "$k" -lt "${THRASH_N:-6}" ]; do
         nm=${LM_NAMES[$((k % ${#LM_NAMES[@]}))]}
         fire_one "thrash-$nm-$k" "$BASE" code_of "$FAN.rows" "$OUT.thrash" \
           "{\"model\": \"$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}" &
+        FAN_PIDS="$FAN_PIDS $!"
         k=$((k + 1))
       done
-      wait
+      wait $FAN_PIDS
       IFS=$'\t' read -r st det <<< "$(fan_verdict "$FAN.rows" "$(printf '%s ' "${LM_NAMES[@]}")" "$SERVED_NAME")"
       gate thrash "$st" "$det -- ${THRASH_N:-6} concurrent rows over ${LORAS:-2} resident slots, one row per request"
 
       # MIXED, THE SHAPE A SERVING LINE ACTUALLY HAS: half the batch on books, half on the base, at the same moment.
+      FAN_PIDS=""                                                  # reset: the second batch waits on its own pids
       FAN=$OUT.mix; : > "$FAN.rows"
       k=0
       while [ "$k" -lt "${MIX_N:-6}" ]; do
@@ -688,13 +699,15 @@ else
           nm=${LM_NAMES[$(( (k / 2) % ${#LM_NAMES[@]} ))]}
           fire_one "mix-$nm" "$BASE" code_of "$FAN.rows" "$OUT.mix" \
             "{\"model\": \"$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}" &
+          FAN_PIDS="$FAN_PIDS $!"
         else
           fire_one "mix-base" "$BASE" code_of "$FAN.rows" "$OUT.mix" \
             "{\"model\": \"$SERVED_NAME\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}" &
+          FAN_PIDS="$FAN_PIDS $!"
         fi
         k=$((k + 1))
       done
-      wait
+      wait $FAN_PIDS
       IFS=$'\t' read -r st det <<< "$(fan_verdict "$FAN.rows" "$(printf '%s ' "${LM_NAMES[@]}")" "mix-base")"
       gate mixed "$st" "$det -- ${MIX_N:-6} rows, half on books and half on the base, fired together"
     else

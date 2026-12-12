@@ -689,6 +689,43 @@ class TheFan(unittest.TestCase):
         self.assertEqual(2, len(books), "half on books, half on the base: %r" % mrows)
         self.assertIn("3 concurrent rows", "\n".join(r.stdout.splitlines()), r.stdout[-300:])
 
+    def test_the_fan_waits_for_its_rows_and_not_for_the_arm(self):
+        """The window's one long-lived child is the ARM it launched. A bare wait() waits for that too -- measured
+        window q4lora4t5, 2026-12-12: every thrash curl had finished and .fan.rows held its rows at 21:04, and the
+        shell sat in do_wait until it was killed at 21:45 with production down and the mixed batch never fired. So a
+        sleeping child stands in for the arm and the block has to finish while it is still asleep."""
+        blk = SH.split("    # MARK:fan-begin", 1)[1].split("    # MARK:fan-end", 1)[0]
+        out = self.tmp / "fanarm"
+        script = ("set -u\nPY=" + repr(sys.executable) + "\n" + self.fns + "\n"
+                  + "LM_NAMES=(book_a book_b)\nSERVED_NAME=Qwen4-35B-A3B\nPROMPT=hi\n"
+                  + "BASE=http://127.0.0.1:9\nOUT=" + repr(str(out)) + "\nTHRASH_N=3\nMIX_N=4\nLORAS=2\n"
+                  + "code_of() { sleep 0.01; echo 200; }\n"
+                  + "gate() { printf 'GATE\t%s\t%s\n' \"$1\" \"$3\"; }\n"
+                  + "sleep 40 >/dev/null 2>&1 & ARM=$!\n" + blk
+                  + "\nps -p \"$ARM\" -o pid= >/dev/null 2>&1 || echo ARM-DIED\n")
+        t0 = time.time()
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=120)
+        el = time.time() - t0
+        self.assertEqual(0, r.returncode, "the block died: %s" % r.stderr[-400:])
+        self.assertNotIn("ARM-DIED", r.stdout, "the wait took the arm down with it")
+        self.assertLess(el, 30, "the block waited on the sleeper (%.0fs) -- the fan is waiting on every child" % el)
+        self.assertEqual(4, len((self.tmp / "fanarm.mix.rows").read_text().splitlines()), "the mixed batch fired")
+
+    def test_every_fan_row_carries_a_deadline(self):
+        """A row with no --max-time holds the same wait() as a slow one, and the gate reads the wait. The BODY is
+        read with the comments stripped: the word --max-time is written in fire_one's comment too, so a test that
+        greps the raw body is satisfied by a comment alone (mutation H2, 2026-12-12, came back OK!)."""
+        fn = re.search(r"(?ms)^fire_one\(\)(.*?)^\}", SH).group(1)
+        code = "\n".join(l for l in fn.splitlines() if not l.lstrip().startswith("#"))
+        self.assertIn('"$op.out.$lab" --max-time "${MAXTIME:-120}"', code,
+                      "fire_one passes no deadline to curl (comments do not count)")
+        self.assertIn("MAXTIME:-", code, "the deadline is a knob, not a literal")
+        blk = SH.split("    # MARK:fan-begin", 1)[1].split("    # MARK:fan-end", 1)[0]
+        self.assertEqual(0, len(re.findall(r"(?m)^\s*wait\s*$", blk)),
+                         "a bare wait(): it waits for the arm, not for the rows")
+        self.assertEqual(2, len(re.findall(r"wait \$FAN_PIDS", blk)), "both fan-outs wait on their own pids")
+        self.assertEqual(2, len(re.findall(r'(?m)^\s*FAN_PIDS=""', blk)), "the second batch resets the list")
+
     def test_the_gate_list_carries_the_three_new_questions(self):
         lst = re.search(r'(?m)^GATE_LIST="([^"]+)"$', SH)
         names = lst.group(1).split()
