@@ -446,6 +446,63 @@ code_of() {
     *) curl -s -o "$2" -w '%{http_code}' "${@:3}" "$1" 2>"$2.err" || echo 000 ;;
   esac
 }
+
+# MARK:verdicts-begin
+# The two verdicts that need a body read, as functions, so tests/test_lora_window.py can CALL them rather than grep
+# for the words they print. Measured 2026-12-12, window q4lora4t2:
+#
+#   load     FAIL book_a <- .../q4m32_shim: 400 {"error":{"message":"The lora adapter 'book_a' has already been
+#            loaded. If you want to load the adapter in place, set 'load_inplace' to True."}}
+#   answer   FAIL model=book_a, 200, said: none
+#
+# Both were true and both were the wrong question. The first: the book was BOOT-mounted by --lora-modules, so the
+# POST's second copy arrives at a resident adapter and the engine says so in plain words -- residency, which is what
+# the gate claims, answered. The second: the request DID reach the model (200, chatcmpl-884559bf4494be4d, model
+# "book_a") and the model had spent its 16 tokens on the reasoning channel -- content null, finish_reason "length",
+# reasoning 168 chars -- and the gate read `content` alone and called it "none". Say which channel spoke, and why.
+#
+lora_load_verdict() {                      # $1=code $2=body-file $3=stderr-file $4=name $5=path $6=seconds
+  local code=${1:-} bf=${2:-} ef=${3:-} nm=${4:-} pa=${5:-} secs=${6:-?} body
+  body=$(head -c 140 "$bf" 2>/dev/null | tr '\n\t' '  ')
+  if [ "$code" = 200 ]; then
+    printf 'PASS\t%s <- %s in %s s, plain text: %s\n' "$nm" "$pa" "$secs" "$body"
+  elif [ "$code" = 400 ] && grep -qi 'already been loaded' "$bf" 2>/dev/null; then
+    printf 'PASS\t%s was already resident when the POST arrived, in the engine\047s own words: %s -- this gate\047s claim is residency, and $LORA_MODULES mounted it at boot\n' "$nm" "$body"
+  else
+    local err
+    err=$(head -c 160 "$ef" 2>/dev/null | tr '\n\t' '  ')
+    printf 'FAIL\t%s <- %s: %s %s -- %s\n' "$nm" "$pa" "$code" "$body" "${err:-(no stderr)}"
+  fi
+}
+
+answer_verdict() {                         # $1=code $2=body-file $3=name
+  local code=${1:-} bf=${2:-} nm=${3:-} chan why said
+  # channel FIRST and the quote LAST: IFS=<tab> read strips a LEADING tab as whitespace, so a quote in the first
+  # column would be swallowed exactly when it is empty -- and empty is the case worth reporting. Measured 2026-12-12
+  # against a missing body: "said: nothing -- " instead of "said: none -- no answer to read: ...".
+  IFS=$'\t' read -r chan why said <<< "$("$PY" -c '
+import json, sys
+p, nm = sys.argv[1], sys.argv[2]
+try:
+    ch = json.load(open(p))["choices"][0]
+    m = ch.get("message") or {}
+    c = (m.get("content") or "").strip()
+    r = (m.get("reasoning") or "").strip()
+    quote = (c or r)[:70].replace("\n", " ").replace("\t", " ")
+    chan = "content" if c else ("reasoning" if r else "neither")
+    why = "content=%s, reasoning=%d chars, finish_reason=%s" % (
+        "%d chars" % len(c) if c else "null", len(r), ch.get("finish_reason"))
+except Exception as e:
+    quote, chan, why = "", "nothing", "no answer to read: %s" % e
+print(chan + "\t" + why + "\t" + quote)
+' "$bf" "$nm" 2>/dev/null)"
+  if [ "$code" = 200 ] && [ -n "$said" ]; then
+    printf 'PASS\tmodel=%s, 200, said on %s: %s -- %s\n' "$nm" "$chan" "$said" "$why"
+  else
+    printf 'FAIL\tmodel=%s, %s, said: %s -- %s\n' "$nm" "$code" "${said:-none}" "$why"
+  fi
+}
+# MARK:verdicts-end
 # arm_holders <gpu-list> -> "pid process gpuN vram_bytes" per line, from 'rocm-smi --showpids'; empty when nothing
 # holds a card, and the literal __no_tool__ when the box has no rocm-smi to ask. Measured column order (this box,
 # production up, 2026-12-12): PID, PROCESS NAME, GPU(s), VRAM USED, SDMA USED, CU OCCUPANCY, tab-separated, so a row
@@ -460,7 +517,11 @@ arm_holders() {
       for (j = 1; j <= n; j++) if (index(want, "," g[j] ",") > 0) { print $1, $2, "gpu" g[j], $4; break }
     }'
 }
-GATE_LIST="health models recipe load answer scoped unload check adapters idle_cost"
+# The order is the story the receipt tells: the engine is alive, it names the books, the launch wrote them down,
+# the books are RESIDENT (asked before anything unloads them), then each book is POSTed, answered, scoped and
+# unloaded. Measured 2026-12-12, window q4lora4t2: `adapters` sat after `unload` and reported "0 of 2 resident",
+# which was true of the moment it was asked and false of the claim a reader takes from it.
+GATE_LIST="health models recipe adapters load answer scoped unload check idle_cost"
 
 if [ "$DRY" = 1 ]; then
   for g in $GATE_LIST; do gate "$g" SKIP "DRY: '$g' runs against the boot printed above"; done
@@ -503,6 +564,18 @@ else
     gate unload SKIP "contrast arm: nothing was loaded"
     gate adapters SKIP "contrast arm: no adapters were mounted, so none can be resident"
   else
+    # Resident, asked of the engine, BEFORE the unloads below: the names the boot line mounted are what the serve
+    # carries at this moment. Two different claims -- "the POST answered" and "a request naming this book now works"
+    # -- and the second one is only true while nothing has unloaded it.
+    res_ok=0; res_list=""
+    for nm in "${LM_NAMES[@]}"; do
+      "$PY" bench/served_model.py --url "$BASE" --want "$nm" >/dev/null 2>&1 && res_list="$res_list $nm" || res_list="$res_list !($nm)"
+    done
+    for nm in "${LM_NAMES[@]}"; do printf '%s' "$res_list" | grep -q " $nm" && res_ok=$((res_ok + 1)); done
+    [ "$res_ok" = "${#LM_NAMES[@]}" ] \
+      && gate adapters PASS "${#LM_NAMES[@]} of ${#LM_NAMES[@]} named on $BASE/v1/models:$res_list" \
+      || gate adapters FAIL "${res_ok} of ${#LM_NAMES[@]} resident:$res_list (see bench/served_model.py --want)"
+
     # One adapter per row, one implementation for all of them: the first keeps the bare gate names, the rest are
     # suffixed, so a receipt with three books reads as three books rather than as one book three times.
     for i in "${!LM_NAMES[@]}"; do
@@ -512,21 +585,13 @@ else
       code=$(code_of "$BASE/v1/load_lora_adapter" "$OUT.load$tag" -X POST -H 'Content-Type: application/json' \
              -d "{\"lora_name\": \"$nm\", \"lora_path\": \"$pa\"}")
       t1=$(date +%s)
-      body=$(head -c 120 "$OUT.load$tag" 2>/dev/null)
-      if [ "$code" = 200 ]; then
-        gate "load$tag" PASS "$nm <- $pa in $((t1 - t0)) s, plain text: $body"
-      else
-        gate "load$tag" FAIL "$nm <- $pa: $code $body -- $(head -c 160 "$OUT.load$tag.err" 2>/dev/null || echo '(no stderr)')"
-      fi
+      IFS=$'\t' read -r st det <<< "$(lora_load_verdict "$code" "$OUT.load$tag" "$OUT.load$tag.err" "$nm" "$pa" "$((t1 - t0))")"
+      gate "load$tag" "$st" "$det"
 
       code=$(code_of "$BASE/v1/chat/completions" "$OUT.answer$tag" -X POST -H 'Content-Type: application/json' \
              -d "{\"model\": \"$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 16}")
-      txt=$("$PY" -c "
-import json
-try: print((json.load(open('$OUT.answer$tag'))['choices'][0]['message']['content'] or '')[:60].replace('\n',' '))
-except Exception as e: print('(<no answer: %s>)' % e)" 2>/dev/null)
-      [ "$code" = 200 ] && [ -n "$txt" ] && gate "answer$tag" PASS "model=$nm, 200, said: $txt" \
-        || gate "answer$tag" FAIL "model=$nm, $code, said: ${txt:-none}"
+      IFS=$'\t' read -r st det <<< "$(answer_verdict "$code" "$OUT.answer$tag" "$nm")"
+      gate "answer$tag" "$st" "$det"
 
       code=$(code_of "$BASE/v1/chat/completions" "$OUT.scoped$tag" -X POST -H 'Content-Type: application/json' \
              -d "{\"model\": \"$SERVED_NAME:$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}")
@@ -535,20 +600,9 @@ except Exception as e: print('(<no answer: %s>)' % e)" 2>/dev/null)
 
       code=$(code_of "$BASE/v1/unload_lora_adapter" "$OUT.unload$tag" -X POST -H 'Content-Type: application/json' \
              -d "{\"lora_name\": \"$nm\"}")
-      [ "$code" = 200 ] && gate "unload$tag" PASS "$nm: 200 $(head -c 80 "$OUT.unload$tag" 2>/dev/null)" \
+      [ "$code" = 200 ] && gate "unload$tag" PASS "$nm: 200 $(head -c 80 "$OUT.unload$tag" 2>/dev/null | tr '\n' ' ')" \
         || gate "unload$tag" FAIL "$nm: $code"
     done
-    # Resident, asked of the engine: the names above are what was LOADed, this is what the serve carries. Two
-    # different claims -- "the POST answered" and "a request naming this book now works" -- and only the second is
-    # the one a reader of the receipt cares about.
-    res_ok=0; res_list=""
-    for nm in "${LM_NAMES[@]}"; do
-      "$PY" bench/served_model.py --url "$BASE" --want "$nm" >/dev/null 2>&1 && res_list="$res_list $nm" || res_list="$res_list !($nm)"
-    done
-    for nm in "${LM_NAMES[@]}"; do printf '%s' "$res_list" | grep -q " $nm" && res_ok=$((res_ok + 1)); done
-    [ "$res_ok" = "${#LM_NAMES[@]}" ] \
-      && gate adapters PASS "${#LM_NAMES[@]} of ${#LM_NAMES[@]} named on $BASE/v1/models:$res_list" \
-      || gate adapters FAIL "${res_ok} of ${#LM_NAMES[@]} resident:$res_list (see bench/served_model.py --want)"
   fi
 
   # The arm's own door, if it has one. tools/recipe-check.py asks <url>/api/status, which is the Monitor's endpoint:
@@ -566,10 +620,13 @@ except Exception as e: print('(<no answer: %s>)' % e)" 2>/dev/null)
   # MARK:check-begin
   own_keys=" --enable-lora --fully-sharded-loras --lora-modules --max-cpu-loras --max-lora-rank --max-loras \
             --max-model-len max_model_len enable_lora fully_sharded boot_modules port gpus tp maxlen served_name \
-            model served-model-name exposure "     # a trailing space too: the match is *" $k ", not *" $k"
-  # (tests/test_lora_window.py TheCheckGate runs this block against recipe-check's real output)
+            model served-model-name exposure env "     # a trailing space too: the match is *" $k ", not *" $k"
+  # A deviation is a line recipe-check prints WITH the marker ", the live " (tools/recipe-check.py:522,529,536), and
+  # the key's SHAPE is not the test: the exposure note underneath is "  WARN: 0.0.0.0:8080 is on a LAN address ...".
+  # Measured 2026-12-12, window q4lora4t2: the shape-based read took WARN for a knob nobody set, and the gate FAILed
+  # on a sentence about the door. Filters on the marker, then on the knobs.
   if [ "$code" != 200 ]; then
-    gate check NA "$code from $BASE/api/status -- this arm has no pages behind it (WEBUI=$ARM_WEBUI), so there is no recipe file for recipe-check to compare"
+    gate check NA "$code from $BASE/api/status -- this arm has no pages behind it (WEBUI=$ARM_WEBUI), so there is no recipe for it to deviate from"
   elif [ "$rcc" = 0 ]; then
     gate check PASS "tools/recipe-check.py rc=0 on the arm's own /api/status (WEBUI=$ARM_WEBUI)"
   else
@@ -577,7 +634,7 @@ except Exception as e: print('(<no answer: %s>)' % e)" 2>/dev/null)
     while read -r line; do
       k=${line#"  "}; k=${k%%:*}; nown=$((nown + 1))
       case "$own_keys" in *" $k "*) : ;; *) foreign=$((foreign + 1)); fkeys="$fkeys $k";; esac
-    done < <(grep -E '^  [A-Za-z0-9_.-]+: ' "$OUT.rc" 2>/dev/null)
+    done < <(grep -E '^  [A-Za-z0-9_.:-]+: .*the live ' "$OUT.rc" 2>/dev/null)
     if [ "$foreign" = 0 ] && [ "$nown" -gt 0 ]; then
       gate check PASS "rc=$rcc: $nown deviation(s), every one a knob this window set (or a fact about the production it stopped) -- the arm is not production's recipe, which is the point ($OUT.rc)"
     else

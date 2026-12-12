@@ -31,6 +31,13 @@ SH = (ROOT / "bench" / "lora_window.sh").read_text()
 NATIVE = (ROOT / "serve" / "native.sh").read_text()
 
 
+def lora_load_verdict_fn():
+    """The lora_load_verdict() function as it stands, for tests that assert on its words."""
+    m = re.search(r"(?ms)^lora_load_verdict\(\)(.*?)^\}$", SH)
+    assert m, "no lora_load_verdict() to read"
+    return m.group(0)
+
+
 def knobs_in_launcher(name):
     """Every name serve/native.sh assigns or reads, so a knob the window sets can be checked against it.
 
@@ -369,7 +376,24 @@ class TheGates(unittest.TestCase):
 
     def test_the_load_gate_expects_plain_text_and_says_the_seconds(self):
         self.assertIn("/v1/load_lora_adapter", SH)
-        self.assertIn("$((t1 - t0)) s", SH)
+        self.assertIn('lora_load_verdict "$code" "$OUT.load$tag" "$OUT.load$tag.err" "$nm" "$pa" "$((t1 - t0))"', SH,
+                      "the call hands the verdict function the code, the body, the stderr, the book, the path and the seconds")
+        self.assertIn("in %s s", lora_load_verdict_fn(), "and the verdict says how long the POST took")
+
+    def test_residency_is_asked_before_anything_unloads_it(self):
+        """Measured 2026-12-12, window q4lora4t2: `adapters` ran after the per-book unloads and reported
+        "0 of 2 resident", which was true of that moment and false of the claim -- the same receipt said
+        "models PASS 200, ids: Qwen4-35B-A3B,book_a,book_b" nine rows above. The gate list is the order of the story,
+        so the list and the body have to agree."""
+        lst = re.search(r'(?m)^GATE_LIST="([^"]+)"$', SH)
+        assert lst, "no GATE_LIST line"
+        names = lst.group(1).split()
+        self.assertIn("adapters", names, names)
+        self.assertLess(names.index("adapters"), names.index("load"), names)
+        self.assertLess(names.index("adapters"), names.index("unload"), names)
+        body = SH.split('elif [ "$T_UP" = 0 ]; then', 1)[1]
+        res_at, unload_at = body.index('gate adapters'), body.index('v1/unload_lora_adapter')
+        self.assertLess(res_at, unload_at, "the residency block must sit above the unloads in the body, not only in the list")
 
     def test_the_recipe_is_read_off_the_launch_not_off_the_plan(self):
         self.assertIn("r9700-web-meta", SH)
@@ -408,6 +432,91 @@ class TheGates(unittest.TestCase):
                            cwd=ROOT, env=env, timeout=600)
         self.assertEqual(r.returncode, 2, (r.stdout + r.stderr)[-400:])
         self.assertIn("STOP_ACK=1 bash bench/lora_window.sh", r.stdout)
+
+
+class TheVerdicts(unittest.TestCase):
+    """The two per-book verdicts, CALLED, against the bodies window q4lora4t2 really wrote (17:05, receipts
+    bench/results/lora-window-q4lora4t2-20261212-170512). Both gates were green-ish and both were asking the wrong
+    question, so the verdicts live in functions the tests can call rather than in strings the tests grep."""
+
+    @classmethod
+    def setUpClass(cls):
+        m = re.search(r"(?ms)^\s*# MARK:verdicts-begin\n(.*?)^# MARK:verdicts-end", SH)
+        assert m, "no verdicts block to read -- the marker moved"
+        cls.fns = m.group(1)
+        cls.tmp = Path(tempfile.mkdtemp(prefix="r9k-verdicts-"))
+
+    def run_one(self, fn, *args):
+        # Concatenated, not %-formatted: the tail is full of %s for printf and $'\t' for IFS, and one format string
+        # holding both is how the first version of this tried to take five substitutions with one argument.
+        tail = ('\nIFS=$\'\\t\' read -r a b c d <<< "$(' + fn + ' "$@")"\n'
+                'printf "%s\\t%s\\t%s\\t%s\\n" "$a" "$b" "$c" "$d"\n')
+        script = "set -u\nPY=" + repr(sys.executable) + "\n" + self.fns + tail
+        r = subprocess.run(["bash", "-c", script, "_"] + [str(a) for a in args],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(0, r.returncode, "the function died: %s" % r.stderr[-400:])
+        return r.stdout.rstrip("\n").split("\t")
+
+    def body(self, name, text):
+        p = self.tmp / name
+        p.write_text(text)
+        return str(p)
+
+    def test_an_already_resident_book_passes_in_the_engine_s_own_words(self):
+        """The boot line mounted book_a, so the POST's second copy arrives at a resident adapter and vLLM answers
+        400 "The lora adapter 'book_a' has already been loaded." -- residency, which is the gate's claim, answered.
+        Read as a failure, the receipt said the mount had failed while bench/results/.../models listed both books."""
+        real = ('{"error":{"message":"The lora adapter \'book_a\' has already been loaded. If you want to load the '
+                'adapter in place, set \'load_inplace\' to True.","type":"InvalidUserInput"}}')
+        st, det = self.run_one("lora_load_verdict", "400", self.body("load", real),
+                               self.body("load.err", ""), "book_a", "/p/a", "12")[:2]
+        self.assertEqual("PASS", st, det)
+        self.assertIn("already resident", det, det)
+        self.assertIn("load_inplace", det, "the engine's words travel with the verdict")
+
+    def test_a_load_that_really_fails_still_fails(self):
+        st, det = self.run_one("lora_load_verdict", "500", self.body("bad", ""),
+                               self.body("bad.err", "Traceback: no such adapter module"), "book_a", "/p/a", "3")[:2]
+        self.assertEqual("FAIL", st, det)
+        self.assertIn("no such adapter module", det, det)
+
+    def test_a_missing_stderr_is_named_rather_than_blanked(self):
+        st, det = self.run_one("lora_load_verdict", "500", self.body("bad2", "oops"),
+                               str(self.tmp / "nowhere.err"), "book_a", "/p/a", "3")[:2]
+        self.assertEqual("FAIL", st, det)
+        self.assertIn("(no stderr)", det, det)
+
+    def test_an_answer_in_the_reasoning_channel_is_read(self):
+        """Measured, the same window: 200 with content null, finish_reason "length", and the model's first 65 chars
+        in `reasoning` -- the gate read `content` alone and printed "said: none" for a request that reached the
+        model. Which channel spoke, and why the other was empty, is the receipt."""
+        body = self.body("answer", json.dumps({"choices": [{"message": {"content": None,
+                                                                        "reasoning": "The user is asking"
+                                                                        " about Qwen Bloop"},
+                                                           "finish_reason": "length"}]}))
+        st, det = self.run_one("answer_verdict", "200", body, "book_a")[:2]
+        self.assertEqual("PASS", st, det)
+        self.assertIn("said on reasoning", det, det)
+        self.assertIn("content=null", det, det)
+        self.assertIn("finish_reason=length", det, det)
+
+    def test_an_answer_with_content_says_so(self):
+        body = self.body("answer2", json.dumps({"choices": [{"message": {"content": "Qwen Bloop is a series.",
+                                                                         "reasoning": ""},
+                                                            "finish_reason": "stop"}]}))
+        st, det = self.run_one("answer_verdict", "200", body, "book_a")[:2]
+        self.assertEqual("PASS", st, det)
+        self.assertIn("said on content", det, det)
+        self.assertIn("Qwen Bloop", det, det)
+
+    def test_a_body_that_never_arrived_says_none_and_why(self):
+        """A 000 with no file is the shape code_of's defect used to hide behind. The quote column is LAST in the
+        tab-separated line because `IFS=<tab> read` strips a leading tab as whitespace -- measured against a missing
+        body it printed "said: nothing -- " instead of "said: none -- no answer to read"."""
+        st, det = self.run_one("answer_verdict", "000", str(self.tmp / "nowhere"), "book_a")[:2]
+        self.assertEqual("FAIL", st, det)
+        self.assertIn("said: none", det, det)
+        self.assertIn("no answer to read", det, det)
 
 
 class TheBooks(unittest.TestCase):
@@ -760,6 +869,7 @@ class TheCheckGate(unittest.TestCase):
   max_model_len: this tree says '262144', the live process says '32768'
   enable_lora: this tree says False, the live process says True
   exposure: 0.0.0.0:8080 WARN -- NOT the front door
+  WARN: 0.0.0.0:8080 is on a LAN address and is NOT the front door -- a client that reaches it directly walks past
   the engine on :8180 no answer
 """
 
@@ -793,7 +903,8 @@ code_of() { printf '%s' "$code"; }
     def test_an_arm_that_differs_only_on_its_own_knobs_passes(self):
         rows = self.rows(self.ARM_RC)
         self.assertIn(("check", "PASS"), rows, rows)
-        self.assertIn("10 deviation", rows[("check", "PASS")], rows)
+        self.assertIn("9 deviation", rows[("check", "PASS")], rows)
+        self.assertNotIn(" WARN", rows[("check", "PASS")].split(":", 1)[0], rows)
         self.assertIn(str(self.tmp) + ".rc", rows[("check", "PASS")],
                       "the PASS points at the file the deviations were read from")
 
@@ -820,6 +931,27 @@ code_of() { printf '%s' "$code"; }
         rows = self.rows(self.ARM_RC, rcc="0")
         self.assertIn(("check", "PASS"), rows, rows)
         self.assertIn("rc=0", rows[("check", "PASS")], rows)
+
+    def test_a_note_that_is_not_a_deviation_is_not_a_deviation(self):
+        """Measured 2026-12-12, window q4lora4t2: the deviation list was read by KEY SHAPE (`^  word: `), and the
+        exposure note underneath the deviations is spelled "  WARN: 0.0.0.0:8080 is on a LAN address ...", so WARN
+        was counted as a knob nobody set and the gate FAILed the arm on a sentence about the door:
+
+            check  FAIL rc=1: 1 deviation(s) that are NOT this window's knobs: WARN (10 read, .../rc)
+
+        What makes a line a deviation is the marker recipe-check prints on every one of them (", the live ",
+        tools/recipe-check.py:522,529,536). The fixture's WARN line carries no such marker, so nine deviations are
+        counted and the note is not one of them."""
+        rows = self.rows(self.ARM_RC)
+        self.assertIn("9 deviation", rows[("check", "PASS")], rows)
+        self.assertNotIn("WARN", rows[("check", "PASS")].split("(", 1)[0], rows)
+
+    def test_an_env_deviation_is_a_knob_this_window_could_have_set(self):
+        """recipe-check prints environment deviations as "  env:R9K_FLEET: this tree says ...", so the key half of
+        the line is "env" and the knob half is behind a second colon. Measured the same way as the WARN case: a key
+        the gate does not know is a foreign deviation, and "env" is a family this window does set."""
+        rows = self.rows(self.ARM_RC + "  env:R9K_FLEET: this tree says None, the live serve says engine=/v1\n")
+        self.assertIn("10 deviation", rows[("check", "PASS")], rows)
 
 
 if __name__ == "__main__":
