@@ -396,7 +396,21 @@ fi
 # turned "curl never got there" into "000", and four gates read 000 with an engine answering 200 beside them:
 # measured 2026-12-12, the same code_of() against production's own :8180 by hand returned 000 too, so the shape was
 # the function, not the arm. curl's stderr now lands in "$2.err" and the file is kept beside the body.
-code_of() { curl -s -o "$2" -w '%{http_code}' "${@:3}" "$1" 2>"$2.err" || echo 000; }
+#
+# The ORDER is the contract, and five call sites broke it with a leading `-X POST`. curl then read `-o POST`, took
+# the out-file as a SECOND url, met the trailing `-X` with "curl: option -X: requires parameter", wrote nothing, and
+# `|| echo 000` presented that as a plausible-looking code. Measured 2026-12-12, window q4lora4s: load, answer, scoped
+# and unload all read "000 (no stderr)" while health and models read 200 on the same base, no .err travelled into the
+# receipt, and the reason landed in ./POST.err in the repo root. A mis-ordered call is now NAMED, not swallowed.
+code_of() {
+  case "${2:-}" in
+    http://*|https://*)
+      # BOTH lines to stderr: a gate reads its code off stdout, so a guard that printed its complaint to stdout handed
+      # the prose back as the code -- which is the very mistake the guard exists to catch.
+      echo "code_of: the second argument ('$2') is a URL, not an out-file -- the url and the out-file come first, curl's own options after them (measured: a leading '-X POST' made four gates read 000)" >&2 ;;
+    *) curl -s -o "$2" -w '%{http_code}' "${@:3}" "$1" 2>"$2.err" || echo 000 ;;
+  esac
+}
 # arm_holders <gpu-list> -> "pid process gpuN vram_bytes" per line, from 'rocm-smi --showpids'; empty when nothing
 # holds a card, and the literal __no_tool__ when the box has no rocm-smi to ask. Measured column order (this box,
 # production up, 2026-12-12): PID, PROCESS NAME, GPU(s), VRAM USED, SDMA USED, CU OCCUPANCY, tab-separated, so a row
@@ -457,7 +471,7 @@ else
       nm=${LM_NAMES[$i]}; pa=${LM_PATHS[$i]}
       tag=""; [ "$i" != 0 ] && tag=":$nm"
       t0=$(date +%s)
-      code=$(code_of -X POST "$BASE/v1/load_lora_adapter" "$OUT.load$tag" -H 'Content-Type: application/json' \
+      code=$(code_of "$BASE/v1/load_lora_adapter" "$OUT.load$tag" -X POST -H 'Content-Type: application/json' \
              -d "{\"lora_name\": \"$nm\", \"lora_path\": \"$pa\"}")
       t1=$(date +%s)
       body=$(head -c 120 "$OUT.load$tag" 2>/dev/null)
@@ -467,7 +481,7 @@ else
         gate "load$tag" FAIL "$nm <- $pa: $code $body -- $(head -c 160 "$OUT.load$tag.err" 2>/dev/null || echo '(no stderr)')"
       fi
 
-      code=$(code_of -X POST "$BASE/v1/chat/completions" "$OUT.answer$tag" -H 'Content-Type: application/json' \
+      code=$(code_of "$BASE/v1/chat/completions" "$OUT.answer$tag" -X POST -H 'Content-Type: application/json' \
              -d "{\"model\": \"$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 16}")
       txt=$("$PY" -c "
 import json
@@ -476,12 +490,12 @@ except Exception as e: print('(<no answer: %s>)' % e)" 2>/dev/null)
       [ "$code" = 200 ] && [ -n "$txt" ] && gate "answer$tag" PASS "model=$nm, 200, said: $txt" \
         || gate "answer$tag" FAIL "model=$nm, $code, said: ${txt:-none}"
 
-      code=$(code_of -X POST "$BASE/v1/chat/completions" "$OUT.scoped$tag" -H 'Content-Type: application/json' \
+      code=$(code_of "$BASE/v1/chat/completions" "$OUT.scoped$tag" -X POST -H 'Content-Type: application/json' \
              -d "{\"model\": \"$SERVED_NAME:$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}")
       [ "$code" = 404 ] && gate "scoped$tag" PASS "base:$nm -> 404, as the eval harness needs" \
         || gate "scoped$tag" FAIL "base:$nm -> $code (it must be 404: an adapter reachable as base:name is not scoped)"
 
-      code=$(code_of -X POST "$BASE/v1/unload_lora_adapter" "$OUT.unload$tag" -H 'Content-Type: application/json' \
+      code=$(code_of "$BASE/v1/unload_lora_adapter" "$OUT.unload$tag" -X POST -H 'Content-Type: application/json' \
              -d "{\"lora_name\": \"$nm\"}")
       [ "$code" = 200 ] && gate "unload$tag" PASS "$nm: 200 $(head -c 80 "$OUT.unload$tag" 2>/dev/null)" \
         || gate "unload$tag" FAIL "$nm: $code"

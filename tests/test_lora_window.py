@@ -466,11 +466,59 @@ class TheBooks(unittest.TestCase):
     def test_a_curl_that_never_arrived_is_not_reported_as_a_code(self):
         """`-s` with `2>/dev/null` turned "no route" into "000", and four gates read 000 with an engine answering 200
         beside them; the same code_of() against production by hand read 000 too, so the shape was the function."""
-        m = re.search(r"(?m)^code_of\(\)(.*)$", SH)
-        self.assertIsNotNone(m, "no code_of() to read")
-        self.assertIn('2>"$2.err"', m.group(1), "the reason travels with the code")
+        body = self.code_of_body()
+        self.assertIn('2>"$2.err"', body, "the reason travels with the code")
         self.assertNotIn("2>/dev/null || echo 000", SH, "the swallow is still here")
         self.assertIn('for f in "$OUT".*.err', SH, "and the .err files are kept beside the bodies")
+        self.assertNotIn("2>/dev/null", body, "the swallow came back inside the function")
+
+    def test_a_url_in_the_out_file_slot_is_named_not_swallowed(self):
+        """The order is the contract, and five call sites broke it with a leading `-X POST`: curl read `-o POST`, took
+        the out-file as a second url, met the trailing `-X` with "option -X: requires parameter", wrote nothing, and
+        `|| echo 000` presented that as a code. Measured 2026-12-12, window q4lora4s: load, answer, scoped and unload
+        read "000 -- (no stderr)" while health and models read 200 on the same base, no .err travelled into the
+        receipt, and the reason landed in ./POST.err in the repo root.
+
+        Run, not read: the function is lifted out of the script and called both ways, because the guard is the kind
+        of thing that looks present and is unreachable (an `||` in front of it, a case arm that never matches).
+        """
+        body = self.code_of_body()
+        script = "set -u\n%s\n" % body
+        def call(url, out, extra):
+            """One invocation, built by substitution rather than str.format: the function body is full of braces."""
+            return subprocess.run(["bash", "-c", script + "code_of '%s' '%s' %s\n" % (url, out, extra)],
+                                  capture_output=True, text=True, timeout=60)
+
+        Path("/tmp/r9k-codeof-out").unlink(missing_ok=True)
+        Path("/tmp/r9k-codeof-out.err").unlink(missing_ok=True)
+        right = call("http://127.0.0.1:1/x", "/tmp/r9k-codeof-out", "-X POST")
+        self.assertIn("000", right.stdout, "a well-ordered call still reaches curl (port 1 answers nothing)")
+        self.assertTrue(Path("/tmp/r9k-codeof-out.err").exists(), "and the reason lands beside the out-file")
+        wrong = call("-X", "http://127.0.0.1:1/x", "-X POST")
+        self.assertEqual("", wrong.stdout.strip(), "a shifted url was still reported as a code: %r" % wrong.stdout)
+        self.assertIn("not an out-file", wrong.stderr, wrong.stderr)
+
+    def test_no_call_site_passes_an_option_first(self):
+        """The guard catches it; the call sites should not need it. Every code_of invocation's first two words are the
+        url and the out-file, and the counted shape is `code_of "$BASE/..." "$OUT.…"` -- a list of the SHIFTS is the
+        count, not the first four, and one shape read over the whole file is the only one that survives a sixth."""
+        calls = re.findall(r'code_of ("[^\n]*)', SH)
+        # The floor is five, not nine: five is what the FILE made when the guard was written, and a floor that
+        # outgrows the commit it is read at fails for the wrong reason. What matters is the shape of every one.
+        self.assertGreaterEqual(len(calls), 5, "fewer code_of calls than the five this file's gates make")
+        shifted = [c for c in calls if not c.startswith('"')]
+        self.assertEqual([], shifted, "a call still leads with something that is not the url: %s" % shifted)
+        for c in calls:
+            self.assertRegex(c, r'^"[^"]*" "\$OUT', "a call does not start with <url> <out-file>: %s" % c[:70])
+
+    @staticmethod
+    def code_of_body():
+        """The whole code_of() function, so a test can CALL it. The single-line shape (`^code_of\\(\\)(.*)$`) reads the
+        `{` line alone, which is why the 2>/dev/null swallow could survive next to it; and group(1) alone is a body
+        with no head, which bash reads as a dangling `{` and dies on."""
+        m = re.search(r"(?ms)^code_of\(\)(.*?)^\}$", SH)
+        assert m, "no code_of() function body to read"
+        return m.group(0)
 
     def test_every_book_is_checked_before_the_clock(self):
         """Measured on the two-book DRY, 2026-12-12-110152: the pre-flight read the scalar $ADAPTER, so a window that
