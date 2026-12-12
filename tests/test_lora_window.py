@@ -614,6 +614,19 @@ class TheBooks(unittest.TestCase):
         self.assertIn("LORA_MODULES", head, "the header says which knob the books came from, not merely a path")
         self.assertNotIn("(none:", head, "the header claims no books while the pre-flight checks one")
 
+    def test_a_space_in_the_path_names_the_separator(self):
+        """$LORA_MODULES's separator is a comma. Measured 2026-12-12 16:28 (window q4lora4s2, ten minutes and one
+        spent stop): `LORA_MODULES="book_a=/p/a book_b=/p/b"` is ONE entry whose path is "/p/a book_b=/p/b", so
+        serve/native.sh's own comma-split hands vLLM a directory that does not exist. The pre-flight does say "no such
+        path", but not what was wrong with it, and the ten minutes go by before anyone reads the separator."""
+        env = dict(os.environ, LOCAL_ENV="/dev/null", DRY="1", STOP_ACK="0",
+                   LORA_MODULES="book_a=%s/models/lora/q4m32_shim book_b=%s/models/lora/smoke_probe"
+                   % (os.environ["HOME"], os.environ["HOME"]))
+        r = subprocess.run(["bash", "bench/lora_window.sh", "q4lora4sep"], cwd=ROOT, env=env, timeout=600,
+                           capture_output=True, text=True)
+        self.assertIn("separator is a comma, not a space", r.stderr, r.stderr[-400:])
+        self.assertIn("book_a=", r.stderr, "the warning quotes the path it read, not merely the fact")
+
     def test_the_receipt_carries_the_book_budget(self):
         """Three numbers, not one: slots on the card, the rank each is padded to, and the host pool. "units" is the
         product, because the measured cost is linear in it (0.132 GiB per unit at TP4, unsharded)."""

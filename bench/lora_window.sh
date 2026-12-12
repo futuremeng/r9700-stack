@@ -190,6 +190,13 @@ parse_lm() {                      # LORA_MODULES -> LM_NAMES/LM_PATHS. Called tw
       *)   LM_PATHS+=("${_e%/}")                            # a bare path is read as a book named after its
            LM_NAMES+=("$(basename "${_e%/}")")                # directory, rather than one whose name IS a path
     esac
+    # The separator is a COMMA, and a space is not one. Measured 2026-12-12 16:28 (window q4lora4s2):
+    # LORA_MODULES="book_a=/p/a book_b=/p/b" is ONE entry whose path is "/p/a book_b=/p/b", so serve/native.sh's own
+    # comma-split hands vLLM a directory that does not exist, the pre-flight says "no such path", and ten minutes go
+    # by before anyone reads the separator. Named here, where the mistake can be made.
+    case "${LM_PATHS[-1]:-}" in
+      *\ *) echo "lora_window: WARNING entry '${_e}' has a SPACE in its path ('${LM_PATHS[-1]}'): \$LORA_MODULES's separator is a comma, not a space, so this is read as ONE book" >&2 ;;
+    esac
   done
 }
 parse_lm
