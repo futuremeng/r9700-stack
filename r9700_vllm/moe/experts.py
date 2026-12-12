@@ -22,6 +22,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
+from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import LoRAExpertsMixin
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import TopKWeightAndReduceNoOP
 from vllm.platforms import current_platform
@@ -81,7 +82,14 @@ def r9k_available() -> bool:
         return False
 
 
-class R9700Mxfp4Experts(mk.FusedMoEExpertsModular):
+# LoRA: the mixin is what the wheel's gate check asks for. `modular_kernel.py:591` reads
+#   elif moe_config.is_lora_enabled and not cls.supports_lora(): return False, _make_reason("LoRA")
+# and `supports_lora()` is False unless the class carries LoRAExpertsMixin -- which is how, on 2026-12-12, a
+# --enable-lora boot died with "ValueError: R9700Mxfp4Experts does not support this MoE deployment since kernel
+# does not support LoRA." Mixing it in flips the gate; the two apply() sites below are what make the gate TRUE.
+# TritonExperts does the same (triton_moe.py:65), and with R9K_FP8_MOE_TO_MXFP4=0 the engine says so out loud:
+# "Using TRITON Fp8 MoE backend", then "MoE model detected. Using fused MoE LoRA implementation".
+class R9700Mxfp4Experts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     def __init__(self, moe_config: FusedMoEConfig, quant_config: FusedMoEQuantConfig,
                  max_num_tokens: int | None = None, num_dispatchers: int | None = None):
         super().__init__(moe_config=moe_config, quant_config=quant_config,
@@ -207,7 +215,19 @@ class R9700Mxfp4Experts(mk.FusedMoEExpertsModular):
 
         xq, xs = K.quant_rows_fp8(hidden_states)
         mul = activation.is_gated                      # gated: w13 rows are the gate | up halves (N1 = 2I)
-        fused = MOE_FUSE and mul and MT == 1 and pf_gate is None and pf_down is None \
+        # What the LoRA context needs, and what the fused paths below cannot give it. Three of them:
+        #   * the w13 delta is added to the GATE/UP intermediate, so `gate_up` must exist as bf16 -- the fused
+        #     gate_up->act path writes fp8 straight into `act` and never has a bf16 intermediate to add to;
+        #   * the w2 delta is added to the POST-ACTIVATION intermediate (Triton passes intermediate_cache2),
+        #     so the fused silu+quant epilogue has to step aside for a bf16 `act` as well;
+        #   * punica's own align tables come back from the w13 call, so they are independent of the `passes`
+        #     below -- which matters because the expert cache splits the experts across two tables.
+        # With no context nothing here changes and production's launches are byte-identical.
+        lc = getattr(self, "_lora_context", None)
+        lora_x = lc.original_hidden_states if (lc is not None and lc.original_hidden_states is not None) \
+            else hidden_states
+        lora_tables: tuple | None = None
+        fused = MOE_FUSE and mul and MT == 1 and pf_gate is None and pf_down is None and lc is None \
             and all(isinstance(W1, K.Mxfp4Experts) and isinstance(W2, K.Mxfp4Experts) for W1, W2, _ in passes)
         if fused:
             act = torch.empty((numel, N1 // 2), dtype=torch.float32, device=dev)
@@ -221,11 +241,31 @@ class R9700Mxfp4Experts(mk.FusedMoEExpertsModular):
                 K.moe_gemm(xq, xs, W1, gate_up, sid, eid, ntpp, numel, topk, None, *_legal(CFG_GATE_UP, W1),
                            num_experts=global_num_experts, MT=MT, prefill=pf_gate)
 
+            # Inside the else on purpose: the fused path never allocates gate_up, and it cannot run with a context
+            # (fused carries `and lc is None`), but a block that reads as sibling to both says less than one that
+            # reads as what it is.
+            if lc is not None:
+                # The w13 delta, into the gate/up intermediate, BEFORE the activation -- the same place Triton puts
+                # it (intermediate_cache1, triton_moe.py:484) and with the same arguments. It returns punica's own
+                # sorted/padded tables, which the w2 call below consumes: one w13 call feeds one w2 call.
+                lora_tables = self.apply_w13_lora(
+                    lc,
+                    y=gate_up,
+                    x=lora_x,
+                    topk_ids=topk_ids,
+                    topk_weights=topk_weights,
+                    expert_map=expert_map,
+                    w1=w1,
+                    w2=w2,
+                    num_tokens=M,
+                    top_k_num=topk,
+                )
+
         if fused:
             pass
-        elif FUSED_ACT and mul:
+        elif FUSED_ACT and mul and lc is None:
             aq, as_ = K.silu_mul_quant_fp8(gate_up)           # one launch: silu*mul + per-row fp8 quant
-        elif FUSED_ACT and K.relu2_quant_supported():
+        elif FUSED_ACT and K.relu2_quant_supported() and lc is None:
             aq, as_ = K.relu2_quant_fp8(gate_up)              # one launch: relu^2 + per-row fp8 quant (ungated)
         else:
             act = torch.empty((numel, N1 // 2 if mul else N1), dtype=torch.bfloat16, device=dev)
@@ -246,6 +286,24 @@ class R9700Mxfp4Experts(mk.FusedMoEExpertsModular):
                        num_experts=global_num_experts, MT=1 if fused else MT, prefill=None if fused else pf_down,
                        fuse=2 if fused else 0)
         folded = fold.installed(self)                     # the runner no longer adds the shared output: we must
+        if lc is not None:
+            # The w2 delta, into the down output, BEFORE moe_sum reduces over top-k: punica applies the router
+            # weights itself (it is handed topk_weights), so the base path's `tw` and this delta are weighted the
+            # same way, and the shared-expert fold below adds on top of both.
+            self.apply_w2_lora(
+                lc,
+                y=down,
+                x=act,
+                topk_weights=topk_weights,
+                sorted_token_ids_lora=lora_tables[0],
+                expert_ids_lora=lora_tables[1],
+                num_tokens_post_padded_lora=lora_tables[2],
+                token_lora_mapping=lora_tables[3],
+                num_tokens=M,
+                w1=w1,
+                w2=w2,
+                top_k_num=topk,
+            )
         if FUSED_SUM and hasattr(K.lib(), "r9k_moe_sum"):
             shared = fold.shared_output(self, M, N2) if folded else None
             K.moe_sum(down.view(M, topk, N2), shared, output)
