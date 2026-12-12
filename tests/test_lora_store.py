@@ -14,6 +14,7 @@ import importlib.util
 import io
 import json
 import os
+import struct
 import sys
 import tarfile
 import tempfile
@@ -46,8 +47,18 @@ def adapter(r=16, targets=("q_proj", "o_proj"), base="/home/jiulu/models/Qwen4-3
 
 
 def with_weights(files, tag=b"weights"):
+    """An adapter whose .safetensors is shaped the way a real one is: a little-endian u64 header length, the header
+    JSON, then the data region. Measured 2026-12-12: this fixture used to be b"SAFETENSORS" + tag + bytes(64), and
+    serve/lib/lora-store.py's check PASSed it -- while vLLM's own init_static_loras died on the very same bytes with
+    "header too large". A fixture that is not shaped like the thing is a check of nothing (see test_a_fake_header
+    below, which is the fake the fixture used to be)."""
     out = dict(files)
-    out["adapter_model.safetensors"] = b"SAFETENSORS" + tag + bytes(64)
+    hdr = json.dumps({"model.language_model.layers.0.self_attn.q_proj.lora_A.default.weight":
+                      {"dtype": "F16", "shape": [16, 2048], "data_offsets": [0, 65536]},
+                      "model.language_model.layers.0.self_attn.q_proj.lora_B.default.weight":
+                      {"dtype": "F16", "shape": [2048, 16], "data_offsets": [65536, 131072]}}).encode()
+    blob = struct.pack("<Q", len(hdr)) + hdr + (b"\0" * 131072) + tag
+    out["adapter_model.safetensors"] = blob
     return out
 
 
@@ -146,8 +157,8 @@ class TheCheck(unittest.TestCase):
     def test_a_good_adapter_passes(self):
         checks, valid = S.validate(with_weights(adapter()), leaves=LEAVES, max_rank=64, pack=None)
         self.assertTrue(valid, checks)
-        self.assertEqual({c["check"] for c in checks}, {"config", "weights", "rank", "targets", "pack", "base",
-                                                        "alpha"})
+        self.assertEqual({c["check"] for c in checks}, {"config", "weights", "header", "rank", "targets", "pack",
+                                                        "base", "alpha"})
 
     def test_rank_over_the_launch_line_is_refused(self):
         _, valid = S.validate(with_weights(adapter(r=96)), leaves=LEAVES, max_rank=64)
@@ -191,9 +202,34 @@ class TheCheck(unittest.TestCase):
         self.assertTrue(ok, "a hub id cannot be compared, so it warns rather than refuses")
 
     def test_a_broken_config_is_a_refusal_and_not_a_crash(self):
-        checks, valid = S.validate({"adapter_config.json": b"{not json", "adapter_model.safetensors": b"x"})
+        files = {"adapter_config.json": b"{not json"}
+        files.update(with_weights(files))                       # shaped weights, so the config is what breaks
+        checks, valid = S.validate(files)
         self.assertFalse(valid)
         self.assertIn("does not parse", next(c["detail"] for c in checks if c["check"] == "config"))
+
+    def test_a_fake_header_is_the_refusal_that_costs_a_boot(self):
+        """The byte string this suite's fixture used to write, and the one ~/models/lora/smoke_probe really holds.
+        tools/lora_check.py PASSed smoke_probe on 2026-12-12; the window booted it and died in init_static_loras with
+        "Error while deserializing header: header too large". The check must read the bytes, not the file list."""
+        fake = b"ORSAKE_FAKE" + bytes(120)                       # 128 bytes, as smoke_probe's is
+        checks, valid = S.validate({"adapter_config.json": adapter()["adapter_config.json"],
+                                    "adapter_model.safetensors": fake}, leaves=LEAVES, max_rank=64)
+        self.assertFalse(valid, "a header vLLM cannot read is fatal, not a warning")
+        hdr = next(c["detail"] for c in checks if c["check"] == "header")
+        self.assertIn("header too large", hdr)
+        self.assertIn(str(struct.unpack_from("<Q", fake, 0)[0]), hdr, "the receipt names the number, not the mood")
+
+    def test_a_header_that_outruns_its_own_data_region_is_refused(self):
+        """A header that parses and still lies: offsets past the end of the data region. vLLM reads the tensors it
+        was promised, so this fails at the same place as a bad length does."""
+        hdr = json.dumps({"a.lora_A.weight": {"dtype": "F16", "shape": [16, 16], "data_offsets": [0, 4096]}}).encode()
+        blob = struct.pack("<Q", len(hdr)) + hdr + bytes(64)     # promises 4096 bytes of data, carries 64
+        files = dict(adapter())
+        files["adapter_model.safetensors"] = blob
+        checks, valid = S.validate(files, leaves=LEAVES, max_rank=64)
+        self.assertFalse(valid)
+        self.assertIn("data region", next(c["detail"] for c in checks if c["check"] == "header"))
 
     def test_pack_leaves_reads_an_index(self):
         with tempfile.TemporaryDirectory() as d:

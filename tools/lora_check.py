@@ -83,7 +83,8 @@ def main(argv=None):
         mark = "ok " if ch["ok"] else ("warn" if ch["warn"] else "BAD")
         print(f"  [{mark}] {ch['check']}: {ch['detail']}")
     if not valid:
-        print("REFUSED: a check failed. Booting it would fail late -- the rank or the target modules, not the disk.")
+        print("REFUSED: a check failed. Booting it would fail late -- the rank, the target modules, or the bytes of "
+              "a safetensors header the engine could not read.")
         return 1
     print("PASSES. Uploading it: curl -F name=<adapter> -F file=@<this> http://127.0.0.1:8080/api/lora/upload")
     return 0

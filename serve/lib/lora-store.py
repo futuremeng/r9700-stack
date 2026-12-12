@@ -187,6 +187,42 @@ def pack_leaves(model_dir):
     return leaves or None
 
 
+def safetensors_header(blob):
+    """(header, reason) -- the bytes vLLM's own loader reads first: a little-endian u64 header length, then JSON.
+
+    Measured 2026-12-12 16:56 (window q4lora4s3): tools/lora_check.py PASSed ~/models/lora/smoke_probe, whose
+    adapter_model.safetensors is 128 bytes of 'ORSAKE_FAKE...' text; the window booted it and died in
+    init_static_loras with "Call to add_lora method failed: Worker failed with error 'Error while deserializing
+    header: header too large'". The check had looked at the FILE LIST and never at the bytes, so the only thing
+    between a fake book and a dead boot was a boot. Read here, the same failure costs seconds.
+    """
+    import struct
+    n = len(blob)
+    if n < 8:
+        return None, f"header too short: the file is {n} bytes, a header length alone is 8"
+    hlen = struct.unpack_from("<Q", blob, 0)[0]
+    if hlen > n - 8:
+        return None, f"header too large: the u64 says {hlen}, the file is {n} bytes (vLLM: 'header too large')"
+    try:
+        hdr = json.loads(blob[8:8 + hlen].decode("utf-8", "replace"))
+    except ValueError as e:
+        return None, f"the header's first {min(hlen, 64)} bytes are not JSON: {e}"
+    if not isinstance(hdr, dict):
+        return None, f"the header is {type(hdr).__name__}, not an object"
+    tensors = {k: v for k, v in hdr.items() if isinstance(v, dict) and "data_offsets" in v}
+    if not tensors:
+        return None, f"the header names no tensors (keys: {list(hdr)[:4]})"
+    data_at, data_len = 8 + hlen, n - 8 - hlen
+    over = []
+    for k, v in tensors.items():
+        off = v.get("data_offsets") or [0, 0]
+        if off[0] < 0 or off[1] > data_len or off[0] > off[1]:
+            over.append(k)
+    if over:
+        return None, f"{len(over)} tensor(s) reach past the data region ({data_len} bytes): {sorted(over)[:4]}"
+    return tensors, None
+
+
 def validate(files, leaves=None, max_rank=64, pack=None):
     """(checks, valid). Every check says what it looked at, including the ones that could not look."""
     checks = []
@@ -204,6 +240,20 @@ def validate(files, leaves=None, max_rank=64, pack=None):
         add("weights", False, f"no .safetensors among {sorted(files) or 'nothing'}; vLLM needs the deltas")
         return checks, False
     add("weights", True, f"{len(sa)} safetensors file(s): {sa[:3]}")
+    bad_hdr = []
+    n_ten = 0
+    for k in sa:
+        tensors, why = safetensors_header(files[k])
+        if tensors is None:
+            bad_hdr.append(f"{k}: {why}")
+        else:
+            n_ten += len(tensors)
+    if bad_hdr:
+        add("header", False, "; ".join(bad_hdr)[:300]
+            + " -- vLLM reads this at boot (init_static_loras) and the boot DIES, so this is fatal, not a warning")
+        return checks, False
+    add("header", True, f"{len(sa)} file(s) read, {n_ten} tensor(s) inside their data region"
+                        + (f": {[k for k in sa]}" if len(sa) <= 3 else ""))
     if cfg_key is None:
         add("config", False, f"no {CONFIG_NAME} among {sorted(files)}")
         return checks, False
