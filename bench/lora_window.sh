@@ -13,7 +13,44 @@
 #          KEEP=1                                             # leave the test engine up at the end (no restore)
 #          TP=2 GPUS=0,1 PORT=8182 CTX=32k SERVED_NAME=Qwen4-35B-A3B
 #          PROBE=1                                            # bench/probe32.sh too: the IDLE COST of --enable-lora
-#          LORAS=2 LORARANK=64 LORACPU=2 READY_SECS=900
+#          LORAS=2 LORARANK=64 LORACPU=4 LORASHARD=0 READY_SECS=900
+#
+# SEVERAL ADAPTERS, ONE LAUNCH. LORA_MODULES is a comma-separated name=path list, and serve/native.sh turns it into
+# one --lora-modules flag (vllm/entrypoints/launchers/cli_args.py's own parser; a 3-name list into a 2-slot launch
+# prints its note). The caps are three different numbers, not one: --max-loras is how many adapters can be RESIDENT,
+# --max-cpu-loras how many the host keeps, --max-lora-rank the ceiling each is padded to, and each adapter is charged
+# its OWN rank, not the ceiling -- measured at TP4 against production's 7.85 GiB baseline: (1,32) = 4.22 GiB, (2,64) =
+# 16.86 GiB, ratio 4.00 = (2*64)/(1*32). vllm/config/lora.py:121-126 raises when max_cpu_loras < max_loras, so
+# LORACPU defaults to 4, above the default 2 slots, and never below them.
+#
+# Requests name an adapter as model=<lora_name>, and a request that names the base gets the base: the scheduler
+# admits at most max_loras DISTINCT adapters per step and SKIPS a request that would exceed it
+# (vllm/v1/core/sched/scheduler.py:897, :941-950), so a mixed batch -- some requests on a book, some on nothing -- is
+# legal, and it is the shape a per-book serving line actually has. The gates below prove both halves: the adapters are
+# loaded one by one, the served name is answered with, and the negative gate still 404s on base:name.
+#
+# THE ARM GETS ITS OWN RECIPE FILE, which is the trap that cost the 08:01 window. With WEBUI=off native.sh's recipe
+# block never runs, so the arm wrote NOTHING and `recipe` read "no $META"; with WEBUI=1 it would have been worse --
+# WPORT=$(r9k_port MONITOR) is this box's Monitor port, so the arm would have OVERWRITTEN production's own record,
+# and the file it would have overwritten names a different model (Qwen3.8-Flash-Next-MXFP4-FP8-GPTQ, measured today).
+# So the arm boots WEBUI=same: WPORT=PORT, META=$HOME/r9700-web-meta-$PORT.json, no second port, no collision, and the
+# arm carries the /api/status that `check` asks -- an arm with WEBUI=off has no door behind it, and `check` says so
+# (NA) instead of reporting the door's 404 as a failed recipe.
+#
+# THE NAME IT POSTS IS PRINTED AND CHECKED, twice. Measured 2026-12-12: bench/probe32.sh under the 08:01 window posted
+# the literal `<path>` -- a help-text placeholder that reached a command line -- 208 times (32*3 + 32*2 + 16*3, exactly
+# the eight waves), the engine answering "The model `<path>` does not exist. Valid aliases: Qwen4-35B-A3B." every time,
+# and `POST /v1/load_lora_adapter` appearing ZERO times, so not one request the window sent reached the engine. The
+# only gate that noticed was the one that counts. bench/served_model.py is now the single implementation: resolve()
+# checks MODEL against /v1/models for every bench, `--want` asserts one name from the shell, and this window asks the
+# same question of $SERVED_NAME in the pre-flight (before the clock) and of every adapter after the load.
+#
+# THE ARM HOLDS CARDS, so the restore releases it first. Measured 2026-12-12: the arm sat on GPUs 0,1 for 2h45m after
+# its gates finished, and the restore then reported "/health 000" and "recipe-check rc=2" without naming a card, a pid
+# or a port -- 000 is a symptom, not a receipt. Production came back by hand (stop.sh, `kill 2495706`, setsid setup.sh
+# --launch native, tmux r9700-native at 08:47:43). The release step reads `rocm-smi --showpids`, which names PID,
+# process, GPU(s) and VRAM per process, prints what it found, kills it, and says whether the cards came free. Inside
+# this window every KFD process is the arm's: production's engine is stopped and the CPU sidecars hold no card.
 #
 # WHAT THIS WINDOW IS FOR (notes/lora-injection.md §6). Production is Qwen4-35B-A3B TP4 256k at UTIL 0.96 on all
 # four cards, measured 2026-12-12: each card holds 34,208,743,424 B total and 34.1 GB used -- 99.7% -- so there is
@@ -140,7 +177,61 @@ CTX=${CTX:-32k}
 SERVED_NAME=${SERVED_NAME:-Qwen4-35B-A3B}
 LORAS=${LORAS:-2}
 LORARANK=${LORARANK:-64}
-LORACPU=${LORACPU:-2}
+LORACPU=${LORACPU:-4}          # >= LORAS or vllm/config/lora.py:122 raises "max_cpu_loras (2) must be >= max_loras (4)"
+LORASHARD=${LORASHARD:-0}      # --fully-sharded-loras: the rank divides across TP, so the LoRA bytes divide too
+# The arm's own pages, hence its own recipe file. WEBUI=off wrote nothing; WEBUI=1 would write the Monitor's file.
+ARM_WEBUI=${ARM_WEBUI:-same}
+# The adapters this launch pins, parsed once here so the gates, the receipt and the pre-flight all read the same list.
+# LORA_MODULES=name=path[,name=path...] -- the same shape serve/native.sh takes, so a launch line and this window
+# cannot disagree about what was pinned.
+LM_NAMES=(); LM_PATHS=()
+parse_lm() {                      # LORA_MODULES -> LM_NAMES/LM_PATHS. Called twice: here, and again after the
+                                  # pre-flight, which may append the mount itself (LORA_MOUNT=1 with ADAPTER= set).
+  LM_NAMES=(); LM_PATHS=()
+  local _lm _e
+  [ -n "$LORA_MODULES" ] || return 0
+  IFS=, read -r -a _lm <<< "$LORA_MODULES"
+  local _n _p
+  for _e in "${_lm[@]}"; do
+    [ -n "$_e" ] || continue
+    case "$_e" in
+      *=*) LM_NAMES+=("${_e%%=*}"); LM_PATHS+=("${_e#*=}") ;;      # name=path
+      *)   LM_PATHS+=("${_e%/}")                            # a bare path is read as a book named after its
+           LM_NAMES+=("$(basename "${_e%/}")")                # directory, rather than one whose name IS a path
+    esac
+  done
+}
+parse_lm
+pick_adapter() {                  # which adapters the gates address: the mount list, with LORA_NAME/LORA_PATH
+                                  # replacing its FIRST entry (the pair lets the gates aim at an adapter that was
+                                  # not mounted), and a directory under ~/models/lora as a last resort. One call site
+                                  # in the pre-flight, so the receipt's adapter_gates_were_for is the plan even when
+                                  # DRY never reaches the gates.
+  PATH_IN=${LORA_NAME:-${LM_NAMES[0]:-}}
+  ADAPTER_PATH=${LORA_PATH:-${LM_PATHS[0]:-${ADAPTER:-}}}      # the mount list first: $ADAPTER is the SINGLE-book
+                                                                 # spelling of the same thing, and the boot line reads
+                                                                 # LORA_MODULES, so the gates must address that
+  [ -n "$ADAPTER_PATH" ] ||                                      # ...and only then the last resort, a directory under
+  ADAPTER_PATH=$("$PY" -c "
+import json,glob,os
+cands=[p for p in glob.glob(os.path.expanduser('~/models/lora/*')) if os.path.islink(p) or os.path.isdir(p)]
+print(cands[0] if cands else '')" 2>/dev/null)
+  PATH_IN=${PATH_IN:-$(basename "$ADAPTER_PATH")}
+  if [ "${#LM_NAMES[@]}" -gt 0 ]; then
+    LM_NAMES[0]=$PATH_IN; LM_PATHS[0]=$ADAPTER_PATH
+  elif [ -n "$ADAPTER_PATH" ]; then                                # an EMPTY entry is no book: it made the pre-flight
+    LM_NAMES=("$PATH_IN"); LM_PATHS=("$ADAPTER_PATH")              # report "a check failed on <nothing>" instead of
+  fi                                                                # SKIP, and pinned "label=" into the boot line
+  PATH_IN_SEEN="${LM_NAMES[*]}"
+}
+parse_lm
+pick_adapter                                    # so the pre-flight below, which runs in DRY too, checks the books
+                                                # this window will actually mount -- see its own note
+if [ "${#LM_NAMES[@]}" -gt 0 ] && [ "${#LM_NAMES[@]}" -gt "$LORAS" ]; then
+  echo "  note        LORA_MODULES pins ${#LM_NAMES[@]} adapters into --max-loras $LORAS slots: the last ones need an"
+  echo "              eviction before they are resident. That is the design (model=<lora_name> reaches all of them);"
+  echo "              the 'adapters' gate says which of them are on the cards."
+fi
 READY_SECS=${READY_SECS:-900}
 # Which engine the pre-flight asks for the served pack's root. The LIVE production engine, because the question
 # "do these target modules exist in the pack?" has to be answered before the clock starts, and the engine is the
@@ -176,18 +267,47 @@ echo "  boot log  $LOG"
 
 # ------------------------------------------------------------------------------------------ pre-flight (runs in DRY)
 say "pre-flight"
-if [ -n "$ADAPTER" ]; then
-  "$PY" tools/lora_check.py $ADAPTER --engine "$CHECK_ENGINE" >"$OUT.lora-check.txt" 2>&1; rc=$?
-  sed 's/^/    /' "$OUT.lora-check.txt"
+# EVERY book this window will mount is checked, not only the first. The rank/target-module contract is per adapter,
+# and this gate used to read the scalar $ADAPTER: a window that pinned its books in LORA_MODULES checked none of them
+# and reported "SKIP no ADAPTER=: nothing to check, and LORA_MODULES stays empty", which was false beside its own
+# receipt line "adapter_gates_were_for: book_a book_b" (measured on the two-book DRY, 2026-12-12-110152).
+if [ "${#LM_NAMES[@]}" -gt 0 ]; then
+for i in "${!LM_NAMES[@]}"; do
+  tag=""; [ "$i" != 0 ] && tag=":${LM_NAMES[$i]}"                  # first book keeps the bare name, the rest are
+                                                                    # suffixed, as the gates' rows are
+  "$PY" tools/lora_check.py "${LM_PATHS[$i]}" --engine "$CHECK_ENGINE" >"$OUT.lora-check$tag.txt" 2>&1; rc=$?
+  sed "s/^/    [${LM_NAMES[$i]}] /" "$OUT.lora-check$tag.txt"
   case $rc in
-    0) gate lora_check PASS "tools/lora_check.py rc=0" ;;
-    1) gate lora_check FAIL "a check failed: booting it would fail late, on the rank or the target modules" ;;
-    *) gate lora_check FAIL "could not run (rc=$rc): no such path, no pack, or an unparseable config" ;;
+    0) gate "lora_check$tag" PASS "tools/lora_check.py rc=0 on ${LM_NAMES[$i]}: ${LM_PATHS[$i]}" ;;
+    1) gate "lora_check$tag" FAIL "a check failed on ${LM_NAMES[$i]}: booting it would fail late, on the rank or the target modules" ;;
+    *) gate "lora_check$tag" FAIL "could not run (rc=$rc) on ${LM_NAMES[$i]}: no such path, no pack, or an unparseable config" ;;
   esac
-  [ "$DRY" = 1 ] || cp "$OUT.lora-check.txt" "$OUT/lora-check.txt"
-  [ "$LORA_MOUNT" = 1 ] && { [ -n "$LORA_MODULES" ] || LORA_MODULES="$LABEL=$ADAPTER"; }
+  [ "$DRY" = 1 ] || cp "$OUT.lora-check$tag.txt" "$OUT/lora-check$tag.txt"
+done
 else
-  gate lora_check SKIP "no ADAPTER=: nothing to check, and LORA_MODULES stays empty (hot-mount route only)"
+  gate lora_check SKIP "no adapter named (ADAPTER=, LORA_PATH=, LORA_MODULES= empty, and nothing under ~/models/lora): hot-mount route only"
+fi
+[ "$LORA_MOUNT" = 1 ] && [ -n "$ADAPTER" ] && { [ -n "$LORA_MODULES" ] || LORA_MODULES="$LABEL=$ADAPTER"; }
+parse_lm                                        # the pre-flight may have appended the mount; re-read the same shape
+pick_adapter                                    # ...and settle the name/path the gates will address
+true
+
+# The name this window will post, printed and checked BEFORE the clock starts, because nothing used to print it and
+# the run that did not was green until the counting gate refused to report a number. One implementation, two callers:
+# bench/served_model.py's resolve() checks MODEL against /v1/models for every bench; --want asks the same question of
+# the name this window carries. In DRY, or with production down, the question is unanswered rather than failed -- the
+# refusal waits for STOP_ACK=1, when the alternative is spending the window.
+model_out=$("$PY" bench/served_model.py --url "$CHECK_ENGINE" --want "$SERVED_NAME" 2>&1); model_rc=$?
+say "model" "model=$SERVED_NAME -- $(printf '%s' "$model_out" | tr '\n' ';')"
+if [ "$model_rc" != 0 ]; then
+  gate model FAIL "model=$SERVED_NAME is not an id on $CHECK_ENGINE -- $(printf '%s' "$model_out" | tr '\n' ' ')"
+  if [ "$STOP_ACK" = 1 ] && [ "$DRY" != 1 ]; then
+    echo "  REFUSED: every request this window sends names one model, and the engine it is about to boot was not asked"
+    echo "           what it serves. Set SERVED_NAME=<id> (or CHECK_ENGINE=<a serve that is up>)."
+    exit 4
+  fi
+else
+  gate model PASS "model=$SERVED_NAME, and $CHECK_ENGINE advertises it"
 fi
 
 # The line this window would boot, byte for byte, next to the line production is running. Both are the launcher's
@@ -196,8 +316,10 @@ LORA=$LORA_FLAG TP=$TP GPUS=$GPUS PORT=$PORT CTX=$CTX SERVED_NAME=$SERVED_NAME L
   LORACPU=$LORACPU WEBUI=off DRY=1 FORCE=1 NAME="lora-$LABEL" \
   bash serve/native.sh >"$OUT.line.txt" 2>&1
 LORA_LINE=$(grep -m1 '^launch: ' "$OUT.line.txt" | sed 's/^launch: //')
+FLAGS="--enable-lora --max-loras --max-lora-rank --max-cpu-loras"
+[ "$LORASHARD" = 1 ] && FLAGS="$FLAGS --fully-sharded-loras"
 MISSING=""
-for f in --enable-lora --max-loras --max-lora-rank --max-cpu-loras; do
+for f in $FLAGS; do
   printf '%s' "$LORA_LINE" | grep -q -- "$f" || MISSING="$MISSING $f"
 done
 if [ -z "$LORA_LINE" ]; then
@@ -205,18 +327,18 @@ if [ -z "$LORA_LINE" ]; then
 elif [ "$LORA_FLAG" = 0 ]; then
   # The contrast arm's claim is the absence. "PASS, four flags present" here would be the arm measured twice.
   PRESENT=""
-  for f in --enable-lora --max-loras --max-lora-rank --max-cpu-loras; do
+  for f in $FLAGS; do
     printf '%s' "$LORA_LINE" | grep -q -- "$f" && PRESENT="$PRESENT $f"
 done
   if [ -z "$PRESENT" ]; then
-    gate line PASS "contrast arm: ${#LORA_LINE} bytes, none of the four flags"
+    gate line PASS "contrast arm: ${#LORA_LINE} bytes, none of the flags:$FLAGS"
   else
     gate line FAIL "the contrast arm carries them anyway:$PRESENT"
   fi
 elif [ -n "$MISSING" ]; then
   gate line FAIL "missing from the boot line:$MISSING"
 else
-  gate line PASS "${#LORA_LINE} bytes, four lora flags present"
+  gate line PASS "${#LORA_LINE} bytes, all present:$FLAGS"
 fi
 [ "$DRY" = 1 ] || cp "$OUT.line.txt" "$OUT/line.txt"
 
@@ -236,8 +358,8 @@ else
 fi
 
 # ------------------------------------------------------------------------------------------------------ the boot
-BOOT_ENV=(GPUS=$GPUS TP=$TP PORT=$PORT CTX=$CTX SERVED_NAME=$SERVED_NAME WEBUI=off NAME="lora-$LABEL"
-         LORA=$LORA_FLAG LORAS=$LORAS LORARANK=$LORARANK LORACPU=$LORACPU)
+BOOT_ENV=(GPUS=$GPUS TP=$TP PORT=$PORT CTX=$CTX SERVED_NAME=$SERVED_NAME WEBUI=$ARM_WEBUI NAME="lora-$LABEL"
+         LORA=$LORA_FLAG LORAS=$LORAS LORARANK=$LORARANK LORACPU=$LORACPU LORASHARD=$LORASHARD)
 [ -n "$LORA_MODULES" ] && BOOT_ENV+=(LORA_MODULES=$LORA_MODULES)
 if [ "$DRY" = 1 ]; then
   say "boot" "${BOOT_ENV[*]} bash serve/native.sh"
@@ -270,15 +392,36 @@ else
 fi
 
 # ---------------------------------------------------------------------------------------------------------- gates
-code_of() { curl -s -o "$2" -w '%{http_code}' "${@:3}" "$1" 2>/dev/null || echo 000; }
-GATE_LIST="health models recipe load answer scoped unload check idle_cost"
+# code_of <url> <out-file> [curl args...] -- and the reason travels with the code. `-s` together with `2>/dev/null`
+# turned "curl never got there" into "000", and four gates read 000 with an engine answering 200 beside them:
+# measured 2026-12-12, the same code_of() against production's own :8180 by hand returned 000 too, so the shape was
+# the function, not the arm. curl's stderr now lands in "$2.err" and the file is kept beside the body.
+code_of() { curl -s -o "$2" -w '%{http_code}' "${@:3}" "$1" 2>"$2.err" || echo 000; }
+# arm_holders <gpu-list> -> "pid process gpuN vram_bytes" per line, from 'rocm-smi --showpids'; empty when nothing
+# holds a card, and the literal __no_tool__ when the box has no rocm-smi to ask. Measured column order (this box,
+# production up, 2026-12-12): PID, PROCESS NAME, GPU(s), VRAM USED, SDMA USED, CU OCCUPANCY, tab-separated, so a row
+# is $1..$4 and the header line's $1 is "PID" (not digits, hence skipped). A row may carry a list in $3, and rows
+# with zero VRAM are the engine and its helpers -- they are the arm's too, and they are killed too.
+arm_holders() {
+  command -v rocm-smi >/dev/null 2>&1 || { echo "__no_tool__"; return; }
+  timeout 15 rocm-smi --showpids 2>/dev/null | awk -v want=",${1:-}," '
+    $1 ~ /^[0-9]+$/ && NF >= 4 {
+      if (want == ",,") { print $1, $2, "gpu" $3, $4; next }
+      n = split($3, g, ",")
+      for (j = 1; j <= n; j++) if (index(want, "," g[j] ",") > 0) { print $1, $2, "gpu" g[j], $4; break }
+    }'
+}
+GATE_LIST="health models recipe load answer scoped unload check adapters idle_cost"
 
 if [ "$DRY" = 1 ]; then
   for g in $GATE_LIST; do gate "$g" SKIP "DRY: '$g' runs against the boot printed above"; done
+  gate release SKIP "DRY: nothing was booted, so no card needed releasing"
 elif [ "$STOP_ACK" != 1 ]; then
   for g in $GATE_LIST; do gate "$g" SKIP "pre-flight only: production was not stopped, so nothing was booted"; done
+  gate release SKIP "pre-flight only: the arm was never booted"
 elif [ "$T_UP" = 0 ]; then
   for g in $GATE_LIST; do gate "$g" FAIL "${BOOT_WHY:-the engine never answered} on :$PORT ($LOG)"; done
+  gate release SKIP "the arm never answered, so there is nothing of its left to release ($LOG)"
 else
   code=$(code_of "$BASE/health" "$OUT.health")
   [ "$code" = 200 ] && gate health PASS "/health $code" || gate health FAIL "/health $code"
@@ -299,51 +442,71 @@ else
     gate recipe FAIL "no $META -- the launch wrote no recipe file, so nothing can say what booted"
   fi
 
-  PATH_IN=${LORA_NAME:-${LORA_MODULES%%=*}}
-  ADAPTER_PATH=${LORA_PATH:-${LORA_MODULES#*=}}
-  [ -n "$ADAPTER_PATH" ] || ADAPTER_PATH=$("$PY" -c "
-import json,glob,os
-cands=[p for p in glob.glob(os.path.expanduser('~/models/lora/*')) if os.path.islink(p) or os.path.isdir(p)]
-print(cands[0] if cands else '')" 2>/dev/null)
-  PATH_IN=${PATH_IN:-$(basename "$ADAPTER_PATH")}
-  PATH_IN_SEEN=$PATH_IN                                     # what the gates were really aimed at, not what was planned
+  # Which adapters the gates address was settled in the pre-flight (pick_adapter), so a DRY receipt already names
+  # them; PATH_IN_SEEN is what the gates were really aimed at, not what was planned.
   if [ "$LORA_FLAG" = 0 ]; then
     gate load SKIP "contrast arm (LORA_FLAG=0): nothing is asked to load, and the line was proved flagless"
     gate answer SKIP "contrast arm: the prompt below runs against the base serve, not an adapter"
     gate scoped SKIP "contrast arm: nothing was loaded, so nothing can be scoped"
     gate unload SKIP "contrast arm: nothing was loaded"
+    gate adapters SKIP "contrast arm: no adapters were mounted, so none can be resident"
   else
-    t0=$(date +%s)
-    code=$(code_of -X POST "$BASE/v1/load_lora_adapter" "$OUT.load" -H 'Content-Type: application/json' \
-           -d "{\"lora_name\": \"$PATH_IN\", \"lora_path\": \"$ADAPTER_PATH\"}")
-    t1=$(date +%s)
-    body=$(head -c 120 "$OUT.load" 2>/dev/null)
-    if [ "$code" = 200 ]; then
-      gate load PASS "$((t1 - t0)) s, plain text: $body"
-    else
-      gate load FAIL "$code: $body"
-    fi
+    # One adapter per row, one implementation for all of them: the first keeps the bare gate names, the rest are
+    # suffixed, so a receipt with three books reads as three books rather than as one book three times.
+    for i in "${!LM_NAMES[@]}"; do
+      nm=${LM_NAMES[$i]}; pa=${LM_PATHS[$i]}
+      tag=""; [ "$i" != 0 ] && tag=":$nm"
+      t0=$(date +%s)
+      code=$(code_of -X POST "$BASE/v1/load_lora_adapter" "$OUT.load$tag" -H 'Content-Type: application/json' \
+             -d "{\"lora_name\": \"$nm\", \"lora_path\": \"$pa\"}")
+      t1=$(date +%s)
+      body=$(head -c 120 "$OUT.load$tag" 2>/dev/null)
+      if [ "$code" = 200 ]; then
+        gate "load$tag" PASS "$nm <- $pa in $((t1 - t0)) s, plain text: $body"
+      else
+        gate "load$tag" FAIL "$nm <- $pa: $code $body -- $(head -c 160 "$OUT.load$tag.err" 2>/dev/null || echo '(no stderr)')"
+      fi
 
-    code=$(code_of -X POST "$BASE/v1/chat/completions" "$OUT.answer" -H 'Content-Type: application/json' \
-           -d "{\"model\": \"$PATH_IN\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 16}")
-    txt=$("$PY" -c "
+      code=$(code_of -X POST "$BASE/v1/chat/completions" "$OUT.answer$tag" -H 'Content-Type: application/json' \
+             -d "{\"model\": \"$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 16}")
+      txt=$("$PY" -c "
 import json
-try: print((json.load(open('$OUT.answer'))['choices'][0]['message']['content'] or '')[:60].replace('\n',' '))
+try: print((json.load(open('$OUT.answer$tag'))['choices'][0]['message']['content'] or '')[:60].replace('\n',' '))
 except Exception as e: print('(<no answer: %s>)' % e)" 2>/dev/null)
-    [ "$code" = 200 ] && [ -n "$txt" ] && gate answer PASS "200, said: $txt" || gate answer FAIL "$code, said: ${txt:-none}"
+      [ "$code" = 200 ] && [ -n "$txt" ] && gate "answer$tag" PASS "model=$nm, 200, said: $txt" \
+        || gate "answer$tag" FAIL "model=$nm, $code, said: ${txt:-none}"
 
-    code=$(code_of -X POST "$BASE/v1/chat/completions" "$OUT.scoped" -H 'Content-Type: application/json' \
-           -d "{\"model\": \"$SERVED_NAME:$PATH_IN\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}")
-    [ "$code" = 404 ] && gate scoped PASS "base:$PATH_IN -> 404, as the eval harness needs" \
-      || gate scoped FAIL "base:$PATH_IN -> $code (it must be 404: an adapter reachable as base:name is not scoped)"
+      code=$(code_of -X POST "$BASE/v1/chat/completions" "$OUT.scoped$tag" -H 'Content-Type: application/json' \
+             -d "{\"model\": \"$SERVED_NAME:$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}")
+      [ "$code" = 404 ] && gate "scoped$tag" PASS "base:$nm -> 404, as the eval harness needs" \
+        || gate "scoped$tag" FAIL "base:$nm -> $code (it must be 404: an adapter reachable as base:name is not scoped)"
 
-    code=$(code_of -X POST "$BASE/v1/unload_lora_adapter" "$OUT.unload" -H 'Content-Type: application/json' \
-           -d "{\"lora_name\": \"$PATH_IN\"}")
-    [ "$code" = 200 ] && gate unload PASS "200: $(head -c 80 "$OUT.unload" 2>/dev/null)" || gate unload FAIL "$code"
+      code=$(code_of -X POST "$BASE/v1/unload_lora_adapter" "$OUT.unload$tag" -H 'Content-Type: application/json' \
+             -d "{\"lora_name\": \"$nm\"}")
+      [ "$code" = 200 ] && gate "unload$tag" PASS "$nm: 200 $(head -c 80 "$OUT.unload$tag" 2>/dev/null)" \
+        || gate "unload$tag" FAIL "$nm: $code"
+    done
+    # Resident, asked of the engine: the names above are what was LOADed, this is what the serve carries. Two
+    # different claims -- "the POST answered" and "a request naming this book now works" -- and only the second is
+    # the one a reader of the receipt cares about.
+    res_ok=0; res_list=""
+    for nm in "${LM_NAMES[@]}"; do
+      "$PY" bench/served_model.py --url "$BASE" --want "$nm" >/dev/null 2>&1 && res_list="$res_list $nm" || res_list="$res_list !($nm)"
+    done
+    for nm in "${LM_NAMES[@]}"; do printf '%s' "$res_list" | grep -q " $nm" && res_ok=$((res_ok + 1)); done
+    [ "$res_ok" = "${#LM_NAMES[@]}" ] \
+      && gate adapters PASS "${#LM_NAMES[@]} of ${#LM_NAMES[@]} named on $BASE/v1/models:$res_list" \
+      || gate adapters FAIL "${res_ok} of ${#LM_NAMES[@]} resident:$res_list (see bench/served_model.py --want)"
   fi
 
-  if "$PY" tools/recipe-check.py "$BASE" >"$OUT.rc.txt" 2>&1; then
-    gate check PASS "tools/recipe-check.py rc=0"
+  # The arm's own door, if it has one. tools/recipe-check.py asks <url>/api/status, which is the Monitor's endpoint:
+  # an arm booted WEBUI=off answers 404 there and the gate reported that as "no status ... rc=2", reading a missing
+  # page as a wrong recipe. NA is the honest third state.
+  code=$(code_of "$BASE/api/status" "$OUT.status")
+  if [ "$code" = 200 ] && "$PY" tools/recipe-check.py "$BASE" >"$OUT.rc.txt" 2>&1; then
+    gate check PASS "tools/recipe-check.py rc=0 on the arm's own /api/status (WEBUI=$ARM_WEBUI)"
+  elif [ "$code" != 200 ]; then
+    gate check NA "$code from $BASE/api/status -- this arm has no pages behind it (WEBUI=$ARM_WEBUI), so there is no recipe file for recipe-check to compare"
   else
     gate check FAIL "rc=$?: $(tail -1 "$OUT.rc.txt")"
   fi
@@ -372,6 +535,7 @@ except Exception as e: print('(<no answer: %s>)' % e)" 2>/dev/null)
     gate idle_cost SKIP "PROBE=0; the price of --enable-lora when idle is unmeasured"
   fi
   for f in health models load answer scoped unload rc; do [ -f "$OUT.$f" ] && mv "$OUT.$f" "$OUT/$f"; done
+  for f in "$OUT".*.err; do [ -f "$f" ] && mv "$f" "$OUT/${f#*.}" 2>/dev/null; done   # the reason with the code
 fi
 
 # ---------------------------------------------------------------------------------------------------- the restore
@@ -380,11 +544,34 @@ if [ "$DRY" = 1 ]; then
 elif [ "$KEEP" = 1 ]; then
   say "restore" "KEEP=1: the test engine stays on :$PORT and production stays down"
 elif [ "$STOP_ACK" = 1 ]; then
+  # RELEASE THE ARM BEFORE THE RESTORE, and name what was found. Production cannot come up on cards the arm still
+  # holds, and "000" / "rc=2" is a symptom rather than a receipt: the 08:01 window said neither which card, which pid
+  # nor which port, and production came back by hand (kill 2495706, setsid setup.sh, tmux at 08:47:43).
+  holders=$(arm_holders "$GPUS")
+  if [ "$holders" = "__no_tool__" ]; then
+    gate release SKIP "no rocm-smi on this box: the holders of gpu$GPUS are unknown, so the group kill below is all there is"
+  elif [ -z "$holders" ]; then
+    gate release PASS "no KFD process named by 'rocm-smi --showpids' on gpu$GPUS -- the arm died or never booted"
+  else
+    say "release" "gpu$GPUS is held by: $(printf '%s' "$holders" | tr '\n' ';')"
+    [ -n "${PID:-}" ] && kill -TERM -- "-$PID" 2>/dev/null      # setsid made the launcher its own group leader
+    for p in $(printf '%s' "$holders" | awk '{print $1}'); do kill "$p" 2>/dev/null; done
+    for _ in $(seq 12); do [ -z "$(arm_holders "$GPUS")" ] && break; sleep 5; done
+    left=$(arm_holders "$GPUS")
+    if [ -n "$left" ]; then
+      say "release" "still holding after TERM: $(printf '%s' "$left" | tr '\n' ';') -- KILL"
+      for p in $(printf '%s' "$left" | awk '{print $1}'); do kill -9 "$p" 2>/dev/null; done
+      for _ in $(seq 6); do [ -z "$(arm_holders "$GPUS")" ] && break; sleep 5; done
+      left=$(arm_holders "$GPUS")
+    fi
+    [ -z "$left" ] && gate release PASS "gpu$GPUS free (were: $(printf '%s' "$holders" | tr '\n' ';'))" \
+      || gate release FAIL "gpu$GPUS still held by $(printf '%s' "$left" | tr '\n' ';') after TERM and KILL"
+  fi
   say "restore" "eval env \$RESTORE_UNSET bash setup.sh --launch native (the arm's R9K_*/LORA_*/PORT/LOCAL_ENV_DROP unset, so the file's facts answer -- the arm's must not travel)"
   eval env $RESTORE_UNSET bash setup.sh --launch native >"$OUT.restore.txt" 2>&1 || echo "    (setup.sh exited nonzero; the file above is the record)"
   for _ in $(seq 180); do curl -sf http://127.0.0.1:8180/v1/models >/dev/null 2>&1 && break; sleep 5; done
   code=$(curl -s -o "$OUT.rhealth" -w '%{http_code}' http://127.0.0.1:8180/health)
-  [ "$code" = 200 ] && gate restore PASS "/health $code" || gate restore FAIL "/health $code"
+  [ "$code" = 200 ] && gate restore PASS "/health $code" || gate restore FAIL "/health $code (gpu$GPUS holders: $(printf '%s' "$(arm_holders "$GPUS")" | tr '\n' ';'))"
   if "$PY" tools/recipe-check.py "http://127.0.0.1:8180" >/dev/null 2>&1; then
     gate restore_check PASS "recipe-check rc=0 on the restored production (the engine's own port: through the door the payload is the Monitor's, whose two exports read as deviations)"
   else
@@ -399,11 +586,12 @@ fi
 # ---------------------------------------------------------------------------------------------------- the receipt
 "$PY" - "$IDX" "$GATES_FILE" "$LABEL" "$TS" "$OUT" "$LOG" "$META" "$T_START" "${T_DOWN:-}" "${T_UP:-0}" \
        "${T_END:-}" "$PORT" "$TP" "$GPUS" "$CTX" "$SERVED_NAME" "$ADAPTER" "$LORA_MODULES" "$PROBE" "$KEEP" "$DRY" \
-       "$LORA_FLAG" "$LORA_MOUNT" "$PATH_IN_SEEN" "$PROD_META" "$META" <<'PY'
+       "$LORA_FLAG" "$LORA_MOUNT" "$PATH_IN_SEEN" "$PROD_META" "$META" \
+       "$LORAS" "$LORARANK" "$LORACPU" "$LORASHARD" <<'PY'
 import json, os, sys, time
 (idx, gates, label, ts, out, log, meta, t0, tdown, tup, tend,
  port, tp, gpus, ctx, served, adapter, modules, probe, keep, dry, lora_flag, lora_mount, adapter_seen,
- prod_meta, arm_meta) = sys.argv[1:]
+ prod_meta, arm_meta, lorasi, lorarank, loracpu, lorashard) = sys.argv[1:]
 def shape(path):
     """The launch's own record: gpus/tp/maxlen/nseq/nbt, or the fact that there is no record."""
     try:
@@ -418,12 +606,21 @@ for line in open(gates):
     n, s, d = (line.rstrip("\n").split("\t") + ["", "", ""])[:3]
     rows.append({"gate": n, "status": s, "detail": d})
 bad = [r for r in rows if r["status"] == "FAIL"]
+na = [r for r in rows if r["status"] == "NA"]# The book budget, as three numbers rather than one: slots on the card, ranks each, host slots. The rank is charged
+# per adapter (measured: (1,32) = 4.22 GiB against production's 7.85 GiB baseline, (2,64) = 16.86, ratio 4.00), and
+# vllm/config/lora.py:121-126 refuses a host pool below the card slots -- both facts a reader needs to read the
+# receipt's gates against the shape that produced them.
+lora = {"slots": int(lorasi), "rank": int(lorarank), "cpu_slots": int(loracpu),
+          "fully_sharded": lorashard == "1",
+          "units": int(lorasi) * int(lorarank),
+          "refuses_if": "max_cpu_loras < max_loras (vllm/config/lora.py:121-126)"}
 rec = {
  "label": label, "at": int(time.time()), "when": time.strftime("%Y-%m-%dT%H:%M:%S"), "kind": "lora-window",
  "knobs": {"port": int(port), "tp": int(tp), "gpus": gpus, "ctx": ctx, "served_name": served,
            "adapter": adapter or None, "lora_modules": modules or None, "probe": probe == "1",
            "keep": keep == "1", "dry": dry == "1", "stop_ack_required": True,
-           "lora_flag": lora_flag == "1", "lora_mount": lora_mount == "1", "adapter_gates_were_for": adapter_seen},
+           "lora_flag": lora_flag == "1", "lora_mount": lora_mount == "1", "adapter_gates_were_for": adapter_seen,
+           "lora": lora},
  "clock": {"pre_flight_s": (int(tdown) - int(t0)) if tdown else None,
            "boot_s": (int(tup) - int(tdown)) if (tup != "0" and tdown) else None,
            "down_total_s": (int(tend) - int(tdown)) if (tend and tdown) else None},
@@ -432,7 +629,8 @@ rec = {
  # the wheel's modular_kernel.py:591 fails closed on it ("kernel does not support LoRA") -- measured 2026-12-12.
  "r9k_env": {k: v for k, v in sorted(os.environ.items()) if k.startswith("R9K_")},
  "gates": rows, "failed": len(bad), "passed": len([r for r in rows if r["status"] == "PASS"]),
- "skipped": len([r for r in rows if r["status"] == "SKIP"]),
+ "skipped": len([r for r in rows if r["status"] == "SKIP"]), "not_applicable": len(na),
+ "not_applicable_which": [r["gate"] for r in na],
  "witness": {"boot_log": log, "meta": meta, "dir": out,
              # Both shapes are READ, from the records the two launches wrote, because a number typed into this file
              # is a number nobody rechecked: the first draft hardcoded "nseq 32 ... nseq 8" and the arm actually

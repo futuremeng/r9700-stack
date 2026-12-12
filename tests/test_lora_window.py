@@ -37,6 +37,17 @@ def knobs_in_launcher(name):
     return set(re.findall(r"(?:^|[\s{])\$?\{?([A-Z][A-Z0-9_]*)[:=]", name, re.M))
 
 
+def default_of(text, name):
+    """A knob's own default, from whichever shape the file uses: `: ${N:=x}` in a launcher, `N=${N:-x}` in a window.
+
+    The two shapes are on different lines in the two files (serve/native.sh puts four assignments on one line, the
+    window one per line), and an anchored regex found two of the four and not the others -- a needle set that is
+    short by half still satisfies an assertIsNotNone.
+    """
+    m = re.search(r"\$\{%s:=(\d+)\}" % name, text) or re.search(r"\$\{%s:-(\d+)\}" % name, text)
+    return int(m.group(1)) if m else None
+
+
 class ThePlan(unittest.TestCase):
     def test_it_stops_production_the_way_that_exists(self):
         self.assertIn("bash stop.sh --engine --yes", SH)
@@ -137,10 +148,18 @@ class TheContrastArm(unittest.TestCase):
     def test_the_contrast_arm_s_line_gate_demands_the_absence(self):
         m = re.search(r'elif \[ "\$LORA_FLAG" = 0 \]; then(.*?)^elif', SH, re.S | re.M)
         self.assertIsNotNone(m, "no contrast branch in the line gate")
-        self.assertIn('--enable-lora', m.group(1))
         self.assertIn("gate line FAIL", m.group(1),
                       "a contrast arm that carries the flags must fail, not report the same arm twice")
-        self.assertIn("none of the four flags", m.group(1), "the PASS says what was proved: absence")
+        self.assertIn("none of the flags", m.group(1), "the PASS says what was proved: absence")
+        self.assertIn("$FLAGS", m.group(1),
+                      "the absence is of the flags THIS arm would carry, not of a list written out in the branch:")
+        flags = re.search(r'(?m)^FLAGS="([^"]+)"', SH)
+        self.assertIsNotNone(flags, "the flag list is not a variable the gate reads")
+        for f in ("--enable-lora", "--max-loras", "--max-lora-rank", "--max-cpu-loras"):
+            self.assertIn(f, flags.group(1), f"$FLAGS never mentions {f}")
+        self.assertIn('$FLAGS', m.group(1),
+                      "the absence is of the flags this arm would have carried: a hard-coded list of four lets the"
+                      " fifth (--fully-sharded-loras) off the hook, measured 2026-12-12")
 
     def test_the_probe_is_aimed_at_the_arm_and_counted(self):
         self.assertIn('R9K_URL="$BASE"', SH, "the probe must read this arm's port; bench.py's default is the door")
@@ -168,7 +187,11 @@ class TheMountKnobs(unittest.TestCase):
     def test_the_adapter_gates_can_be_pointed_without_mounting(self):
         self.assertIn("PATH_IN=${LORA_NAME:-", SH)
         self.assertIn("ADAPTER_PATH=${LORA_PATH:-", SH)
-        self.assertIn("PATH_IN_SEEN=$PATH_IN", SH, "the receipt names what the gates were aimed at")
+        self.assertIn('PATH_IN_SEEN="${LM_NAMES[*]}"', SH, "the receipt names what the gates were aimed at")
+        self.assertIn("pick_adapter", SH)
+        self.assertIsNotNone(re.search(r"(?m)^parse_lm.*\npick_adapter", SH, re.S),
+                             "...and it runs in the PRE-FLIGHT, so a DRY receipt already names the adapters --"
+                             " before, the name was settled inside the arm-is-up branch, and DRY recorded nothing")
 
 class TheRestoreEnvironment(unittest.TestCase):
     """The restore runs in the BOX's environment, not the arm's.
@@ -300,7 +323,8 @@ class TheGates(unittest.TestCase):
         """base:<adapter> must 404. A window without it has proved only that something answered."""
         self.assertIn("scoped", SH)
         self.assertIn('[ "$code" = 404 ]', SH)
-        self.assertIn("base:$PATH_IN -> 404", SH)
+        self.assertIn("base:$nm -> 404", SH)
+        self.assertIn('nm=${LM_NAMES[$i]}', SH, "the name is the adapter's own, per row: one loop, N adapters")
 
     def test_the_load_gate_expects_plain_text_and_says_the_seconds(self):
         self.assertIn("/v1/load_lora_adapter", SH)
@@ -343,6 +367,155 @@ class TheGates(unittest.TestCase):
                            cwd=ROOT, env=env, timeout=600)
         self.assertEqual(r.returncode, 2, (r.stdout + r.stderr)[-400:])
         self.assertIn("STOP_ACK=1 bash bench/lora_window.sh", r.stdout)
+
+
+class TheBooks(unittest.TestCase):
+    """Several adapters, one launch: the caps are three numbers, and a row has to say which book it is about.
+
+    Everything here was written down before a window was spent, and each of the four claims cost a measurement or a
+    traceback on 2026-12-12: the rank is charged per adapter, the host pool may never sit below the card slots,
+    residency is the engine's answer rather than the POST's, and the arm has to be off the cards before production
+    comes back on them.
+    """
+
+    def test_the_host_pool_is_never_below_the_card_slots(self):
+        """vllm/config/lora.py:121-126 raises "max_cpu_loras (2) must be >= max_loras (4)" AT BOOT, so the pair
+        (2,2) that KnowledgeLora/run_eval.py runs with is one knob away from a refusal. The host half is the cheap
+        half to raise: ~/models/lora/q4m32_shim/adapter_model.safetensors is 76,755,704 B at r=32, against the
+        device's measured 4.22 GiB per (slot x rank)."""
+        for text, where in ((SH, "the window"), (NATIVE, "serve/native.sh")):
+            n_slot, n_cpu = default_of(text, "LORAS"), default_of(text, "LORACPU")
+            self.assertIsNotNone(n_slot, f"no LORAS default in {where}")
+            self.assertIsNotNone(n_cpu, f"no LORACPU default in {where}")
+            self.assertGreaterEqual(n_cpu, n_slot,
+                                    f"{where}: LORACPU={n_cpu} < LORAS={n_slot} -- vLLM refuses the boot")
+            self.assertGreaterEqual(n_slot, 2, f"{where}: one slot is no bookshelf, and 2 is the local demo's floor")
+        self.assertIn("max_cpu_loras (2) must be >= max_loras (4)", SH + NATIVE,
+                      "the refusal is quoted where the knobs are set, not left in a note")
+
+    def test_the_shard_knob_reaches_the_launcher_and_the_line_gate(self):
+        """--fully-sharded-loras divides the LoRA bytes by TP (measured: (2,64) 16.86 GiB, so /4 = 4.21, the same as
+        (1,32) unsharded), and it is the lever that makes a bookshelf affordable. Its knob has to survive both hops:
+        the boot array, and the gate that reads the launch line."""
+        boot = re.search(r"(?m)^BOOT_ENV=\(([^)]*)\)", SH, re.S).group(1)
+        self.assertIn("LORASHARD=$LORASHARD", boot, "the boot never carries the shard knob")
+        self.assertIn(": ${LORASHARD:=0}", NATIVE, "the launcher has no such knob")
+        self.assertIn('[ "$LORASHARD" = 1 ] && ARGS+=(--fully-sharded-loras)', NATIVE)
+        self.assertIn('[ "$LORASHARD" = 1 ] && FLAGS="$FLAGS --fully-sharded-loras"', SH,
+                      "the gate checks the flags this arm would carry; a fixed list of four lets it off")
+        self.assertIn("\"fully_sharded\":", NATIVE, "the recipe's lora block records what the flag said")
+
+    def test_the_gate_rows_are_named_per_adapter(self):
+        """One loop, one implementation, N rows: "load" for the first, "load:book_b" for the rest. The alternative --
+        a single row named after the first adapter -- is how three books read as one book three times."""
+        self.assertIn('tag=""; [ "$i" != 0 ] && tag=":$nm"', SH, "the first keeps the bare name, the rest are suffixed")
+        for g in ("load", "answer", "scoped", "unload"):
+            self.assertIn('gate "%s$tag"' % g, SH, f"{g} is not per-adapter any more")
+        self.assertIn('for i in "${!LM_NAMES[@]}"', SH, "the loop is over the parsed list, not over a scalar")
+        self.assertIn("parse_lm", SH)
+        self.assertIn('case "$_e" in', SH, "a bare path is a book named after its directory, not one whose name is a path")
+
+    def test_residency_is_asked_of_the_engine_not_of_the_post(self):
+        """"the POST answered 200" and "a request naming this book works" are different claims, and the receipt's
+        reader cares about the second. The question goes to the same implementation every bench uses."""
+        self.assertIn('bench/served_model.py --url "$BASE" --want "$nm"', SH)
+        self.assertIn("gate adapters PASS", SH)
+        self.assertIn("gate adapters FAIL", SH)
+        self.assertIn('gate adapters SKIP "contrast arm', SH, "the contrast arm has no books, so it says so")
+
+    def test_the_name_is_printed_and_checked_before_the_clock(self):
+        """Measured 2026-12-12: probe32.sh posted the literal `<path>` 208 times (32*3 + 32*2 + 16*3, its eight
+        waves), the engine answered "The model `<path>` does not exist. Valid aliases: Qwen4-35B-A3B." every time, and
+        the run reached its pre-flight green. The count gate was the only thing that noticed, so the name is now
+        asked of the serve BEFORE production is stopped -- and refused, not merely recorded."""
+        self.assertIn('bench/served_model.py --url "$CHECK_ENGINE" --want "$SERVED_NAME"', SH)
+        body = SH.split("set -uo pipefail", 1)[1]
+        self.assertLess(body.index('gate model FAIL'), body.index("bash stop.sh --engine --yes"),
+                        "the name gate runs after the stop, which is after the clock started")
+        m = re.search(r'if \[ "\$model_rc" != 0 \]; then(.*?)^else', body, re.S | re.M)
+        self.assertIsNotNone(m, "the refusal branch is gone")
+        self.assertIn("exit 4", m.group(1), "a wrong name must refuse the window, not spend it")
+        self.assertIn('gate model PASS', body)
+
+    def test_a_missing_door_is_not_applicable_rather_than_a_failed_recipe(self):
+        """tools/recipe-check.py asks <url>/api/status, which is the Monitor's endpoint. An arm with WEBUI=off has no
+        such endpoint: measured 2026-12-12 the gate read the door's 404 as "no status ... rc=2", naming a wrong
+        recipe where the truth was a missing page."""
+        self.assertIn("gate check NA", SH)
+        m = re.search(r'code=\$\(code_of "\$BASE/api/status".*?fi', SH, re.S)
+        self.assertIsNotNone(m, "the check gate does not ask for the status first")
+        self.assertIn('[ "$code" != 200 ]', m.group(0))
+        self.assertIn('"not_applicable": len(na)', SH, "the receipt counts the third state")
+        self.assertIn('"not_applicable_which"', SH, "...and names which gates they were")
+
+    def test_the_arm_is_off_the_cards_before_production_comes_back_on_them(self):
+        """Measured 2026-12-12: the arm held GPUs 0,1 for 2h45m after its gates, and the restore reported "/health
+        000" and "recipe-check rc=2" without a card, a pid or a port. Production came back by hand."""
+        body = SH.split("set -uo pipefail", 1)[1]
+        self.assertIn("rocm-smi --showpids", body, "the holders are read off the box, not guessed")
+        self.assertIn('arm_holders "$GPUS"', body)
+        self.assertIn("gate release PASS", body)
+        self.assertIn("gate release FAIL", body)
+        self.assertIn("kill -TERM -- \"-$PID\"", body, "setsid made the launcher its own group leader")
+        self.assertIn("__no_tool__", body, "a box with no rocm-smi says so instead of reporting an empty list")
+        self.assertLess(body.index("holders=$(arm_holders"),
+                        body.index('eval env $RESTORE_UNSET bash setup.sh --launch native >'),
+                        "the release runs after the restore, which is the order that failed")
+        self.assertIn('gpu$GPUS', body, "the FAIL names the cards, not a code")
+
+    def test_a_curl_that_never_arrived_is_not_reported_as_a_code(self):
+        """`-s` with `2>/dev/null` turned "no route" into "000", and four gates read 000 with an engine answering 200
+        beside them; the same code_of() against production by hand read 000 too, so the shape was the function."""
+        m = re.search(r"(?m)^code_of\(\)(.*)$", SH)
+        self.assertIsNotNone(m, "no code_of() to read")
+        self.assertIn('2>"$2.err"', m.group(1), "the reason travels with the code")
+        self.assertNotIn("2>/dev/null || echo 000", SH, "the swallow is still here")
+        self.assertIn('for f in "$OUT".*.err', SH, "and the .err files are kept beside the bodies")
+
+    def test_every_book_is_checked_before_the_clock(self):
+        """Measured on the two-book DRY, 2026-12-12-110152: the pre-flight read the scalar $ADAPTER, so a window that
+        pinned its books in LORA_MODULES checked NONE of them and reported "SKIP no ADAPTER=: nothing to check, and
+        LORA_MODULES stays empty" -- false beside its own receipt line "adapter_gates_were_for: book_a book_b". The
+        rank/target-module contract is per adapter, so 1/3 checked is not a pre-flight."""
+        self.assertIn('tools/lora_check.py "${LM_PATHS[$i]}"', SH, "the check is still aimed at one scalar path")
+        for shape in ('gate "lora_check$tag" PASS', 'gate "lora_check$tag" FAIL', 'gate "lora_check$tag" FAIL "could not run'):
+            self.assertIn(shape, SH, f"a row for this book is not tagged: missing {shape!r} -- a mutation that tags"
+                                     " only the PASS row leaves the count needle satisfied")
+        self.assertGreaterEqual(SH.count('gate "lora_check$tag"'), 3, "fewer than three tagged rows")
+        self.assertIn("no adapter named", SH)
+        # Not the FILE: the false SKIP text survives in the comment that records the bug, so a needle over the whole
+        # file passes while the gate says something else. Comments are the header-vs-body trap again, inwards.
+        lines = "\n".join(l for l in SH.splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotIn("LORA_MODULES stays empty", lines, "the false SKIP is still here")
+        # And the MOUNT list wins over $ADAPTER: the boot line reads LORA_MODULES, so gates that addressed $ADAPTER
+        # while both were set would have proved an adapter the arm never booted. Measured shape: the first mutation
+        # run let "the gates aim at the scalar again" through untouched.
+        self.assertIn('ADAPTER_PATH=${LORA_PATH:-${LM_PATHS[0]:-${ADAPTER:-}}}', SH,
+                      "the order of the fallbacks is what the gates address: mount list, then the single-book spelling")
+
+    def test_nothing_named_is_a_skip_rather_than_a_failure_on_an_empty_path(self):
+        """The other half of the same defect: pick_adapter filled the list even when no adapter was named, so the
+        check ran against "" and the receipt read "a check failed on :" -- a FAIL that named no path, on a machine
+        that had nothing to check. Ran, not merely read, because both halves are about what a row SAYS."""
+        env = dict(os.environ, LOCAL_ENV="/dev/null", DRY="1", ADAPTER="", LORA_MODULES="", LORA_PATH="",
+                   HOME="/tmp/r9k-no-adapter")
+        r = subprocess.run(["bash", "bench/lora_window.sh", "unittest"], cwd=ROOT, env=env, timeout=600,
+                           capture_output=True, text=True)
+        out = r.stdout + r.stderr
+        self.assertIn("lora_check   SKIP", out, f"no SKIP row:\n{out[-600:]}")
+        self.assertNotIn("a check failed on", out, "an empty path was checked and reported as a failure")
+
+    def test_the_mount_label_does_not_pin_an_empty_path(self):
+        """ADAPTER= alone (LORA_MOUNT=1) pins "$LABEL=$ADAPTER"; with nothing named it pinned "label=", which the
+        launcher then refuses. The append is now conditional on there being something to append."""
+        self.assertIn('[ "$LORA_MOUNT" = 1 ] && [ -n "$ADAPTER" ] && {', SH)
+
+    def test_the_receipt_carries_the_book_budget(self):
+        """Three numbers, not one: slots on the card, the rank each is padded to, and the host pool. "units" is the
+        product, because the measured cost is linear in it (0.132 GiB per unit at TP4, unsharded)."""
+        self.assertIn('lora = {"slots": int(lorasi), "rank": int(lorarank), "cpu_slots": int(loracpu),', SH)
+        self.assertIn('"units": int(lorasi) * int(lorarank),', SH)
+        self.assertIn('"refuses_if":', SH, "the refusal is recorded, so a reader can check the pair against it")
 
 
 if __name__ == "__main__":
