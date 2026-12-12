@@ -170,6 +170,27 @@ class TheMountKnobs(unittest.TestCase):
         self.assertIn("ADAPTER_PATH=${LORA_PATH:-", SH)
         self.assertIn("PATH_IN_SEEN=$PATH_IN", SH, "the receipt names what the gates were aimed at")
 
+class TheBoxEnv(unittest.TestCase):
+    """The window sources the box's defaults so its receipt can record them -- and then has to hand its own port
+    back, or the arm launches onto production's socket."""
+
+    def test_the_box_defaults_are_sourced(self):
+        self.assertIn('. "$ROOT/serve/lib/localenv.sh"', SH)
+        self.assertIn('"r9k_env"', SH, "the receipt records the R9K_* the arm really ran with")
+
+    def test_port_is_handed_back_to_the_window(self):
+        m = re.search(r"(?m)^LOCAL_ENV_DROP=.*$", SH)
+        self.assertIsNotNone(m, "no drop-list: native.env's PORT=8180 becomes the arm's own default")
+        self.assertIn("PORT", m.group(0))
+        self.assertIn("export LOCAL_ENV_DROP", SH, "localenv.sh reads the drop-list from the environment")
+        # Positions of the STATEMENTS, not of the words: the comment above the source mentions the name twice.
+        drop = SH.index("\nLOCAL_ENV_DROP=${LOCAL_ENV_DROP")
+        src = SH.index('. "$ROOT/serve/lib/localenv.sh"')
+        port = SH.index("PORT=${PORT:-")
+        self.assertLess(drop, src, "the drop-list has to be set before the file is read")
+        self.assertLess(src, port, "and the arm's own default after it, or the file's port wins")
+
+
 class TheWitness(unittest.TestCase):
     """The receipt's two shapes are read from the launches' own records. The first draft typed them in, and the arm
     it described booted --max-num-seqs 16 while the text said 8."""

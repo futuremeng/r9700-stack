@@ -73,6 +73,18 @@ HERE=$(dirname "$(realpath "$0")")
 ROOT=$(dirname "$HERE")
 cd "$ROOT" || exit 1
 
+# The box's own defaults, sourced the way every launcher sources them (serve/lib/localenv.sh: the environment wins,
+# the file fills the gaps). Without it this script's receipt records `"r9k_env": {}` while the arm it booted ran with
+# R9K_FP8_MOE_TO_MXFP4=1 -- the file's facts belong to the child processes, and to the record of what they were.
+#
+# PORT is dropped, and it had to be: native.env states PORT=8180 (ENGINE) and localenv.sh exports what it supplies,
+# so after the source `PORT=${PORT:-8182}` read production's engine port and the window printed "port 8180" -- an
+# arm meant to sit BESIDE production, launched onto production's own socket. Measured 2026-12-12, DRY, before and
+# after this line. This is what LOCAL_ENV_DROP is for: a launcher that owns its own port says so.
+LOCAL_ENV_DROP=${LOCAL_ENV_DROP:+$LOCAL_ENV_DROP }PORT
+export LOCAL_ENV_DROP
+. "$ROOT/serve/lib/localenv.sh"
+
 PY=${PY:-python3}
 LABEL=${1:-lora}
 TS=$(date +%Y%m%d-%H%M%S)
@@ -401,6 +413,10 @@ rec = {
  "clock": {"pre_flight_s": (int(tdown) - int(t0)) if tdown else None,
            "boot_s": (int(tup) - int(tdown)) if (tup != "0" and tdown) else None,
            "down_total_s": (int(tend) - int(tdown)) if (tend and tdown) else None},
+ # Every R9K_* the window saw, because two receipts whose MoE quantisation differs would otherwise read as the
+ # same experiment: R9K_FP8_MOE_TO_MXFP4=1 installs R9700Mxfp4Experts, which does not carry LoRAExpertsMixin, and
+ # the wheel's modular_kernel.py:591 fails closed on it ("kernel does not support LoRA") -- measured 2026-12-12.
+ "r9k_env": {k: v for k, v in sorted(os.environ.items()) if k.startswith("R9K_")},
  "gates": rows, "failed": len(bad), "passed": len([r for r in rows if r["status"] == "PASS"]),
  "skipped": len([r for r in rows if r["status"] == "SKIP"]),
  "witness": {"boot_log": log, "meta": meta, "dir": out,
