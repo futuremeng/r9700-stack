@@ -519,6 +519,132 @@ class TheVerdicts(unittest.TestCase):
         self.assertIn("no answer to read", det, det)
 
 
+class TheFan(unittest.TestCase):
+    """The three measurements the q4lora4s window was blocked on: a real cold hit, a batch wider than the ceiling,
+    and a mixed batch. All three are verdict functions inside the same MARK:verdicts block, so they are CALLED here
+    with stub rows rather than grepped out of the script."""
+
+    @classmethod
+    def setUpClass(cls):
+        m = re.search(r"(?ms)^# MARK:verdicts-begin\n(.*?)^# MARK:verdicts-end", SH)
+        assert m, "no verdicts block"
+        cls.fns = m.group(1)
+        cls.tmp = Path(tempfile.mkdtemp(prefix="r9k-fan-"))
+
+    def sh(self, cmd):
+        script = "set -u\nPY=" + repr(sys.executable) + "\n" + self.fns + "\n" + cmd
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, "the block died: %s" % r.stderr[-400:]
+        return r.stdout.rstrip("\n").split("\t")
+
+    def rows(self, name, text):
+        p = self.tmp / name
+        p.write_text(text)
+        return str(p)
+
+    def test_a_cold_hit_reports_the_pair_and_the_copy_it_paid(self):
+        st, det = self.sh('cold_verdict 200 640 180 book_a 200')[:2]
+        self.assertEqual("PASS", st, det)
+        self.assertIn("cold hit 640ms, warm 180ms", det, det)
+        self.assertIn("delta -460ms", det, "warm minus cold, the shape the receipt reads")
+        self.assertIn("reload 200", det, det)
+
+    def test_a_cold_hit_that_never_answered_fails(self):
+        st, det = self.sh('cold_verdict 000 0 0 book_a 200')[:2]
+        self.assertEqual("FAIL", st, det)
+        self.assertIn("never answered", det, det)
+
+    def test_a_fan_reports_both_halves_separately(self):
+        """book rows mean 105ms (n=2), base rows mean 205ms (n=2) from 120/90 and 300/110. The base half is matched
+        against the LABEL, and the pattern here is the SHORT one -- "base", not "mix-base" -- because the first
+        version matched `$1 == $SERVED_NAME` on the label, found nothing, and reported "base rows mean 0ms (n=0)"
+        beside a PASS. With the pattern spelled out to the full label, an exact match and a regex agree, and the
+        test stops being able to tell them apart; it is the short pattern that keeps the mutation honest."""
+        f = self.rows("mix", "mix-book_a\t200\t120\nmix-base\t200\t300\nmix-book_b\t200\t90\nmix-base\t200\t110\n")
+        st, det = self.sh('fan_verdict %s "book_a book_b" "base"' % repr(f))[:2]
+        self.assertEqual("PASS", st, det)
+        self.assertIn("book rows mean 105ms (n=2)", det, det)
+        self.assertIn("base rows mean 205ms (n=2)", det, det)
+        self.assertIn("slowest 300ms (mix-base)", det, det)
+
+    def test_a_row_that_did_not_answer_is_named(self):
+        f = self.rows("bad", "book_a\t200\t120\nbook_a\t400\t80\nbase\t200\t90\n")
+        st, det = self.sh('fan_verdict %s "book_a" "base"' % repr(f))[:2]
+        self.assertEqual("FAIL", st, det)
+        self.assertIn("book_a=400", det, "which rows, not merely a count")
+        self.assertIn("only 2 answered", det, det)
+
+    def test_no_rows_is_a_failure_rather_than_a_zero(self):
+        st, det = self.sh('fan_verdict %s "book_a" "base"' % repr(str(self.tmp / "nope")))[:2]
+        self.assertEqual("FAIL", st, det)
+        self.assertIn("never ran", det, det)
+
+    def test_fire_one_writes_label_code_and_milliseconds(self):
+        out = self.tmp / "fanrows"
+        # Concatenated, not %-formatted: the stub below is full of %s and $@ of its own, and one format string
+        # holding a bash body plus five paths is how TheVerdicts.run_one first tried to take six arguments with one.
+        # The stub sleeps, so the millisecond column has something real to be: a fire_one that wrote a literal 0
+        # passed a `^[0-9]+$` assertion, which is to say it passed by not being measured.
+        script = ("set -u\n" + self.fns + "\n" +
+                  "code_of() { sleep 0.06; printf '%s' \"${*: -1}\" | grep -q book_a && echo 200 || echo 404; }\n"
+                  + "fire_one lab-a http://x code_of " + repr(str(out)) + " " + repr(str(out) + ".a")
+                  + " '{\"model\": \"book_a\"}'\n"
+                  + "fire_one lab-b http://x code_of " + repr(str(out)) + " " + repr(str(out) + ".b")
+                  + " '{\"model\": \"base\"}'\n"
+                  + "cat " + repr(str(out)) + "\n")
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(0, r.returncode, r.stderr[-300:])
+        lines = r.stdout.strip().splitlines()
+        self.assertEqual(2, len(lines), r.stdout)
+        lab, code, ms = lines[0].split("\t")
+        self.assertEqual("lab-a", lab)
+        self.assertEqual("200", code, "the body reached the stub, so the gate really posted the model it named")
+        self.assertRegex(ms, r"^[0-9]+$", "milliseconds, not seconds and not blank")
+        self.assertGreaterEqual(int(ms), 50, "the stub slept 60ms, so a real clock is in this column")
+        self.assertEqual("404", lines[1].split("\t")[1], "a body the stub does not know is not a pass")
+
+    def test_the_fan_block_runs_and_honours_its_own_width(self):
+        """The thrash and mixed blocks are RUN here, with a stub code_of, at THRASH_N=3 MIX_N=4 -- because the width
+        is a knob (THRASH_N/MIX_N, in the script's header) and a loop that stopped at two rows would still pass every
+        assertion written against the gate list. Rows on disk are the receipt: three wide-batch rows, four mixed ones,
+        half of the mixed rows on books."""
+        blk = SH.split("    # MARK:fan-begin", 1)[1].split("    # MARK:fan-end", 1)[0]
+        assert blk.strip(), "the marked fan block is empty -- the anchors moved"
+        out = self.tmp / "fanblock"
+        script = ("set -u\nPY=" + repr(sys.executable) + "\n" + self.fns + "\n"
+                  + "LM_NAMES=(book_a book_b)\nSERVED_NAME=Qwen4-35B-A3B\nPROMPT=hi\n"
+                  + "BASE=http://127.0.0.1:9\nOUT=" + repr(str(out)) + "\nTHRASH_N=3\nMIX_N=4\nLORAS=2\n"
+                  + "code_of() { sleep 0.01; echo 200; }\n"
+                  + "gate() { printf 'GATE\t%s\t%s\n' \"$1\" \"$3\"; }\n"
+                  + blk)
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(0, r.returncode, "the block died: %s" % r.stderr[-400:])
+        names = [l.split("\t")[1] for l in r.stdout.splitlines() if l.startswith("GATE")]
+        self.assertEqual(["thrash", "mixed"], names, r.stdout[-300:])
+        # "$FAN.rows" is an EXTENSION on the OUT prefix, as everywhere else here: OUT/fan.rows and OUT/mix.rows.
+        wide = (self.tmp / ("fanblock.fan.rows")).read_text().splitlines()
+        self.assertEqual(3, len(wide), "THRASH_N=3 fired three rows, not the default six and not two: %r" % wide)
+        self.assertTrue(all(l.split("\t")[1] == "200" for l in wide), wide)
+        mrows = (self.tmp / ("fanblock.mix.rows")).read_text().splitlines()
+        self.assertEqual(4, len(mrows), "MIX_N=4 fired four rows: %r" % mrows)
+        books = [l for l in mrows if "book_" in l.split("\t")[0]]
+        self.assertEqual(2, len(books), "half on books, half on the base: %r" % mrows)
+        self.assertIn("3 concurrent rows", "\n".join(r.stdout.splitlines()), r.stdout[-300:])
+
+    def test_the_gate_list_carries_the_three_new_questions(self):
+        lst = re.search(r'(?m)^GATE_LIST="([^"]+)"$', SH)
+        names = lst.group(1).split()
+        for g in ("cold", "thrash", "mixed"):
+            self.assertIn(g, names, names)
+        self.assertLess(names.index("cold"), names.index("thrash"),
+                        "the cold hit is asked per book, inside the loop, before the fan-outs")
+        self.assertIn('gate cold SKIP "contrast arm', SH)
+        self.assertIn('gate "cold$tag" "$st" "$det"', SH,
+                      "the cold verdict is emitted under the per-book name, one row per book, not once for the arm")
+        self.assertIn('gate thrash SKIP "one book cannot thrash', SH, "one book SKIPs the wide batch rather than passing it")
+        self.assertIn('gate mixed SKIP "one book', SH)
+
+
 class TheBooks(unittest.TestCase):
     """Several adapters, one launch: the caps are three numbers, and a row has to say which book it is about.
 

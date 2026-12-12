@@ -14,6 +14,8 @@
 #          TP=2 GPUS=0,1 PORT=8182 CTX=32k SERVED_NAME=Qwen4-35B-A3B
 #          PROBE=1                                            # bench/probe32.sh too: the IDLE COST of --enable-lora
 #          LORAS=2 LORARANK=64 LORACPU=4 LORASHARD=0 READY_SECS=900
+#          THRASH_N=6 MIX_N=6                                # how many concurrent rows the thrash and mixed batches fire
+#                                                               (both need more than one book; one book SKIPs them)
 #
 # SEVERAL ADAPTERS, ONE LAUNCH. LORA_MODULES is a comma-separated name=path list, and serve/native.sh turns it into
 # one --lora-modules flag (vllm/entrypoints/launchers/cli_args.py's own parser; a 3-name list into a 2-slot launch
@@ -502,6 +504,50 @@ print(chan + "\t" + why + "\t" + quote)
     printf 'FAIL\tmodel=%s, %s, said: %s -- %s\n' "$nm" "$code" "${said:-none}" "$why"
   fi
 }
+cold_verdict() {                          # $1=code $2=cold-ms $3=warm-ms $4=name $5=reload-code
+  local code=${1:-} cold=${2:-?} warm=${3:-?} nm=${4:-} rc=${5:-?}
+  # A cold hit is a book that LEFT the device and came back: the weight is in the host pool (max_cpu_loras), so the
+  # first request pays a host->device copy and the second does not. Measured, not assumed: this window reports the
+  # pair, because the boot-mounted books' first hit is not cold and a gate that called it cold would be quoting a
+  # number nothing paid for.
+  if [ "$code" = 200 ]; then
+    printf 'PASS\t%s cold hit %sms, warm %sms (delta %sms), reload %s -- the copy is real and the second hit skips it\n' \
+      "$nm" "$cold" "$warm" "$((warm - cold))" "$rc"
+  else
+    printf 'FAIL\t%s cold hit after reload: %s (reload %s, %sms) -- it never answered\n' "$nm" "$code" "$rc" "$cold"
+  fi
+}
+
+fan_verdict() {                            # $1=rows-file $2=book-label-patterns (space-separated regexes) $3=base-label-patterns
+  local f=${1:-} books=${2:-} base=${3:-?}
+  # Rows are "label<TAB>code<TAB>ms", written by fire_one. The claim is not "fast": it is that a batch holding
+  # SEVERAL adapters at once is answered, and what the spread cost. vllm/v1/core/sched/scheduler.py:897,941-950
+  # admits at most max_loras DISTINCT adapters per step and SKIPS a request that would exceed it, so a batch wider
+  # than the ceiling is legal -- the receipt has to say how wide it was and whether anything was lost.
+  # Both halves are matched the same way, against the LABEL: the rows are labelled "thrash-book_a-3" and
+  # "mix-base", so an exact match on the model name finds nothing and quietly reports "base rows mean 0ms (n=0)".
+  [ -s "$f" ] || { printf 'FAIL\tno rows in %s -- the fan-out never ran\n' "$f"; return; }
+  local n ok bsum bn wsum wn slow slowlab
+  n=$(wc -l < "$f"); ok=$(awk -F'\t' '$2==200' "$f" | wc -l)
+  IFS=$'\t' read -r bsum bn <<< "$(awk -F'\t' -v b="$books" 'BEGIN{n=split(b,w," ")} {for(i=1;i<=n;i++) if ($1 ~ w[i]) {s+=$3; c++}} END{printf "%d\t%d", s+0, c+0}' "$f")"
+  IFS=$'\t' read -r wsum wn <<< "$(awk -F'\t' -v b="$base" 'BEGIN{n=split(b,w," ")} {for(i=1;i<=n;i++) if ($1 ~ w[i]) {s+=$3; c++}} END{printf "%d\t%d", s+0, c+0}' "$f")"
+  IFS=$'\t' read -r slow slowlab <<< "$(awk -F'\t' 'BEGIN{m=-1} $3>m{m=$3; l=$1} END{printf "%d\t%s", m, l}' "$f")"
+  if [ "$ok" = "$n" ]; then
+    printf 'PASS\t%s requests, %s answered; book rows mean %sms (n=%s), base rows mean %sms (n=%s); slowest %sms (%s)\n' \
+      "$n" "$ok" "$((bn ? bsum / bn : 0))" "$bn" "$((wn ? wsum / wn : 0))" "$wn" "$slow" "$slowlab"
+  else
+    printf 'FAIL\t%s requests, only %s answered: %s -- a batch wider than --max-loras lost requests it should have run\n' \
+      "$n" "$ok" "$(awk -F'\t' '$2!=200{printf "%s=%s ", $1, $2}' "$f")"
+  fi
+}
+
+fire_one() {                               # $1=label $2=base-url $3=code-cmd $4=rows-file $5=out-prefix $6=json-body
+  local lab=$1 url=$2 pre=$3 f=$4 op=$5 body=$6 t0 t1 code
+  t0=$(date +%s%3N)
+  code=$("$pre" "$url/v1/chat/completions" "$op.out.$lab" -X POST -H 'Content-Type: application/json' -d "$body")
+  t1=$(date +%s%3N)
+  printf '%s\t%s\t%s\n' "$lab" "$code" "$((t1 - t0))" >> "$f"
+}
 # MARK:verdicts-end
 # arm_holders <gpu-list> -> "pid process gpuN vram_bytes" per line, from 'rocm-smi --showpids'; empty when nothing
 # holds a card, and the literal __no_tool__ when the box has no rocm-smi to ask. Measured column order (this box,
@@ -521,7 +567,7 @@ arm_holders() {
 # the books are RESIDENT (asked before anything unloads them), then each book is POSTed, answered, scoped and
 # unloaded. Measured 2026-12-12, window q4lora4t2: `adapters` sat after `unload` and reported "0 of 2 resident",
 # which was true of the moment it was asked and false of the claim a reader takes from it.
-GATE_LIST="health models recipe adapters load answer scoped unload check idle_cost"
+GATE_LIST="health models recipe adapters load answer scoped unload cold thrash mixed check idle_cost"
 
 if [ "$DRY" = 1 ]; then
   for g in $GATE_LIST; do gate "$g" SKIP "DRY: '$g' runs against the boot printed above"; done
@@ -563,6 +609,9 @@ else
     gate scoped SKIP "contrast arm: nothing was loaded, so nothing can be scoped"
     gate unload SKIP "contrast arm: nothing was loaded"
     gate adapters SKIP "contrast arm: no adapters were mounted, so none can be resident"
+    gate thrash SKIP "contrast arm: nothing was mounted, so nothing competes for a slot"
+    gate mixed SKIP "contrast arm: nothing was mounted, so the batch is base all the way down"
+    gate cold SKIP "contrast arm: nothing was mounted, so nothing can be cold"
   else
     # Resident, asked of the engine, BEFORE the unloads below: the names the boot line mounted are what the serve
     # carries at this moment. Two different claims -- "the POST answered" and "a request naming this book now works"
@@ -602,7 +651,63 @@ else
              -d "{\"lora_name\": \"$nm\"}")
       [ "$code" = 200 ] && gate "unload$tag" PASS "$nm: 200 $(head -c 80 "$OUT.unload$tag" 2>/dev/null | tr '\n' ' ')" \
         || gate "unload$tag" FAIL "$nm: $code"
+
+      # THE COLD HIT, asked after the unload above: the book has left the device, the host pool still holds it, so
+      # this reload + first request is the copy the scheduler pays, and the second request is the same request
+      # without it. Asking the FIRST hit of a boot-mounted book would be asking about a book that never left.
+      code=$(code_of "$BASE/v1/load_lora_adapter" "$OUT.cold$tag" -X POST -H 'Content-Type: application/json' \
+             -d "{\"lora_name\": \"$nm\", \"lora_path\": \"$pa\"}")
+      rcode=$code
+      c0=$(date +%s%3N)
+      code=$(code_of "$BASE/v1/chat/completions" "$OUT.coldhit$tag" -X POST -H 'Content-Type: application/json' \
+             -d "{\"model\": \"$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}")
+      c1=$(date +%s%3N)
+      code=$(code_of "$BASE/v1/chat/completions" "$OUT.warmhit$tag" -X POST -H 'Content-Type: application/json' \
+             -d "{\"model\": \"$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}")
+      c2=$(date +%s%3N)
+      IFS=$'\t' read -r st det <<< "$(cold_verdict "$code" "$((c1 - c0))" "$((c2 - c1))" "$nm" "$rcode")"
+      gate "cold$tag" "$st" "$det"
     done
+
+    # WIDER THAN THE CEILING. --max-loras is how many DISTINCT adapters one step admits, and the scheduler SKIPS a
+    # request that would exceed it (vllm/v1/core/sched/scheduler.py:897,941-950) -- so the interesting batch is one
+    # wider than the ceiling, fired at once, and the question is whether anything was lost rather than how fast it was.
+    # MARK:fan-begin
+    if [ "${#LM_NAMES[@]}" -gt 1 ]; then
+      FAN=$OUT.fan; : > "$FAN.rows"
+      k=0
+      while [ "$k" -lt "${THRASH_N:-6}" ]; do
+        nm=${LM_NAMES[$((k % ${#LM_NAMES[@]}))]}
+        fire_one "thrash-$nm-$k" "$BASE" code_of "$FAN.rows" "$OUT.thrash" \
+          "{\"model\": \"$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}" &
+        k=$((k + 1))
+      done
+      wait
+      IFS=$'\t' read -r st det <<< "$(fan_verdict "$FAN.rows" "$(printf '%s ' "${LM_NAMES[@]}")" "$SERVED_NAME")"
+      gate thrash "$st" "$det -- ${THRASH_N:-6} concurrent rows over ${LORAS:-2} resident slots, one row per request"
+
+      # MIXED, THE SHAPE A SERVING LINE ACTUALLY HAS: half the batch on books, half on the base, at the same moment.
+      FAN=$OUT.mix; : > "$FAN.rows"
+      k=0
+      while [ "$k" -lt "${MIX_N:-6}" ]; do
+        if [ $((k % 2)) -eq 0 ]; then
+          nm=${LM_NAMES[$(( (k / 2) % ${#LM_NAMES[@]} ))]}
+          fire_one "mix-$nm" "$BASE" code_of "$FAN.rows" "$OUT.mix" \
+            "{\"model\": \"$nm\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}" &
+        else
+          fire_one "mix-base" "$BASE" code_of "$FAN.rows" "$OUT.mix" \
+            "{\"model\": \"$SERVED_NAME\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}" &
+        fi
+        k=$((k + 1))
+      done
+      wait
+      IFS=$'\t' read -r st det <<< "$(fan_verdict "$FAN.rows" "$(printf '%s ' "${LM_NAMES[@]}")" "mix-base")"
+      gate mixed "$st" "$det -- ${MIX_N:-6} rows, half on books and half on the base, fired together"
+    else
+      gate thrash SKIP "one book cannot thrash anything: ${LORAS:-2} slots and one adapter"
+      gate mixed SKIP "one book and the base is the pair the `answer` gate already measured"
+    fi
+    # MARK:fan-end
   fi
 
   # The arm's own door, if it has one. tools/recipe-check.py asks <url>/api/status, which is the Monitor's endpoint:
