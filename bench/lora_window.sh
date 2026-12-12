@@ -6,6 +6,10 @@
 #          DRY=1 bash bench/lora_window.sh                   # the whole plan; pre-flight runs, nothing is touched
 #          STOP_ACK=1 ...                                     # REQUIRED to stop production (see "the clock" below)
 #          ADAPTER=<dir|zip|tar.gz>                           # checked in pre-flight, boot-mounted as LORA_MODULES
+#                                                               (LORA_MOUNT=0 checks it and mounts nothing)
+#          LORA_FLAG=0                                        # the SAME arm without --enable-lora: the contrast
+#                                                               idle_cost is measured against, not against TP4
+#          LORA_NAME=<n> LORA_PATH=<p>                         # what the adapter gates POST, apart from the mount
 #          KEEP=1                                             # leave the test engine up at the end (no restore)
 #          TP=1 GPUS=0 PORT=8182 CTX=32k SERVED_NAME=Qwen4-35B-A3B
 #          PROBE=1                                            # bench/probe32.sh too: the IDLE COST of --enable-lora
@@ -77,6 +81,18 @@ KEEP=${KEEP:-0}
 PROBE=${PROBE:-0}
 ADAPTER=${ADAPTER:-}
 LORA_MODULES=${LORA_MODULES:-}
+# LORA_FLAG=0 boots the SAME arm without --enable-lora. Without a contrast arm, idle_cost's only comparison is
+# production's TP4 receipt, and the difference it measures is TP, not the flag: probe32 on a TP1 serve reads roughly
+# a quarter of TP4's aggregate whatever the flag costs. The contrast arm's line gate asserts the four flags are
+# ABSENT, so it fails rather than quietly reporting the same arm twice.
+LORA_FLAG=${LORA_FLAG:-1}
+# LORA_MOUNT=0 pre-flights ADAPTER but boots without --lora-modules, so the boot proves --enable-lora alone and the
+# adapter's arrival is hot-mount's doing. Mounting it at boot as well puts any failure of the model's own lora
+# support IN FRONT OF the hot-mount evidence: a boot that dies proves less than a serve that loads one on demand.
+LORA_MOUNT=${LORA_MOUNT:-1}
+# What the adapter gates POST, set independently of the boot mount (LORA_MODULES is both, when it is set).
+LORA_NAME=${LORA_NAME:-}
+LORA_PATH=${LORA_PATH:-}
 TP=${TP:-1}
 GPUS=${GPUS:-0}
 # 8182, not 8181: this box's MONITOR is 8181 (native.env's WEBUI_PORT), and native.sh's port map REFUSES a launch
@@ -96,6 +112,7 @@ READY_SECS=${READY_SECS:-900}
 CHECK_ENGINE=${CHECK_ENGINE:-http://127.0.0.1:8180}
 BASE=http://127.0.0.1:$PORT
 META=$HOME/r9700-web-meta-$PORT.json
+PATH_IN_SEEN=${LORA_NAME:-}                                 # what the adapter gates were aimed at, for the receipt
 PROMPT='Say the first word of every Qwen Bloop in one line.'
 
 say() { printf '  %-14s %s\n' "$1" "${2:-}"; }
@@ -129,14 +146,14 @@ if [ -n "$ADAPTER" ]; then
     *) gate lora_check FAIL "could not run (rc=$rc): no such path, no pack, or an unparseable config" ;;
   esac
   [ "$DRY" = 1 ] || cp "$OUT.lora-check.txt" "$OUT/lora-check.txt"
-  [ -n "$LORA_MODULES" ] || LORA_MODULES="$LABEL=$ADAPTER"
+  [ "$LORA_MOUNT" = 1 ] && { [ -n "$LORA_MODULES" ] || LORA_MODULES="$LABEL=$ADAPTER"; }
 else
   gate lora_check SKIP "no ADAPTER=: nothing to check, and LORA_MODULES stays empty (hot-mount route only)"
 fi
 
 # The line this window would boot, byte for byte, next to the line production is running. Both are the launcher's
 # own output -- LORA=1 measured 2026-12-12 adds exactly six tokens (+65 bytes on this box's 1000-byte line).
-LORA=1 TP=$TP GPUS=$GPUS PORT=$PORT CTX=$CTX SERVED_NAME=$SERVED_NAME LORAS=$LORAS LORARANK=$LORARANK \
+LORA=$LORA_FLAG TP=$TP GPUS=$GPUS PORT=$PORT CTX=$CTX SERVED_NAME=$SERVED_NAME LORAS=$LORAS LORARANK=$LORARANK \
   LORACPU=$LORACPU WEBUI=off DRY=1 FORCE=1 NAME="lora-$LABEL" \
   bash serve/native.sh >"$OUT.line.txt" 2>&1
 LORA_LINE=$(grep -m1 '^launch: ' "$OUT.line.txt" | sed 's/^launch: //')
@@ -146,6 +163,17 @@ for f in --enable-lora --max-loras --max-lora-rank --max-cpu-loras; do
 done
 if [ -z "$LORA_LINE" ]; then
   gate line FAIL "no launch line in $OUT.line.txt"
+elif [ "$LORA_FLAG" = 0 ]; then
+  # The contrast arm's claim is the absence. "PASS, four flags present" here would be the arm measured twice.
+  PRESENT=""
+  for f in --enable-lora --max-loras --max-lora-rank --max-cpu-loras; do
+    printf '%s' "$LORA_LINE" | grep -q -- "$f" && PRESENT="$PRESENT $f"
+done
+  if [ -z "$PRESENT" ]; then
+    gate line PASS "contrast arm: ${#LORA_LINE} bytes, none of the four flags"
+  else
+    gate line FAIL "the contrast arm carries them anyway:$PRESENT"
+  fi
 elif [ -n "$MISSING" ]; then
   gate line FAIL "missing from the boot line:$MISSING"
 else
@@ -170,7 +198,7 @@ fi
 
 # ------------------------------------------------------------------------------------------------------ the boot
 BOOT_ENV=(GPUS=$GPUS TP=$TP PORT=$PORT CTX=$CTX SERVED_NAME=$SERVED_NAME WEBUI=off NAME="lora-$LABEL"
-         LORA=1 LORAS=$LORAS LORARANK=$LORARANK LORACPU=$LORACPU)
+         LORA=$LORA_FLAG LORAS=$LORAS LORARANK=$LORARANK LORACPU=$LORACPU)
 [ -n "$LORA_MODULES" ] && BOOT_ENV+=(LORA_MODULES=$LORA_MODULES)
 if [ "$DRY" = 1 ]; then
   say "boot" "${BOOT_ENV[*]} bash serve/native.sh"
@@ -222,41 +250,48 @@ else
     gate recipe FAIL "no $META -- the launch wrote no recipe file, so nothing can say what booted"
   fi
 
-  PATH_IN=${LORA_MODULES%%=*}
-  ADAPTER_PATH=${LORA_MODULES#*=}
+  PATH_IN=${LORA_NAME:-${LORA_MODULES%%=*}}
+  ADAPTER_PATH=${LORA_PATH:-${LORA_MODULES#*=}}
   [ -n "$ADAPTER_PATH" ] || ADAPTER_PATH=$("$PY" -c "
 import json,glob,os
 cands=[p for p in glob.glob(os.path.expanduser('~/models/lora/*')) if os.path.islink(p) or os.path.isdir(p)]
 print(cands[0] if cands else '')" 2>/dev/null)
   PATH_IN=${PATH_IN:-$(basename "$ADAPTER_PATH")}
-
-  t0=$(date +%s)
-  code=$(code_of -X POST "$BASE/v1/load_lora_adapter" "$OUT.load" -H 'Content-Type: application/json' \
-         -d "{\"lora_name\": \"$PATH_IN\", \"lora_path\": \"$ADAPTER_PATH\"}")
-  t1=$(date +%s)
-  body=$(head -c 120 "$OUT.load" 2>/dev/null)
-  if [ "$code" = 200 ]; then
-    gate load PASS "$((t1 - t0)) s, plain text: $body"
+  PATH_IN_SEEN=$PATH_IN                                     # what the gates were really aimed at, not what was planned
+  if [ "$LORA_FLAG" = 0 ]; then
+    gate load SKIP "contrast arm (LORA_FLAG=0): nothing is asked to load, and the line was proved flagless"
+    gate answer SKIP "contrast arm: the prompt below runs against the base serve, not an adapter"
+    gate scoped SKIP "contrast arm: nothing was loaded, so nothing can be scoped"
+    gate unload SKIP "contrast arm: nothing was loaded"
   else
-    gate load FAIL "$code: $body"
-  fi
+    t0=$(date +%s)
+    code=$(code_of -X POST "$BASE/v1/load_lora_adapter" "$OUT.load" -H 'Content-Type: application/json' \
+           -d "{\"lora_name\": \"$PATH_IN\", \"lora_path\": \"$ADAPTER_PATH\"}")
+    t1=$(date +%s)
+    body=$(head -c 120 "$OUT.load" 2>/dev/null)
+    if [ "$code" = 200 ]; then
+      gate load PASS "$((t1 - t0)) s, plain text: $body"
+    else
+      gate load FAIL "$code: $body"
+    fi
 
-  code=$(code_of -X POST "$BASE/v1/chat/completions" "$OUT.answer" -H 'Content-Type: application/json' \
-         -d "{\"model\": \"$PATH_IN\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 16}")
-  txt=$("$PY" -c "
+    code=$(code_of -X POST "$BASE/v1/chat/completions" "$OUT.answer" -H 'Content-Type: application/json' \
+           -d "{\"model\": \"$PATH_IN\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 16}")
+    txt=$("$PY" -c "
 import json
 try: print((json.load(open('$OUT.answer'))['choices'][0]['message']['content'] or '')[:60].replace('\n',' '))
 except Exception as e: print('(<no answer: %s>)' % e)" 2>/dev/null)
-  [ "$code" = 200 ] && [ -n "$txt" ] && gate answer PASS "200, said: $txt" || gate answer FAIL "$code, said: ${txt:-none}"
+    [ "$code" = 200 ] && [ -n "$txt" ] && gate answer PASS "200, said: $txt" || gate answer FAIL "$code, said: ${txt:-none}"
 
-  code=$(code_of -X POST "$BASE/v1/chat/completions" "$OUT.scoped" -H 'Content-Type: application/json' \
-         -d "{\"model\": \"$SERVED_NAME:$PATH_IN\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}")
-  [ "$code" = 404 ] && gate scoped PASS "base:$PATH_IN -> 404, as the eval harness needs" \
-    || gate scoped FAIL "base:$PATH_IN -> $code (it must be 404: an adapter reachable as base:name is not scoped)"
+    code=$(code_of -X POST "$BASE/v1/chat/completions" "$OUT.scoped" -H 'Content-Type: application/json' \
+           -d "{\"model\": \"$SERVED_NAME:$PATH_IN\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}")
+    [ "$code" = 404 ] && gate scoped PASS "base:$PATH_IN -> 404, as the eval harness needs" \
+      || gate scoped FAIL "base:$PATH_IN -> $code (it must be 404: an adapter reachable as base:name is not scoped)"
 
-  code=$(code_of -X POST "$BASE/v1/unload_lora_adapter" "$OUT.unload" -H 'Content-Type: application/json' \
-         -d "{\"lora_name\": \"$PATH_IN\"}")
-  [ "$code" = 200 ] && gate unload PASS "200: $(head -c 80 "$OUT.unload" 2>/dev/null)" || gate unload FAIL "$code"
+    code=$(code_of -X POST "$BASE/v1/unload_lora_adapter" "$OUT.unload" -H 'Content-Type: application/json' \
+           -d "{\"lora_name\": \"$PATH_IN\"}")
+    [ "$code" = 200 ] && gate unload PASS "200: $(head -c 80 "$OUT.unload" 2>/dev/null)" || gate unload FAIL "$code"
+  fi
 
   if "$PY" tools/recipe-check.py "$BASE" >"$OUT.rc.txt" 2>&1; then
     gate check PASS "tools/recipe-check.py rc=0"
@@ -264,11 +299,26 @@ except Exception as e: print('(<no answer: %s>)' % e)" 2>/dev/null)
     gate check FAIL "rc=$?: $(tail -1 "$OUT.rc.txt")"
   fi
 
+  if [ "$LORA_FLAG" = 0 ]; then
+    code=$(code_of -X POST "$BASE/v1/chat/completions" "$OUT.answer" -H 'Content-Type: application/json' \
+           -d "{\"model\": \"$SERVED_NAME\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 16}")
+    [ "$code" = 200 ] && gate answer PASS "the contrast arm answers on $SERVED_NAME: $code" \
+      || gate answer FAIL "the contrast arm's own serve answered $code"
+  fi
+
   if [ "$PROBE" = 1 ]; then
-    say "idle_cost" "bench/probe32.sh against this engine"
-    PROBE_OUT="$OUT.probe32.txt" bash bench/probe32.sh >/dev/null 2>&1 \
-      && gate idle_cost PASS "probe32 on the LoRA arm; diff it against production's receipt" \
-      || gate idle_cost FAIL "probe32 exited nonzero"
+    say "idle_cost" "bench/probe32.sh against THIS arm on :$PORT, not against the door"
+    # R9K_URL is what bench/bench.py reads (it was hardcoded to the door, which during this window fronts a stopped
+    # engine). And the receipt is counted, not trusted: probe32.sh's own waves swallow a failure -- `cat "$OUT"` is
+    # its last command, so a probe that reached no model at all still exits 0, and `gate idle_cost PASS` would then
+    # report a measurement of nothing. Eight waves are what the script runs: 3x@32x300, 2x@32x1200, 3x@16x300.
+    R9K_URL="$BASE" PROBE_OUT="$OUT.probe32.txt" bash bench/probe32.sh >/dev/null 2>&1
+    waves=$(grep -c 'agg .* tok/s' "$OUT.probe32.txt" 2>/dev/null || true); waves=${waves:-0}
+    if [ "$waves" -ge 8 ]; then
+      gate idle_cost PASS "$waves waves on :$PORT; best $(awk '/agg/{for(i=1;i<=NF;i++)if($i=="agg")print $(i+1)}' "$OUT.probe32.txt" | sort -g | tail -1) tok/s aggregate"
+    else
+      gate idle_cost FAIL "$waves of 8 waves produced a number ($OUT.probe32.txt) -- the probe never reached this arm"
+    fi
   else
     gate idle_cost SKIP "PROBE=0; the price of --enable-lora when idle is unmeasured"
   fi
@@ -299,10 +349,11 @@ fi
 
 # ---------------------------------------------------------------------------------------------------- the receipt
 "$PY" - "$IDX" "$GATES_FILE" "$LABEL" "$TS" "$OUT" "$LOG" "$META" "$T_START" "${T_DOWN:-}" "${T_UP:-0}" \
-       "${T_END:-}" "$PORT" "$TP" "$GPUS" "$CTX" "$SERVED_NAME" "$ADAPTER" "$LORA_MODULES" "$PROBE" "$KEEP" "$DRY" <<'PY'
+       "${T_END:-}" "$PORT" "$TP" "$GPUS" "$CTX" "$SERVED_NAME" "$ADAPTER" "$LORA_MODULES" "$PROBE" "$KEEP" "$DRY" \
+       "$LORA_FLAG" "$LORA_MOUNT" "$PATH_IN_SEEN" <<'PY'
 import json, os, sys, time
 (idx, gates, label, ts, out, log, meta, t0, tdown, tup, tend,
- port, tp, gpus, ctx, served, adapter, modules, probe, keep, dry) = sys.argv[1:]
+ port, tp, gpus, ctx, served, adapter, modules, probe, keep, dry, lora_flag, lora_mount, adapter_seen) = sys.argv[1:]
 rows = []
 for line in open(gates):
     n, s, d = (line.rstrip("\n").split("\t") + ["", "", ""])[:3]
@@ -312,7 +363,8 @@ rec = {
  "label": label, "at": int(time.time()), "when": time.strftime("%Y-%m-%dT%H:%M:%S"), "kind": "lora-window",
  "knobs": {"port": int(port), "tp": int(tp), "gpus": gpus, "ctx": ctx, "served_name": served,
            "adapter": adapter or None, "lora_modules": modules or None, "probe": probe == "1",
-           "keep": keep == "1", "dry": dry == "1", "stop_ack_required": True},
+           "keep": keep == "1", "dry": dry == "1", "stop_ack_required": True,
+           "lora_flag": lora_flag == "1", "lora_mount": lora_mount == "1", "adapter_gates_were_for": adapter_seen},
  "clock": {"pre_flight_s": (int(tdown) - int(t0)) if tdown else None,
            "boot_s": (int(tup) - int(tdown)) if (tup != "0" and tdown) else None,
            "down_total_s": (int(tend) - int(tdown)) if (tend and tdown) else None},

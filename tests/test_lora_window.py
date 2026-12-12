@@ -72,7 +72,8 @@ class ThePlan(unittest.TestCase):
         route absent, which is the whole failure this window exists to disprove."""
         boot = re.search(r"(?m)^BOOT_ENV=\(([^)]*)\)", SH, re.S).group(1)
         toks = boot.split()
-        self.assertIn("LORA=1", toks, f"the boot array is {toks}")
+        self.assertIn("LORA=$LORA_FLAG", toks,
+                      f"the boot array is {toks}: the arm reads the knob, so the contrast arm is the same serve")
         for k in ("LORAS", "LORARANK", "LORACPU"):
             self.assertIn(k, SH, f"{k} is never set on the boot")
         self.assertIn("LORA_MODULES=", SH, "LORA_MODULES is the boot-mounted route; without it only hot-mount is proved")
@@ -89,7 +90,7 @@ class ThePlan(unittest.TestCase):
         # The preview statement: from the first line that STARTS with LORA=1 (the header mentions it too, inside a
         # comment) to the `bash serve/native.sh` that consumes it. A DOTALL `.*` here swallowed the whole script and
         # reported BOOT_ENV, PATH_IN and T_DOWN as launcher knobs.
-        at = re.search(r"(?m)^LORA=1 ", SH)
+        at = re.search(r"(?m)^LORA=\$LORA_FLAG ", SH)
         self.assertIsNotNone(at, "no DRY preview line to read")
         region = SH[at.start():SH.index("bash serve/native.sh", at.start())]
         passed |= {m.group(1) for tok in region.split()
@@ -120,6 +121,55 @@ class ThePlan(unittest.TestCase):
         self.assertIn("launch: ", r.stdout, f"PORT={port} got no launch line against the box's own map:\n"
                                             + (r.stdout + r.stderr)[-400:])
         self.assertNotIn("the port map says no", r.stdout + r.stderr)
+
+class TheContrastArm(unittest.TestCase):
+    """idle_cost is a claim about --enable-lora, and a claim needs the other side of it.
+
+    Without LORA_FLAG=0 the only comparison available is production's TP4 receipt, and the difference it measures is
+    TP, not the flag. And a probe that reached no model at all must not report as a measurement.
+    """
+
+    def test_the_contrast_arm_boots_the_same_serve_without_the_flag(self):
+        self.assertIn("LORA_FLAG=${LORA_FLAG:-1}", SH, "the arm carries the flag unless told otherwise")
+        boot = re.search(r"(?m)^BOOT_ENV=\(([^)]*)\)", SH, re.S).group(1)
+        self.assertIn("LORA=$LORA_FLAG", boot.split(), "the boot reads the knob, so the contrast arm is the same arm")
+
+    def test_the_contrast_arm_s_line_gate_demands_the_absence(self):
+        m = re.search(r'elif \[ "\$LORA_FLAG" = 0 \]; then(.*?)^elif', SH, re.S | re.M)
+        self.assertIsNotNone(m, "no contrast branch in the line gate")
+        self.assertIn('--enable-lora', m.group(1))
+        self.assertIn("gate line FAIL", m.group(1),
+                      "a contrast arm that carries the flags must fail, not report the same arm twice")
+        self.assertIn("none of the four flags", m.group(1), "the PASS says what was proved: absence")
+
+    def test_the_probe_is_aimed_at_the_arm_and_counted(self):
+        self.assertIn('R9K_URL="$BASE"', SH, "the probe must read this arm's port; bench.py's default is the door")
+        m = re.search(r'waves=\$\(grep -c .*\$OUT.probe32.txt.*', SH)
+        self.assertIsNotNone(m, "the receipt's waves are not counted")
+        self.assertIn('-ge 8', SH, "eight waves: 3x@32x300, 2x@32x1200, 3x@16x300")
+        self.assertIn("gate idle_cost FAIL", SH)
+        self.assertNotIn('gate idle_cost PASS "probe32 on the LoRA arm', SH,
+                         "the version that trusted probe32.sh's exit status, which is its cat")
+
+    def test_bench_reads_the_same_knob(self):
+        bench = (ROOT / "bench" / "bench.py").read_text()
+        self.assertIn('os.environ.get("R9K_URL"', bench,
+                      "bench.py hardcoded the door: during a window that fronts a stopped engine")
+        self.assertIn('http://localhost:8080', bench, "the default must not move -- other tools read this file")
+
+
+class TheMountKnobs(unittest.TestCase):
+    """Boot-mounting and hot-mounting prove different things, and the boot-mount failure hides the hot-mount answer."""
+
+    def test_the_mount_can_be_declined(self):
+        self.assertIn("LORA_MOUNT=${LORA_MOUNT:-1}", SH)
+        self.assertIn('[ "$LORA_MOUNT" = 1 ] &&', SH, "the pre-flight's mount is conditional, not automatic")
+
+    def test_the_adapter_gates_can_be_pointed_without_mounting(self):
+        self.assertIn("PATH_IN=${LORA_NAME:-", SH)
+        self.assertIn("ADAPTER_PATH=${LORA_PATH:-", SH)
+        self.assertIn("PATH_IN_SEEN=$PATH_IN", SH, "the receipt names what the gates were aimed at")
+
 
 class TheGates(unittest.TestCase):
     def test_the_negative_gate_is_there(self):

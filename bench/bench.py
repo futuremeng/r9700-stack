@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 import os, sys, time, json, urllib.request, threading, statistics
-BASE="http://localhost:8080/v1/chat/completions"
+# R9K_URL, the same knob bench/mm_ocr_ab.py reads, so "which serve" has one name in this tree. It was hardcoded to
+# the door, and the door is not the arm: bench/lora_window.sh boots its arm on :8182 while production's engine sits
+# stopped on :8180, so a probe32 run by that window measured the door fronting a stopped engine. The default is the
+# door, as before, so nothing that reads it unchanged moves.
+BASE=os.environ.get("R9K_URL", "http://localhost:8080").rstrip("/") + "/v1/chat/completions"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from served_model import resolve          # the model name comes from the serve, never from this file
 MODEL=resolve(BASE)
