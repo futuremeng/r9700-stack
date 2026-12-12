@@ -54,7 +54,18 @@ ENV_NS = re.compile(r"^(R9K_|R9700_)")
 # ... except the Monitor's own plumbing. R9K_WEB_* and R9700_WEBUI_* decide where a page listens and which journal
 # it appends to; they do not change what the engine measures, and the launcher exports them for the page after the
 # recipe file is written, so comparing them would report a difference that is only the order of the script.
-ENV_PAGE = re.compile(r"^(R9K_WEB_|R9700_WEBUI_)")
+# R9K_FLEET and R9K_GATE_URL are the same class one script over: serve/webui.sh:60-61 sets both from this box's
+# port map (`$(r9k_sidecar_state)` and the DOOR port), no launcher sets them, and neither decides which kernel runs.
+# Measured 2026-12-12 on a healthy box: the env of the process that ANSWERED /api/status is the pages sidecar's
+# (pid 2510646, webui.py --port 8181), so those two names arrived on the live side only, and the gate reported
+# "2 environment knob(s) differ ... env:R9K_FLEET: this tree says None, the live serve says engine=/v1/embeddings=
+# http://127.0.0.1:8091/state.json,..." -- a deviation between two SCRIPTS, not between a tree and a serve, and
+# rc=1 out of a box that was fine. The exclusion is per name rather than a harvest of webui.sh's env: the live side
+# is whatever process answered, which on this box is the page and on an engine-only box is the engine, and a name
+# the tree never sets cannot be a deviation on one and a match on the other. (The `.+` is not decoration: a bare
+# `R9K_WEB_` inside an anchored alternation stopped matching R9K_WEB_BIND at all, and the very next run traded two
+# false deviations for a third -- R9700_WEBUI_JOURNAL -- instead of removing them.)
+ENV_PAGE = re.compile(r"^(R9K_WEB_.+|R9700_WEBUI_.+|R9K_FLEET|R9K_GATE_URL)$")
 # Same rule the page uses: a name that looks like a credential is compared for presence only, and its value never
 # reaches this tool's output.
 SECRET = re.compile(r"KEY|TOKEN|SECRET|PASS|CRED|AUTH", re.I)

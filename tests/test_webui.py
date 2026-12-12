@@ -2837,6 +2837,30 @@ ck("a name the launcher exports that the process does not have is caught as well
 ck("the Monitor's own plumbing is not a measurement knob: R9K_WEB_* / R9700_WEBUI_* are excluded on both sides",
    rc.compare_env({**_PE, "R9K_WEB_BIND": "0.0.0.0"}, {**_PE, "R9700_WEBUI_JOURNAL": "/x.jsonl"}, {}) == [],
    str(rc.compare_env({**_PE, "R9K_WEB_BIND": "0.0.0.0"}, {**_PE, "R9700_WEBUI_JOURNAL": "/x.jsonl"}, {})))
+# ... and two more names one script over. Measured on a healthy box, 2026-12-12: the env of the process that
+# ANSWERED /api/status is the pages sidecar's (webui.py --port 8181), whose launcher (serve/webui.sh:60-61) sets
+# R9K_FLEET and R9K_GATE_URL from this box's port map. No launcher sets them, so the gate reported a deviation
+# between two SCRIPTS -- "2 environment knob(s) differ ... this tree says None" -- and rc=1 out of a box that was
+# fine. Neither name decides which kernel runs, which is the test the other four pass.
+ck("the page's own sidecar plumbing is not a measurement knob either: R9K_FLEET / R9K_GATE_URL, set by serve/webui.sh\n"
+   "   from the port map, are excluded on the live side too",
+   rc.compare_env(_PE, {**_PE, "R9K_FLEET": "/v1/embeddings=http://127.0.0.1:8091/state.json",
+                        "R9K_GATE_URL": "http://127.0.0.1:8080/api/gate"}, {}) == [],
+   str(rc.compare_env(_PE, {**_PE, "R9K_FLEET": "/x", "R9K_GATE_URL": "http://y"}, {})))
+ck("...while the names beside them are still compared (the exclusion is per name, and an anchored alternation with a\n"
+   "   bare prefix stops matching R9K_WEB_BIND -- measured: it traded two false deviations for a third)",
+   [d["key"] for d in rc.compare_env(_PE, {**_PE, "R9K_FLEET_TTL": "3"}, {})] == ["env:R9K_FLEET_TTL"]
+   and rc.ENV_PAGE.match("R9K_WEB_BIND") and rc.ENV_PAGE.match("R9700_WEBUI_JOURNAL")
+   and rc.ENV_PAGE.match("R9K_FLEET") and rc.ENV_PAGE.match("R9K_GATE_URL")
+   and not rc.ENV_PAGE.match("R9K_FLEET_TTL") and not rc.ENV_PAGE.match("R9K_GATE_URLS")
+   and not rc.ENV_PAGE.match("R9K_FP8_MOE_TO_MXFP4"),
+   "the shapes each way")
+ck("...and serve/webui.sh really does set the two it excludes (the exclusion is a claim about that script, not a\n"
+   "   list this file remembers)",
+   'export R9K_FLEET=${R9K_FLEET:-$(r9k_sidecar_state)}' in (Path(ROOT) / "serve" / "webui.sh").read_text()
+   and 'export R9K_GATE_URL=${R9K_GATE_URL:-http://127.0.0.1:$(r9k_port DOOR)/api/gate}'
+   in (Path(ROOT) / "serve" / "webui.sh").read_text(),
+   "webui.sh:60-61")
 ck("a credential is compared for presence only and its value never reaches the report",
    rc.compare_env({**_PE, "R9K_TOKEN": "s3cr3t"}, {**_PE, "~R9K_TOKEN": ""}, {}) == []
    and "s3cr3t" not in json.dumps(rc.compare_env({**_PE, "R9K_TOKEN": "s3cr3t"},
