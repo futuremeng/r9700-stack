@@ -419,3 +419,76 @@ contrast is deliberately SAME-shape: q4lora4r1 at (1×32) unsharded and q4lora4s
 device delta, so the only variable between the two logs is the flag. Production's own witness, taken before the stop,
 is `Shmem` **54–57 GiB** with `available` 21 GiB and swap 6 GiB used — which is why the threshold is 62 and not "the
 number looks small": on this box a large `shared` is the normal state, not the symptom.
+
+## 10. What the window measured (arm `q4lora4s`, 2026-12-12 12:56:22 → 13:10), and the four defects it exposed
+
+Receipts `bench/results/lora-window-q4lora4s-20261212-125622`, boot log
+`~/logs/lora-window-q4lora4s-20261212-125622.log`, window log `~/logs/window-q4lora4s.log`, host witness
+`~/logs/hostmem-q4lora4s.txt` (122 samples). Production down at 12:56:52 after 30 s of pre-flight.
+
+**The prediction sheet, read against the measurement.**
+
+| what | §9 predicted | measured | verdict |
+|---|---|---|---|
+| Model loading (×4 TP ranks) | 12.07 GiB, band 11.5–13.0 | **12.86 GiB** (49.3–49.6 s each rank) | band held, at its top |
+| KV cache | 13.7 GiB, band 13.0–14.5 | **12.9 GiB** | **under band** |
+| KV tokens | 1,595,985 @32,768 | **1,391,957 @32,768** | −12.8 % |
+| host `Shmem` at capture | ≤62 GiB; falsifier >68 | **75 GiB, `avail` 0, swap 7 GiB** (13:01:48; **25 samples above 68 GiB**, ≈4 min) | **falsified, and it survived anyway** |
+| `lora_check` | 10/10 targets, ≤177 leaves | **10/10, 177 leaves** | held |
+
+So `--fully-sharded-loras` did exactly what the device arithmetic says — the flag is worth 4.22 GiB of *device* —
+and **nothing** for the host: `Shmem` reached the same **75 GiB** as the (1×32) unsharded arm that died on `-9`, at
+`avail=0`, on a 93 GiB box with production stopped. §9's falsifier fired and the second `-9` did not follow, which
+means the box rode the swap out (7 GiB of 8.4 used) rather than the peak being benign. Two witnesses agree on the
+peak to the second: `~/logs/hostmem-q4lora4s.txt` (120 samples, this window) and `~/logs/hostmem2-q4lora4tp2.txt`
+(2,721 samples, still running from the 08:01 window) both read `Shmem=75G avail=0G` at 13:01:48–13:01:50. The next
+lever is therefore host-side, not the flag: the mxfp4 convert cache, `/dev/shm` (6.70 GiB cap), or a shorter
+`CGSIZES` (`serve/native.sh:79` default `1,2,…,256`, sixteen sizes).
+
+**Four defects, each with the sentence that exposed it.**
+
+1. **`code_of`'s `$1` is the URL, and five call sites passed `-X POST` first.** `code_of() { curl -s -o "$2" -w
+   '%{http_code}' "${@:3}" "$1" 2>"$2.err" || echo 000; }` — with `code_of -X POST "$BASE/v1/load_lora_adapter"
+   "$OUT.load"` curl read `-o POST`, took the out-file as a SECOND url, met the trailing `-X` with
+   `curl: option -X: requires parameter`, printed nothing, and `|| echo 000` handed it back as a code. Result:
+   `load`, `answer`, `scoped`, `unload` all FAIL "000 -- (no stderr)" while `health` and `models` read 200 on the same
+   base. No `.err` travelled into the receipt; the reason sat in **`./POST.err` in the repo root** (100 B:
+   `curl: option -X: requires parameter`). "000 with (no stderr) means the request was never sent" was the rule; the
+   rule was satisfied four times over and each gate read it as an engine answer. Fixed: the guard names a URL in the
+   out-file slot **on stderr** (a guard that complains on stdout hands its prose back as the code), all five sites
+   were re-ordered, and `tests/test_lora_window.py` CALLS the function both ways — the well-ordered call must reach
+   curl, the shifted one must print nothing and say "not an out-file".
+2. **The window leaked `META` into the tmux server, and production's Monitor wore the arm's recipe.** `native.env:83`
+   names `META`; `serve/lib/localenv.sh` sources it under `set -a`, so `META` was ALREADY exported when this window
+   reassigned it — and a reassignment keeps the export attribute (`. serve/lib/localenv.sh; META=/x/y.json; export -p |
+   grep -c "^declare -x META"` → **1**). `setup.py::launcher_env()` harvests every `${NAME}` it finds in
+   `serve/native.sh` and passes those to `tmux new-session -e`, so `META=…8182.json` landed in the SERVER's
+   environment, travelled through `arm_watch()`'s `env=dict(os.environ, …)` into the restore, and `serve/webui.sh:79`
+   `[ -n "$META" ] && ARGS+=(--meta "$META")` took it verbatim. Production came up healthy and its door described the
+   arm: `maxlen 32768`, `lora.enable_lora true`, `boot_modules ["book_a"]` beside an engine serving `262144` with
+   `lora False`. `tools/recipe-check.py` caught it (rc=1, "21 environment knob(s) differ" then the two measured knobs);
+   **the window's own `restore_check` did not, because it asks the ENGINE's page, which was right.** Repaired by hand
+   (`tmux set-environment -gu META` — one name per call, `-gu META -gu X` is "too many arguments"), then the sidecar
+   was restarted with the ENGINE's own harvested env (34 names) → `recipe-check` rc=0. Now: the scrub reads `BOOT_ENV`'s
+   own names plus the ones `native.sh` derives, the server's copies are cleared one `-u` at a time, and the new `pages`
+   gate reads `/proc/<pid>/cmdline` of the sidecar and says which recipe file the Monitor would publish.
+3. **The `check` gate asked "is this the PRODUCTION recipe?" of an arm.** rc=1 with seven flags and two knobs differing
+   is what an arm with `--enable-lora` is *for*; the gate read the LAST line of `recipe-check`'s output, which was the
+   exposure note `the engine on :8180 no answer` — a sentence about production, down for the whole window — and it
+   travelled into the receipt as the arm's reason. Now it COUNTS: deviations whose key is one this window set (or a fact
+   about the production it stopped) PASS with the count; anything else FAILs naming the offender. An empty receipt is a
+   FAIL, not a pass — `foreign = 0` alone was the needle that passed.
+4. **The header disagreed with its own pre-flight.** `adapter (none: the mechanism runs on whatever is in $LORA_DIR)`
+   on line 5, above a pre-flight that listed `[book_a] … 104.70 MiB, sha256 9b0b37…` and PASSED, in the same run. The
+   header read the scalar `$ADAPTER`; the mount list is `$LORA_MODULES`.
+
+**What the arm proved, and what is still missing.** The shard flag survives CUDA-graph capture at TP4 with two books'
+slots on the card (recipe `{"enable_lora": true, "max_loras": 2, "max_lora_rank": 64, "max_cpu_loras": 4,
+"fully_sharded": true, "boot_modules": ["book_a"]}`), `adapters` PASS "1 of 1 named on
+http://127.0.0.1:8182/v1/models: book_a", and no second `-9`. Still missing, all four blocked by defect 1: cold-adapter
+first-hit latency, thrash when books exceed `--max-loras`, mixed-batch vs pure-base throughput, and the numeric proof
+of the delta (needs `--enforce-eager`). `idle_cost`'s pair is still empty (`LORA_FLAG=0` never measured on the same
+shape).
+
+**Next.** Re-spend `q4lora4s` (or `q4lora2r1` at TP2 first, which served on 17.50 GiB of weights and never needed the
+shard flag) with the gates repaired; the host bound is written again off `~/logs/hostmem-q4lora4s.txt`, not off §9.
