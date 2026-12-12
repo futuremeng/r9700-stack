@@ -124,17 +124,8 @@ export LOCAL_ENV_DROP
 _LORA_DROP_IN=${LOCAL_ENV_DROP:-}
 LOCAL_ENV_DROP=${_LORA_DROP_IN% PORT}                       # the caller's own list, not this window's addition
 export LOCAL_ENV_DROP
-# The arm's knobs are the window's business, not the restore's. Measured 2026-12-12, twice, in one window:
-#   (a) the exported LOCAL_ENV_DROP went with `bash setup.sh --launch native`, so the restore dropped PORT too, the
-#       file's 8180 never arrived, native.sh fell back to its repo default 8080 -- THE DOOR'S PORT -- and production
-#       came up as "OSError: [Errno 98] Address already in use" behind a running gateway;
-#   (b) the same leak in the other direction: R9K_FP8_MOE_TO_MXFP4=0, set to give the arm its LoRA-capable MoE,
-#       would have been handed to production, whose record says 1. That is the ten-deviations shape again
-#       (bench/relaunch.sh, see the header), arriving through the window's own environment.
-# So the restore runs with the arm's knobs unset and the file's facts back in charge. The window keeps its own copy
-# for the receipt, which reads os.environ at the end and needs the very names the restore declines.
-RESTORE_UNSET=$(env | sed -nE 's/^(R9K_[A-Z0-9_]+)=.*/-u \1/p' | tr '\n' ' ')
-RESTORE_UNSET="$RESTORE_UNSET -u LOCAL_ENV_DROP -u PORT -u LORA -u LORAS -u LORARANK -u LORACPU -u LORA_MODULES"
+# The arm's knobs are the window's business, not the restore's -- see the note beside BOOT_ENV, where the scrub is
+# built, because the scrub is built FROM BOOT_ENV and cannot be built before it.
 
 PY=${PY:-python3}
 LABEL=${1:-lora}
@@ -361,6 +352,34 @@ fi
 BOOT_ENV=(GPUS=$GPUS TP=$TP PORT=$PORT CTX=$CTX SERVED_NAME=$SERVED_NAME WEBUI=$ARM_WEBUI NAME="lora-$LABEL"
          LORA=$LORA_FLAG LORAS=$LORAS LORARANK=$LORARANK LORACPU=$LORACPU LORASHARD=$LORASHARD)
 [ -n "$LORA_MODULES" ] && BOOT_ENV+=(LORA_MODULES=$LORA_MODULES)
+
+# The arm's knobs are the window's business, not the restore's. Measured 2026-12-12, three times, in three windows:
+#   (a) the exported LOCAL_ENV_DROP went with `bash setup.sh --launch native`, so the restore dropped PORT too, the
+#       file's 8180 never arrived, native.sh fell back to its repo default 8080 -- THE DOOR'S PORT -- and production
+#       came up as "OSError: [Errno 98] Address already in use" behind a running gateway;
+#   (b) the same leak in the other direction: R9K_FP8_MOE_TO_MXFP4=0, set to give the arm its LoRA-capable MoE,
+#       would have been handed to production, whose record says 1. That is the ten-deviations shape again
+#       (bench/relaunch.sh, see the header), arriving through the window's own environment;
+#   (c) window q4lora4s, 2026-12-12: the scrub named nine knobs by hand and the family had since grown. META is the
+#       one that cost production its Monitor. serve/lib/localenv.sh sources native.env under `set -a` and exports what
+#       it supplies, and native.env:83 names META -- so META was ALREADY exported when this window reassigned it, and
+#       a reassignment keeps the export attribute. setup.py's launcher_env() harvests every ${NAME} it finds in
+#       serve/native.sh and passes those to `tmux new-session -e`, so META=...8182.json landed in the tmux server's
+#       own environment; arm_watch() spawns setup.py --watch with env=dict(os.environ, ...) and the Monitor sidecar
+#       inherits it, and serve/webui.sh's `[ -n "$META" ] && ARGS+=(--meta "$META")` takes it VERBATIM. Production came
+#       up healthy and its door then described the arm: meta.maxlen 32768, lora.enable_lora true, boot_modules
+#       [book_a]. tools/recipe-check.py saw it (rc=1, two measured knobs differ); this window's own restore_check did
+#       not, because it asks the ENGINE's page, which was right. Hence the family rather than a hand-list -- the boot
+#       line's own names, plus the ones serve/native.sh derives from them -- and the tmux server's copies cleared the
+#       same way, one -u per call (`tmux set-environment -gu META -gu X` is "too many arguments").
+# So the restore runs with the arm's knobs unset and the file's facts back in charge. The window keeps its own copy
+# for the receipt, which reads os.environ at the end and needs the very names the restore declines.
+RESTORE_UNSET=$(env | sed -nE 's/^(R9K_[A-Z0-9_]+)=.*/-u \1/p' | tr '\n' ' ')
+RESTORE_UNSET="$RESTORE_UNSET -u LOCAL_ENV_DROP -u PORT -u LORA -u LORAS -u LORARANK -u LORACPU -u LORA_MODULES"
+RESTORE_NAMES=$(printf '%s\n' "${BOOT_ENV[@]}" | sed -E 's/=.*//' | sort -u)
+for n in META WEBUI_META WEBUI_PORT JOURNAL_ATTACH R9700_WEBUI_JOURNAL; do RESTORE_NAMES="$RESTORE_NAMES $n"; done
+RESTORE_NAMES=$(printf '%s' "$RESTORE_NAMES" | tr ' ' '\n' | sort -u)
+for n in $RESTORE_NAMES; do RESTORE_UNSET="$RESTORE_UNSET -u $n"; done
 if [ "$DRY" = 1 ]; then
   say "boot" "${BOOT_ENV[*]} bash serve/native.sh"
 elif [ "$STOP_ACK" != 1 ]; then
@@ -430,12 +449,15 @@ GATE_LIST="health models recipe load answer scoped unload check adapters idle_co
 if [ "$DRY" = 1 ]; then
   for g in $GATE_LIST; do gate "$g" SKIP "DRY: '$g' runs against the boot printed above"; done
   gate release SKIP "DRY: nothing was booted, so no card needed releasing"
+  gate pages SKIP "DRY: nothing was restored, so no Monitor was left holding a recipe file"
 elif [ "$STOP_ACK" != 1 ]; then
   for g in $GATE_LIST; do gate "$g" SKIP "pre-flight only: production was not stopped, so nothing was booted"; done
   gate release SKIP "pre-flight only: the arm was never booted"
+  gate pages SKIP "pre-flight only: production was never stopped, so nothing was left for it to describe"
 elif [ "$T_UP" = 0 ]; then
   for g in $GATE_LIST; do gate "$g" FAIL "${BOOT_WHY:-the engine never answered} on :$PORT ($LOG)"; done
   gate release SKIP "the arm never answered, so there is nothing of its left to release ($LOG)"
+  gate pages SKIP "the arm never answered, and production was never restored: nothing of the Monitor's to read"
 else
   code=$(code_of "$BASE/health" "$OUT.health")
   [ "$code" = 200 ] && gate health PASS "/health $code" || gate health FAIL "/health $code"
@@ -581,7 +603,11 @@ elif [ "$STOP_ACK" = 1 ]; then
     [ -z "$left" ] && gate release PASS "gpu$GPUS free (were: $(printf '%s' "$holders" | tr '\n' ';'))" \
       || gate release FAIL "gpu$GPUS still held by $(printf '%s' "$left" | tr '\n' ';') after TERM and KILL"
   fi
-  say "restore" "eval env \$RESTORE_UNSET bash setup.sh --launch native (the arm's R9K_*/LORA_*/PORT/LOCAL_ENV_DROP unset, so the file's facts answer -- the arm's must not travel)"
+  say "restore" "eval env \$RESTORE_UNSET bash setup.sh --launch native (the arm's R9K_*/LORA_*/PORT/LORA_*/META unset, and the tmux server's copies of them cleared, so the file's facts answer -- the arm's must not travel)"
+  for n in $RESTORE_NAMES; do
+    tmux set-environment -gu "$n" >/dev/null 2>&1        # the SERVER's copy: one -u per call, `-gu A -gu B` errors
+    tmux set-environment -u "$n" >/dev/null 2>&1
+  done
   eval env $RESTORE_UNSET bash setup.sh --launch native >"$OUT.restore.txt" 2>&1 || echo "    (setup.sh exited nonzero; the file above is the record)"
   for _ in $(seq 180); do curl -sf http://127.0.0.1:8180/v1/models >/dev/null 2>&1 && break; sleep 5; done
   code=$(curl -s -o "$OUT.rhealth" -w '%{http_code}' http://127.0.0.1:8180/health)
@@ -591,6 +617,41 @@ elif [ "$STOP_ACK" = 1 ]; then
   else
     gate restore_check FAIL "recipe-check rc=$?"
   fi
+
+  # MARK:pages-begin
+  # (tests/test_lora_window.py TheMonitorGate runs this block against a stubbed Monitor, so the marker's own line
+  # stays bare: the test splits after the marker and the rest of the line is then NOT a comment.)
+  # What the RESTORED MONITOR reads, named off the process that reads it. restore_check asks the ENGINE's page, which
+  # can be exactly right while the page a client actually sees describes the arm -- measured 2026-12-12, window
+  # q4lora4s: production came up healthy, its engine said maxlen 262144 with no LoRA, and the Monitor behind the door
+  # said maxlen 32768, enable_lora true, boot_modules [book_a], because serve/webui.sh takes `-n "$META" &&
+  # ARGS+=(--meta "$META")` verbatim and META travelled through the tmux server's environment. This gate reads the
+  # argv, so it names the FILE rather than a symptom, and it says which launch that file would describe.
+  MON_PORT=${MON_PORT:-$( { . "$ROOT/serve/lib/ports.sh"; r9k_port MONITOR; } 2>/dev/null)}
+  MON_PORT=${MON_PORT:-8181}
+  mpid=$(pgrep -f "webui[.]py --port $MON_PORT" 2>/dev/null | head -1)
+  if [ -z "$mpid" ]; then
+    gate pages NA "no Monitor sidecar on :$MON_PORT to read -- nothing claims production's recipe either way"
+  else
+    mfile=$("$PY" -c "import sys;a=open('/proc/$mpid/cmdline','rb').read().decode('utf-8','replace').split('\0');
+print(a[a.index('--meta')+1] if '--meta' in a and a.index('--meta')+1<len(a) else '')" 2>/dev/null)
+    if [ "$mfile" = "$PROD_META" ]; then
+      gate pages PASS "the Monitor on :$MON_PORT (pid $mpid) reads $mfile -- production's own recipe file"
+    else
+      gate pages FAIL "the Monitor on :$MON_PORT (pid $mpid) reads '${mfile:-<no --meta>}', not $PROD_META -- its door would describe whatever that file records"
+    fi
+    pcode=$(code_of "http://127.0.0.1:$MON_PORT/api/status" "$OUT.pages")
+    pmaxlen=$("$PY" -c "import json;print((json.load(open('$OUT.pages')).get('meta') or {}).get('maxlen',''))" 2>/dev/null)
+    wmaxlen=$("$PY" -c "import json;d=json.load(open('$PROD_META'));print(d.get('maxlen',''))" 2>/dev/null)
+    if [ "$pcode" = 200 ] && [ -n "$wmaxlen" ] && [ "$pmaxlen" = "$wmaxlen" ]; then
+      gate pages_body PASS "$MON_PORT says maxlen=$pmaxlen, and $PROD_META's own record says the same"
+    elif [ "$pcode" != 200 ]; then
+      gate pages_body NA "$pcode from http://127.0.0.1:$MON_PORT/api/status -- the payload could not be read, so the claim rests on the argv alone"
+    else
+      gate pages_body FAIL "$MON_PORT says maxlen='${pmaxlen:-none}', $PROD_META says '$wmaxlen' -- the page and its own recipe file disagree"
+    fi
+  fi
+  # MARK:pages-end
   T_END=$(date +%s)
   say "clock" "production down $((T_END - T_DOWN)) s (pre-flight $((T_DOWN - T_START)) s + window $((T_END - T_DOWN)) s)"
 else

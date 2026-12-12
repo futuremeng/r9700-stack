@@ -16,9 +16,13 @@ Three facts each cost a measurement on this box on 2026-12-12 and are pinned her
     native.sh refuses the launch ("the port map says no").
 """
 
+import json
 import os
 import re
 import subprocess
+import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -216,6 +220,43 @@ class TheRestoreEnvironment(unittest.TestCase):
         self.assertIsNotNone(m, "the restore is invoked through the scrub, not beside it")
         self.assertNotIn('\n  bash setup.sh --launch native >"$OUT.restore.txt"', SH,
                          "an unscrubbed invocation is still here")
+
+    def test_the_scrub_reads_the_boot_line_rather_than_a_hand_list(self):
+        """Measured 2026-12-12, window q4lora4s: the scrub named nine knobs, the family had grown, and the one it
+        missed cost production its Monitor. META is already EXPORTED when this window assigns it (native.env:83 names
+        it, localenv.sh sources under `set -a`, and a reassignment keeps the attribute), setup.py's launcher_env()
+        harvests it from serve/native.sh into `tmux new-session -e`, and serve/webui.sh takes it verbatim as
+        --meta, so production's door described the arm: maxlen 32768, enable_lora true, boot_modules [book_a].
+
+        So the assertion is not "META appears somewhere" -- it is that the NAMES COME FROM BOOT_ENV, which is the only
+        place that can grow without this list following it, plus the names serve/native.sh derives from them.
+        """
+        self.assertIn('RESTORE_NAMES=$(printf \'%s\\n\' "${BOOT_ENV[@]}"', SH,
+                      "the boot line's own names are not the source of the list")
+        m = re.search(r"(?m)^for n in ([A-Z0-9_ ]+); do RESTORE_NAMES=", SH)
+        self.assertIsNotNone(m, "the derived names are not read off one line")
+        for name in ("META", "WEBUI_META", "WEBUI_PORT"):
+            # Split, not substrings: "META" is inside "WEBUI_META", so a mutant that dropped META ALONE -- the one
+            # that cost production its Monitor -- still satisfied `assertIn("META", line)`.
+            self.assertIn(name, m.group(1).split(), f"native.sh derives {name} from a name this window sets, unscrubbed")
+        self.assertIn('for n in $RESTORE_NAMES; do RESTORE_UNSET="$RESTORE_UNSET -u $n"; done', SH,
+                      "the family is folded into the scrub, not merely computed")
+        # Order: BOOT_ENV is built BEFORE the scrub, or the list is built out of nothing and the assertion above is
+        # satisfied by a loop over an empty array.
+        self.assertLess(SH.index("BOOT_ENV=(GPUS=$GPUS"), SH.index("RESTORE_NAMES=$("),
+                        "the scrub is built before the boot line it reads")
+
+    def test_the_tmux_server_is_cleared_too(self):
+        """`env -u META` fixes the RESTORE's own environment; the poison was in the tmux SERVER's, which arm_watch()
+        and the next launch read. `-u` takes one name per call: `-gu META -gu LORASHARD` is "too many arguments
+        (need at most 2)" -- measured 2026-12-12, clearing it by hand after the window."""
+        m = re.search(r'(?m)^\s*for n in \$RESTORE_NAMES; do\s*\n\s*tmux set-environment -gu "\$n"', SH)
+        self.assertIsNotNone(m, "no per-name tmux clear of the server's environment")
+        self.assertIn('tmux set-environment -u "$n"', SH, "the session-level copy is not cleared either")
+        self.assertNotIn("set-environment -gu [A-Z0-9_]+ -gu", SH, "two names in one call is the shape that errors")
+        self.assertLess(SH.index("tmux set-environment -gu"),
+                        SH.index('eval env $RESTORE_UNSET bash setup.sh --launch native >'),
+                        "the server is cleared after the restore, which is too late for what it spawns")
 
     def test_the_window_keeps_its_own_copy_of_the_knobs(self):
         """The receipt reads os.environ at the end. If the restore's unset ran in the window's own shell, the
@@ -564,6 +605,109 @@ class TheBooks(unittest.TestCase):
         self.assertIn('lora = {"slots": int(lorasi), "rank": int(lorarank), "cpu_slots": int(loracpu),', SH)
         self.assertIn('"units": int(lorasi) * int(lorarank),', SH)
         self.assertIn('"refuses_if":', SH, "the refusal is recorded, so a reader can check the pair against it")
+
+
+class TheMonitorGate(unittest.TestCase):
+    """The gate that would have caught production's Monitor describing the arm.
+
+    Measured 2026-12-12, window q4lora4s: production came back healthy, tools/recipe-check.py on the engine's own page
+    said rc=0, and the page behind the door said maxlen 32768, lora.enable_lora true, boot_modules ["book_a"] -- the
+    ARM's recipe, because META travelled to production through the tmux server's environment and serve/webui.sh takes
+    `-n "$META" && ARGS+=(--meta "$META")` verbatim. Nothing inside the window said a word: restore_check asks the
+    engine's page, which was right.
+
+    So the block is RUN here against stubs, with a real process whose argv carries --meta, because the gate reads
+    /proc/<pid>/cmdline and a needle over the script cannot tell "reads the argv" from "reads nothing, compares two
+    strings that are always equal".
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.block = SH.split("  # MARK:pages-begin", 1)[1].split("  # MARK:pages-end", 1)[0]
+        assert cls.block.strip(), "the marked pages block is empty -- the split anchors moved"
+        cls.tmp = Path(tempfile.mkdtemp(prefix="r9k-pages-"))
+        (cls.tmp / "prod.json").write_text(json.dumps({"maxlen": 262144, "lora": {"enable_lora": False}}))
+        (cls.tmp / "arm.json").write_text(json.dumps({"maxlen": 32768, "lora": {"enable_lora": True}}))
+        (cls.tmp / "status-prod.json").write_text(json.dumps({"meta": {"maxlen": 262144}}))
+        (cls.tmp / "status-arm.json").write_text(json.dumps({"meta": {"maxlen": 32768}}))
+        (cls.tmp / "webui.py").write_text("import time\nwhile True:\n    time.sleep(1)\n")
+        cls.pids = {}
+        for port, mfile in (("9181", "arm.json"), ("9182", "prod.json")):
+            p = subprocess.Popen([sys.executable, str(cls.tmp / "webui.py"), "--port", port,
+                                  "--meta", str(cls.tmp / mfile)])
+            cls.pids[port] = p
+        for _ in range(60):                                   # pgrep has to see them before the block runs
+            if len(subprocess.run(["pgrep", "-f", "webui[.]py --port"], capture_output=True,
+                                  text=True).stdout.split()) >= 2:
+                break
+            time.sleep(0.1)
+
+    @classmethod
+    def tearDownClass(cls):
+        for p in cls.pids.values():
+            p.terminate()
+
+    def rows(self, mon_port, prod="prod.json", payload="status-prod.json", code="200"):
+        """Run the block and return {(gate, verdict): text}."""
+        script = "set -u\nPY=%s\nOUT=%s\nPROD_META=%s\nMON_PORT=%s\nPAYLOAD=%s\nCODE=%s\n%s\n" % (
+            repr(sys.executable), repr(str(self.tmp)), repr(str(self.tmp / prod)), mon_port,
+            repr(str(self.tmp / payload)), code,
+            """gate() { printf '%s\\t%s\\t%s\\n' "$1" "${2:-}" "${3:-}"; }
+code_of() { cp "$PAYLOAD" "$2" 2>/dev/null; printf '%s' "${CODE:-200}"; }
+""" + self.block)
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(0, r.returncode, "the block died (rc=%s): %s" % (r.returncode, r.stderr[-400:]))
+        rows = {}
+        for line in r.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                rows[(parts[0], parts[1])] = parts[2] if len(parts) > 2 else ""
+        self.assertTrue(rows, "the block printed no gate rows: %r %r" % (r.stdout[-300:], r.stderr[-300:]))
+        return rows
+
+    def test_a_monitor_reading_the_arm_fails_and_names_the_file(self):
+        rows = self.rows("9181")                       # the stub was started with --meta .../arm.json
+        self.assertIn(("pages", "FAIL"), rows, rows)
+        self.assertIn("arm.json", rows[("pages", "FAIL")], "the FAIL names the file it read, not a symptom")
+        self.assertIn("prod.json", rows[("pages", "FAIL")], "and the file it should have read")
+
+    def test_a_monitor_reading_production_passes(self):
+        rows = self.rows("9182")
+        self.assertIn(("pages", "PASS"), rows, rows)
+        self.assertNotIn(("pages", "FAIL"), rows, rows)
+
+    def test_the_payload_is_compared_with_the_file_it_claims_to_describe(self):
+        """The argv is the receipt; the body is the claim. Both are checked, because the arm's door carried the right
+        file and the wrong numbers (or the reverse) and the reader of the receipt cannot tell which."""
+        rows = self.rows("9182", payload="status-arm.json")     # prod.json (262144) vs a page saying 32768
+        self.assertIn(("pages_body", "FAIL"), rows, rows)
+        self.assertIn("32768", rows[("pages_body", "FAIL")], "the FAIL carries both numbers")
+        self.assertIn("262144", rows[("pages_body", "FAIL")], "and both numbers")
+        rows = self.rows("9182")
+        self.assertIn(("pages_body", "PASS"), rows, rows)
+
+    def test_a_monitor_that_does_not_answer_the_payload_is_na_not_a_pass(self):
+        rows = self.rows("9182", payload="status-arm.json", code="404")
+        self.assertIn(("pages_body", "NA"), rows, rows)
+        self.assertIn("404", rows[("pages_body", "NA")], "the NA carries the code, not just the word")
+        self.assertIn("PASS", dict((v, k) for (k, v) in rows), "the argv half still reported: %s" % sorted(rows))
+
+    def test_no_sidecar_is_na_rather_than_a_failure(self):
+        rows = self.rows("9999")
+        self.assertIn(("pages", "NA"), rows, rows)
+        self.assertIn("no Monitor sidecar", rows[("pages", "NA")], "the NA says which port was looked for")
+        self.assertIn("9999", rows[("pages", "NA")], "and the port it looked on")
+
+    def test_it_runs_after_the_restore_and_after_the_server_is_cleared(self):
+        """Order, twice: the pages gate is in the restore branch, and the tmux clear runs BEFORE `setup.sh --launch
+        native`, because the gate reads a process that launch spawns."""
+        self.assertIn("MARK:pages-begin", SH.split('eval env $RESTORE_UNSET bash setup.sh --launch native >')[1],
+                      "the pages gate is not in the restore branch")
+        self.assertLess(SH.index("tmux set-environment -gu"),
+                        SH.index("MARK:pages-begin"),
+                        "the server is cleared after the Monitor it is there to protect has started")
+        self.assertIn('gate pages SKIP', SH, "the three exits that boot nothing say NA rather than pass")
+        self.assertGreaterEqual(SH.count("gate pages SKIP"), 3, "fewer than three NA rows")
 
 
 if __name__ == "__main__":
