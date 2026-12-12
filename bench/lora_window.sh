@@ -84,6 +84,20 @@ cd "$ROOT" || exit 1
 LOCAL_ENV_DROP=${LOCAL_ENV_DROP:+$LOCAL_ENV_DROP }PORT
 export LOCAL_ENV_DROP
 . "$ROOT/serve/lib/localenv.sh"
+_LORA_DROP_IN=${LOCAL_ENV_DROP:-}
+LOCAL_ENV_DROP=${_LORA_DROP_IN% PORT}                       # the caller's own list, not this window's addition
+export LOCAL_ENV_DROP
+# The arm's knobs are the window's business, not the restore's. Measured 2026-12-12, twice, in one window:
+#   (a) the exported LOCAL_ENV_DROP went with `bash setup.sh --launch native`, so the restore dropped PORT too, the
+#       file's 8180 never arrived, native.sh fell back to its repo default 8080 -- THE DOOR'S PORT -- and production
+#       came up as "OSError: [Errno 98] Address already in use" behind a running gateway;
+#   (b) the same leak in the other direction: R9K_FP8_MOE_TO_MXFP4=0, set to give the arm its LoRA-capable MoE,
+#       would have been handed to production, whose record says 1. That is the ten-deviations shape again
+#       (bench/relaunch.sh, see the header), arriving through the window's own environment.
+# So the restore runs with the arm's knobs unset and the file's facts back in charge. The window keeps its own copy
+# for the receipt, which reads os.environ at the end and needs the very names the restore declines.
+RESTORE_UNSET=$(env | sed -nE 's/^(R9K_[A-Z0-9_]+)=.*/-u \1/p' | tr '\n' ' ')
+RESTORE_UNSET="$RESTORE_UNSET -u LOCAL_ENV_DROP -u PORT -u LORA -u LORAS -u LORARANK -u LORACPU -u LORA_MODULES"
 
 PY=${PY:-python3}
 LABEL=${1:-lora}
@@ -362,12 +376,12 @@ fi
 
 # ---------------------------------------------------------------------------------------------------- the restore
 if [ "$DRY" = 1 ]; then
-  say "restore" "bash setup.sh --launch native  (the recorded path: it recomputes the MM_*/PREFIX_CACHE set, starts the launch in tmux, waits for /health and brings the door up)"
+  say "restore" "eval env \$RESTORE_UNSET bash setup.sh --launch native  (the recorded path, in the box's own environment: it recomputes the MM_*/PREFIX_CACHE set, starts the launch in tmux, waits for /health and brings the door up)"
 elif [ "$KEEP" = 1 ]; then
   say "restore" "KEEP=1: the test engine stays on :$PORT and production stays down"
 elif [ "$STOP_ACK" = 1 ]; then
-  say "restore" "bash setup.sh --launch native (NOT bench/relaunch.sh: see the header -- its eight R9K_* exports and its after-up.sh make production read as ten deviations)"
-  bash setup.sh --launch native >"$OUT.restore.txt" 2>&1 || echo "    (setup.sh exited nonzero; the file above is the record)"
+  say "restore" "eval env \$RESTORE_UNSET bash setup.sh --launch native (the arm's R9K_*/LORA_*/PORT/LOCAL_ENV_DROP unset, so the file's facts answer -- the arm's must not travel)"
+  eval env $RESTORE_UNSET bash setup.sh --launch native >"$OUT.restore.txt" 2>&1 || echo "    (setup.sh exited nonzero; the file above is the record)"
   for _ in $(seq 180); do curl -sf http://127.0.0.1:8180/v1/models >/dev/null 2>&1 && break; sleep 5; done
   code=$(curl -s -o "$OUT.rhealth" -w '%{http_code}' http://127.0.0.1:8180/health)
   [ "$code" = 200 ] && gate restore PASS "/health $code" || gate restore FAIL "/health $code"

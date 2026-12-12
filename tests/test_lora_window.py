@@ -170,6 +170,44 @@ class TheMountKnobs(unittest.TestCase):
         self.assertIn("ADAPTER_PATH=${LORA_PATH:-", SH)
         self.assertIn("PATH_IN_SEEN=$PATH_IN", SH, "the receipt names what the gates were aimed at")
 
+class TheRestoreEnvironment(unittest.TestCase):
+    """The restore runs in the BOX's environment, not the arm's.
+
+    Measured 2026-12-12, two ways in one window: the window's exported LOCAL_ENV_DROP travelled into
+    `setup.sh --launch native`, the restore dropped PORT with it, native.sh fell back to its repo default 8080 --
+    the door's own port -- and production died behind a running gateway with "OSError: [Errno 98] Address already
+    in use"; and the arm's R9K_FP8_MOE_TO_MXFP4=0, set to make its MoE LoRA-capable, would have travelled the
+    other way into production, whose record says 1. Same shape as bench/relaunch.sh's ten deviations.
+    """
+
+    def test_the_restore_scrubs_what_the_arm_set(self):
+        self.assertIn("RESTORE_UNSET=$(env | sed -nE", SH, "the R9K_* names are read off the environment")
+        # The named half, read off its own line: `assertIn(knob, SH + anything)` is true of every knob that
+        # appears anywhere in the file, which is the vacuous shape this suite keeps having to un-learn.
+        named = re.search(r'(?m)^RESTORE_UNSET="\$RESTORE_UNSET (.*)"$', SH)
+        self.assertIsNotNone(named, "the named half of the scrub is not on one line")
+        for knob in ("LOCAL_ENV_DROP", "PORT", "LORA", "LORAS", "LORARANK", "LORACPU", "LORA_MODULES"):
+            self.assertIn("-u " + knob, named.group(1), f"the restore is not told to drop {knob}")
+        self.assertIn(r"s/^(R9K_[A-Z0-9_]+)=.*/-u " + chr(92) + "1/p", SH, "and the R9K_* half is read off the environment")
+        m = re.search(r"(?m)^\s*eval env \$RESTORE_UNSET bash setup.sh --launch native", SH)
+        self.assertIsNotNone(m, "the restore is invoked through the scrub, not beside it")
+        self.assertNotIn('\n  bash setup.sh --launch native >"$OUT.restore.txt"', SH,
+                         "an unscrubbed invocation is still here")
+
+    def test_the_window_keeps_its_own_copy_of_the_knobs(self):
+        """The receipt reads os.environ at the end. If the restore's unset ran in the window's own shell, the
+        receipt would record the very names it is there to record."""
+        self.assertIn('"r9k_env": {k: v for k, v in sorted(os.environ.items())', SH)
+        self.assertIn("eval env $RESTORE_UNSET", SH, "a subprocess, not an unset in this shell")
+        body = SH.split("RESTORE_UNSET=", 1)[1]
+        self.assertNotIn("unset R9K", body, "the window unsetting its own facts")
+
+    def test_the_drop_list_returns_what_the_caller_gave(self):
+        m = re.search(r"(?m)^_LORA_DROP_IN=.*$", SH)
+        self.assertIsNotNone(m, "no memory of the caller's drop-list")
+        self.assertIn("${_LORA_DROP_IN% PORT}", SH, "the window's own PORT comes off again")
+
+
 class TheBoxEnv(unittest.TestCase):
     """The window sources the box's defaults so its receipt can record them -- and then has to hand its own port
     back, or the arm launches onto production's socket."""
