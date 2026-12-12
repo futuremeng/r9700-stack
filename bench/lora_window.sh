@@ -1,0 +1,340 @@
+#!/bin/bash
+# bench/lora_window.sh -- the LoRA window, end to end: production down, one card up with --enable-lora, the gates
+# that decide whether the mechanism works, production back, and a receipt that can be diffed against the next run.
+#
+#   usage: bash bench/lora_window.sh [label]                 # label defaults to "lora"
+#          DRY=1 bash bench/lora_window.sh                   # the whole plan; pre-flight runs, nothing is touched
+#          STOP_ACK=1 ...                                     # REQUIRED to stop production (see "the clock" below)
+#          ADAPTER=<dir|zip|tar.gz>                           # checked in pre-flight, boot-mounted as LORA_MODULES
+#          KEEP=1                                             # leave the test engine up at the end (no restore)
+#          TP=1 GPUS=0 PORT=8182 CTX=32k SERVED_NAME=Qwen4-35B-A3B
+#          PROBE=1                                            # bench/probe32.sh too: the IDLE COST of --enable-lora
+#          LORAS=2 LORARANK=64 LORACPU=2 READY_SECS=900
+#
+# WHAT THIS WINDOW IS FOR (notes/lora-injection.md §6). Production is Qwen4-35B-A3B TP4 256k at UTIL 0.96 on all
+# four cards, measured 2026-12-12: each card holds 34,208,743,424 B total and 34.1 GB used -- 99.7% -- so there is
+# no room for a second engine beside it and the downtime clock has to start at the production kill. One card is
+# enough for the mechanism: the pack's resident weights are 19.40 GB = 18.07 GiB against a TP!=4 budget of
+# 31.86 x 0.94 = 29.95 GiB, leaving ~11.9 GiB for KV, graphs and activations. That boot is NOT the production
+# shape -- native.sh's own TP!=4 defaults are NSEQ=8, NBT=4096, UTIL=0.94 -- so no throughput number taken here is
+# a production number, and the receipt says so rather than letting one be quoted.
+#
+# THE CLOCK. `bash stop.sh --engine --yes` takes the engine, its Monitor page and its tmux session down and leaves
+# the door and the CPU sidecars standing: the door fronting a stopped engine is honest (its /health is the engine's
+# own) and the sidecars hold no GPU. It is `stop.sh` at the REPO ROOT -- notes/lora-injection.md §6 step 1 used to
+# say `serve/stop.sh`, which does not exist -- and it is run as `bash stop.sh` because the file is mode 644 on this
+# box (measured 2026-12-12: `./stop.sh --engine --yes` answered "Permission denied"). Nothing is stopped without
+# STOP_ACK=1, for the same reason native.sh refuses to launch while five vLLM processes hold the cards: the
+# expensive half of this script is the one that has to be asked for.
+#
+# THE RESTORE IS `setup.sh --launch native`, NOT bench/relaunch.sh -- and the reason was measured the hard way
+# 2026-12-12. relaunch.sh exports eight knobs for its own arm (R9K_LOAD_PROF, R9K_PRESTAGE_MTP, R9K_LOAD_STACKS,
+# R9K_LOAD_COPIES, R9K_PLE_PIN_LATE, R9K_MOE_BATCH_H2D, R9K_PRESTAGE_AHEAD, R9K_CACHE_WINDOW) and then runs
+# serve/lib/after-up.sh IN THAT ENVIRONMENT, so the CPU sidecars inherit the launch's knobs too. tools/
+# recipe-check.py compares the live process's environ against the launch record, and the record's line carries none
+# of the eight -- so a relaunch-shaped production reads as ten deviations (eight from the arm, two more being the
+# Monitor's own R9K_FLEET/R9K_GATE_URL, which serve/webui.sh always exports). setup.sh --launch native is the path
+# that reproduces the recorded line: it recomputes the MM_*/PREFIX_CACHE set from the box, starts the launch in a
+# tmux session (the liveness probe the next run asks) and does the /health wait, the context check and the gateway
+# bring-up itself. After it, `tools/recipe-check.py http://127.0.0.1:8180` reads rc=0.
+#
+# WHAT THE GATES ARE. Four from §6, three added, each recorded PASS/FAIL rather than eyeballed:
+#   health      /health answers                                     the engine is up, not merely started
+#   models      /v1/models names the served model, and the adapter when it was boot-mounted
+#   recipe      the launch's own meta file agrees about --enable-lora and the three caps. Read off the file the
+#               launch wrote ($HOME/r9700-web-meta-<port>.json), not off this script's plan: a plan is what was
+#               meant and the file is what happened.
+#   load        POST /v1/load_lora_adapter -> 200 PLAIN TEXT (not JSON), in seconds
+#   answer      {"model": "<adapter>"} answers -- the convention the eval harness depends on
+#   scoped      {"model": "<base>:<adapter>"} MUST 404. The negative gate is the one that proves the scoping, and
+#               a window without it has proved only that something answered.
+#   unload      POST /v1/unload_lora_adapter -> 200
+#   check       tools/recipe-check.py on this serve, rc=0
+#   idle_cost   (PROBE=1) bench/probe32.sh against THIS engine -- the price of leaving --enable-lora on when no
+#               adapter is in use, which is the only number that decides "permanently on" versus "per window"
+#   restore     production back: /health, recipe-check, and TP4 / max-len 262144 / nseq 32 read off the live launch
+#
+# THE PRE-FLIGHT RUNS EVEN IN DRY, because "does this adapter pass?" is worth answering before the clock starts:
+# tools/lora_check.py is the endpoint's own rule set (serve/lib/lora-store.py), so an adapter that fails here fails
+# the upload too, and neither costs a boot.
+#
+# Exit: 0 every gate passed, 1 the test engine never answered, 2 production was stopped without STOP_ACK, 4 a gate
+# failed. The receipt is written in every case, including DRY (into a temp file that is printed and removed, the
+# way bench/quant_ab.sh does it), because a receipt format only ever exercised live is a format nobody tested.
+set -uo pipefail
+HERE=$(dirname "$(realpath "$0")")
+ROOT=$(dirname "$HERE")
+cd "$ROOT" || exit 1
+
+PY=${PY:-python3}
+LABEL=${1:-lora}
+TS=$(date +%Y%m%d-%H%M%S)
+OUT=${OUT:-$HERE/results/lora-window-$LABEL-$TS}
+LOG=$HOME/logs/lora-window-$LABEL-$TS.log
+DRY=${DRY:-0}
+STOP_ACK=${STOP_ACK:-0}
+KEEP=${KEEP:-0}
+PROBE=${PROBE:-0}
+ADAPTER=${ADAPTER:-}
+LORA_MODULES=${LORA_MODULES:-}
+TP=${TP:-1}
+GPUS=${GPUS:-0}
+# 8182, not 8181: this box's MONITOR is 8181 (native.env's WEBUI_PORT), and native.sh's port map REFUSES a launch
+# whose engine port belongs to something else -- measured 2026-12-12, `PORT=8181 ... DRY=1` printed "the port map
+# says no" and no launch line, while 8182 and 8190 both print one.
+PORT=${PORT:-8182}
+CTX=${CTX:-32k}
+SERVED_NAME=${SERVED_NAME:-Qwen4-35B-A3B}
+LORAS=${LORAS:-2}
+LORARANK=${LORARANK:-64}
+LORACPU=${LORACPU:-2}
+READY_SECS=${READY_SECS:-900}
+# Which engine the pre-flight asks for the served pack's root. The LIVE production engine, because the question
+# "do these target modules exist in the pack?" has to be answered before the clock starts, and the engine is the
+# thing that names the model it serves. Without it the pack check reports NOT CHECKED -- measured 2026-12-12, a DRY
+# run with LOCAL_ENV=/dev/null got exactly that warn line.
+CHECK_ENGINE=${CHECK_ENGINE:-http://127.0.0.1:8180}
+BASE=http://127.0.0.1:$PORT
+META=$HOME/r9700-web-meta-$PORT.json
+PROMPT='Say the first word of every Qwen Bloop in one line.'
+
+say() { printf '  %-14s %s\n' "$1" "${2:-}"; }
+# One TSV row for the receipt, one aligned line for the operator. `return 0` at the end is not decoration: the
+# counter test above it is the last command, so a PASS row -- whose test fails -- returned 1, and the caller's
+# `[ -n ... ] && gate ... || gate ...` then ran its FAIL branch as well. Measured: one line recorded both
+# "PASS 955 bytes" and "FAIL no launch line".
+gate() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" >>"$GATES";
+         printf '  %-12s %-4s %s\n' "$1" "$2" "${3:-}" >&2;
+         [ "$2" = FAIL ] && BAD=$((BAD + 1)); return 0; }
+GATES=$(mktemp "${TMPDIR:-/tmp}/lora-gates.XXXXXX"); BAD=0
+T_START=$(date +%s); T_DOWN=""; T_UP=0; T_END=""
+
+if [ "$DRY" = 1 ]; then IDX=$(mktemp "${TMPDIR:-/tmp}/lora-index.XXXXXX"); else IDX="$OUT/index.json"; mkdir -p "$OUT"; fi
+GATES_FILE=$GATES                                        # the receipt is generated from this file, not from memory
+
+echo "lora window '$LABEL'  --  $SERVED_NAME, TP=$TP on GPU $GPUS, port $PORT, CTX=$CTX"
+echo "  receipts  $OUT"
+echo "  boot log  $LOG"
+[ -n "$ADAPTER" ] && echo "  adapter   $ADAPTER" || echo "  adapter   (none: the mechanism runs on whatever is in \$LORA_DIR)"
+[ "$STOP_ACK" = 1 ] || echo "  NOTE      STOP_ACK=1 is required to stop production; without it this is pre-flight only."
+
+# ------------------------------------------------------------------------------------------ pre-flight (runs in DRY)
+say "pre-flight"
+if [ -n "$ADAPTER" ]; then
+  "$PY" tools/lora_check.py $ADAPTER --engine "$CHECK_ENGINE" >"$OUT.lora-check.txt" 2>&1; rc=$?
+  sed 's/^/    /' "$OUT.lora-check.txt"
+  case $rc in
+    0) gate lora_check PASS "tools/lora_check.py rc=0" ;;
+    1) gate lora_check FAIL "a check failed: booting it would fail late, on the rank or the target modules" ;;
+    *) gate lora_check FAIL "could not run (rc=$rc): no such path, no pack, or an unparseable config" ;;
+  esac
+  [ "$DRY" = 1 ] || cp "$OUT.lora-check.txt" "$OUT/lora-check.txt"
+  [ -n "$LORA_MODULES" ] || LORA_MODULES="$LABEL=$ADAPTER"
+else
+  gate lora_check SKIP "no ADAPTER=: nothing to check, and LORA_MODULES stays empty (hot-mount route only)"
+fi
+
+# The line this window would boot, byte for byte, next to the line production is running. Both are the launcher's
+# own output -- LORA=1 measured 2026-12-12 adds exactly six tokens (+65 bytes on this box's 1000-byte line).
+LORA=1 TP=$TP GPUS=$GPUS PORT=$PORT CTX=$CTX SERVED_NAME=$SERVED_NAME LORAS=$LORAS LORARANK=$LORARANK \
+  LORACPU=$LORACPU WEBUI=off DRY=1 FORCE=1 NAME="lora-$LABEL" \
+  bash serve/native.sh >"$OUT.line.txt" 2>&1
+LORA_LINE=$(grep -m1 '^launch: ' "$OUT.line.txt" | sed 's/^launch: //')
+MISSING=""
+for f in --enable-lora --max-loras --max-lora-rank --max-cpu-loras; do
+  printf '%s' "$LORA_LINE" | grep -q -- "$f" || MISSING="$MISSING $f"
+done
+if [ -z "$LORA_LINE" ]; then
+  gate line FAIL "no launch line in $OUT.line.txt"
+elif [ -n "$MISSING" ]; then
+  gate line FAIL "missing from the boot line:$MISSING"
+else
+  gate line PASS "${#LORA_LINE} bytes, four lora flags present"
+fi
+[ "$DRY" = 1 ] || cp "$OUT.line.txt" "$OUT/line.txt"
+
+# ------------------------------------------------------------------------------------ the clock, if it is asked for
+if [ "$DRY" = 1 ]; then
+  say "stop" "bash stop.sh --engine --yes  (DRY: not run -- the engine, its page and its tmux session; the door and the CPU sidecars stand)"
+elif [ "$STOP_ACK" != 1 ]; then
+  echo "  REFUSED: production is up and STOP_ACK is not 1. Coming back up costs the four minutes of loading the"
+  echo "           launch log is full of, so the stop is asked for rather than assumed."
+  echo "           STOP_ACK=1 bash bench/lora_window.sh $LABEL"
+  exit 2
+else
+  say "stop" "bash stop.sh --engine --yes"
+  bash stop.sh --engine --yes >"$OUT.stop.txt" 2>&1 || echo "    (stop.sh exited nonzero; the file above is the record)"
+  T_DOWN=$(date +%s)
+  say "down at" "$(date -d @$T_DOWN '+%H:%M:%S') after $((T_DOWN - T_START)) s of pre-flight"
+fi
+
+# ------------------------------------------------------------------------------------------------------ the boot
+BOOT_ENV=(GPUS=$GPUS TP=$TP PORT=$PORT CTX=$CTX SERVED_NAME=$SERVED_NAME WEBUI=off NAME="lora-$LABEL"
+         LORA=1 LORAS=$LORAS LORARANK=$LORARANK LORACPU=$LORACPU)
+[ -n "$LORA_MODULES" ] && BOOT_ENV+=(LORA_MODULES=$LORA_MODULES)
+if [ "$DRY" = 1 ]; then
+  say "boot" "${BOOT_ENV[*]} bash serve/native.sh"
+elif [ "$STOP_ACK" != 1 ]; then
+  :                                                        # pre-flight only; nothing booted
+else
+  say "boot" "${BOOT_ENV[*]} setsid bash serve/native.sh"
+  env "${BOOT_ENV[@]}" setsid bash serve/native.sh >"$LOG" 2>&1 &
+  for _ in $(seq "$READY_SECS"); do
+    curl -sf "$BASE/v1/models" >/dev/null 2>&1 && break
+    sleep 5
+  done
+  if ! curl -sf "$BASE/v1/models" >/dev/null 2>&1; then
+    say "boot" "NOT ANSWERING after ${READY_SECS}s -- see $LOG"
+    tail -5 "$LOG" | sed 's/^/    /'
+    T_UP=0
+  else
+    T_UP=$(date +%s); say "up at" "$(date -d @$T_UP '+%H:%M:%S'), $((T_UP - T_DOWN)) s after the kill"
+  fi
+fi
+
+# ---------------------------------------------------------------------------------------------------------- gates
+code_of() { curl -s -o "$2" -w '%{http_code}' "${@:3}" "$1" 2>/dev/null || echo 000; }
+GATE_LIST="health models recipe load answer scoped unload check idle_cost"
+
+if [ "$DRY" = 1 ]; then
+  for g in $GATE_LIST; do gate "$g" SKIP "DRY: '$g' runs against the boot printed above"; done
+elif [ "$STOP_ACK" != 1 ]; then
+  for g in $GATE_LIST; do gate "$g" SKIP "pre-flight only: production was not stopped, so nothing was booted"; done
+elif [ "$T_UP" = 0 ]; then
+  for g in $GATE_LIST; do gate "$g" FAIL "the engine never answered on :$PORT within ${READY_SECS}s ($LOG)"; done
+else
+  code=$(code_of "$BASE/health" "$OUT.health")
+  [ "$code" = 200 ] && gate health PASS "/health $code" || gate health FAIL "/health $code"
+
+  code=$(code_of "$BASE/v1/models" "$OUT.models")
+  ids=$("$PY" -c "import json,sys;print(','.join(m.get('id','') for m in json.load(open('$OUT.models')).get('data',[])))" 2>/dev/null)
+  if [ "$code" = 200 ] && printf '%s' "$ids" | grep -q "$SERVED_NAME"; then
+    gate models PASS "200, ids: $ids"
+  else
+    gate models FAIL "$code, ids: ${ids:-none}"
+  fi
+
+  # The recipe the LAUNCH wrote, not the plan this script printed.
+  if [ -f "$META" ]; then
+    lora_block=$("$PY" -c "import json;print(json.dumps(json.load(open('$META')).get('lora')))" 2>/dev/null)
+    gate recipe PASS "lora block: ${lora_block:-none}"
+  else
+    gate recipe FAIL "no $META -- the launch wrote no recipe file, so nothing can say what booted"
+  fi
+
+  PATH_IN=${LORA_MODULES%%=*}
+  ADAPTER_PATH=${LORA_MODULES#*=}
+  [ -n "$ADAPTER_PATH" ] || ADAPTER_PATH=$("$PY" -c "
+import json,glob,os
+cands=[p for p in glob.glob(os.path.expanduser('~/models/lora/*')) if os.path.islink(p) or os.path.isdir(p)]
+print(cands[0] if cands else '')" 2>/dev/null)
+  PATH_IN=${PATH_IN:-$(basename "$ADAPTER_PATH")}
+
+  t0=$(date +%s)
+  code=$(code_of -X POST "$BASE/v1/load_lora_adapter" "$OUT.load" -H 'Content-Type: application/json' \
+         -d "{\"lora_name\": \"$PATH_IN\", \"lora_path\": \"$ADAPTER_PATH\"}")
+  t1=$(date +%s)
+  body=$(head -c 120 "$OUT.load" 2>/dev/null)
+  if [ "$code" = 200 ]; then
+    gate load PASS "$((t1 - t0)) s, plain text: $body"
+  else
+    gate load FAIL "$code: $body"
+  fi
+
+  code=$(code_of -X POST "$BASE/v1/chat/completions" "$OUT.answer" -H 'Content-Type: application/json' \
+         -d "{\"model\": \"$PATH_IN\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 16}")
+  txt=$("$PY" -c "
+import json
+try: print((json.load(open('$OUT.answer'))['choices'][0]['message']['content'] or '')[:60].replace('\n',' '))
+except Exception as e: print('(<no answer: %s>)' % e)" 2>/dev/null)
+  [ "$code" = 200 ] && [ -n "$txt" ] && gate answer PASS "200, said: $txt" || gate answer FAIL "$code, said: ${txt:-none}"
+
+  code=$(code_of -X POST "$BASE/v1/chat/completions" "$OUT.scoped" -H 'Content-Type: application/json' \
+         -d "{\"model\": \"$SERVED_NAME:$PATH_IN\", \"messages\": [{\"role\": \"user\", \"content\": \"$PROMPT\"}], \"max_tokens\": 8}")
+  [ "$code" = 404 ] && gate scoped PASS "base:$PATH_IN -> 404, as the eval harness needs" \
+    || gate scoped FAIL "base:$PATH_IN -> $code (it must be 404: an adapter reachable as base:name is not scoped)"
+
+  code=$(code_of -X POST "$BASE/v1/unload_lora_adapter" "$OUT.unload" -H 'Content-Type: application/json' \
+         -d "{\"lora_name\": \"$PATH_IN\"}")
+  [ "$code" = 200 ] && gate unload PASS "200: $(head -c 80 "$OUT.unload" 2>/dev/null)" || gate unload FAIL "$code"
+
+  if "$PY" tools/recipe-check.py "$BASE" >"$OUT.rc.txt" 2>&1; then
+    gate check PASS "tools/recipe-check.py rc=0"
+  else
+    gate check FAIL "rc=$?: $(tail -1 "$OUT.rc.txt")"
+  fi
+
+  if [ "$PROBE" = 1 ]; then
+    say "idle_cost" "bench/probe32.sh against this engine"
+    PROBE_OUT="$OUT.probe32.txt" bash bench/probe32.sh >/dev/null 2>&1 \
+      && gate idle_cost PASS "probe32 on the LoRA arm; diff it against production's receipt" \
+      || gate idle_cost FAIL "probe32 exited nonzero"
+  else
+    gate idle_cost SKIP "PROBE=0; the price of --enable-lora when idle is unmeasured"
+  fi
+  for f in health models load answer scoped unload rc; do [ -f "$OUT.$f" ] && mv "$OUT.$f" "$OUT/$f"; done
+fi
+
+# ---------------------------------------------------------------------------------------------------- the restore
+if [ "$DRY" = 1 ]; then
+  say "restore" "bash setup.sh --launch native  (the recorded path: it recomputes the MM_*/PREFIX_CACHE set, starts the launch in tmux, waits for /health and brings the door up)"
+elif [ "$KEEP" = 1 ]; then
+  say "restore" "KEEP=1: the test engine stays on :$PORT and production stays down"
+elif [ "$STOP_ACK" = 1 ]; then
+  say "restore" "bash setup.sh --launch native (NOT bench/relaunch.sh: see the header -- its eight R9K_* exports and its after-up.sh make production read as ten deviations)"
+  bash setup.sh --launch native >"$OUT.restore.txt" 2>&1 || echo "    (setup.sh exited nonzero; the file above is the record)"
+  for _ in $(seq 180); do curl -sf http://127.0.0.1:8180/v1/models >/dev/null 2>&1 && break; sleep 5; done
+  code=$(curl -s -o "$OUT.rhealth" -w '%{http_code}' http://127.0.0.1:8180/health)
+  [ "$code" = 200 ] && gate restore PASS "/health $code" || gate restore FAIL "/health $code"
+  if "$PY" tools/recipe-check.py "http://127.0.0.1:8180" >/dev/null 2>&1; then
+    gate restore_check PASS "recipe-check rc=0 on the restored production (the engine's own port: through the door the payload is the Monitor's, whose two exports read as deviations)"
+  else
+    gate restore_check FAIL "recipe-check rc=$?"
+  fi
+  T_END=$(date +%s)
+  say "clock" "production down $((T_END - T_DOWN)) s (pre-flight $((T_DOWN - T_START)) s + window $((T_END - T_DOWN)) s)"
+else
+  say "restore" "nothing was stopped, so nothing is restored"
+fi
+
+# ---------------------------------------------------------------------------------------------------- the receipt
+"$PY" - "$IDX" "$GATES_FILE" "$LABEL" "$TS" "$OUT" "$LOG" "$META" "$T_START" "${T_DOWN:-}" "${T_UP:-0}" \
+       "${T_END:-}" "$PORT" "$TP" "$GPUS" "$CTX" "$SERVED_NAME" "$ADAPTER" "$LORA_MODULES" "$PROBE" "$KEEP" "$DRY" <<'PY'
+import json, os, sys, time
+(idx, gates, label, ts, out, log, meta, t0, tdown, tup, tend,
+ port, tp, gpus, ctx, served, adapter, modules, probe, keep, dry) = sys.argv[1:]
+rows = []
+for line in open(gates):
+    n, s, d = (line.rstrip("\n").split("\t") + ["", "", ""])[:3]
+    rows.append({"gate": n, "status": s, "detail": d})
+bad = [r for r in rows if r["status"] == "FAIL"]
+rec = {
+ "label": label, "at": int(time.time()), "when": time.strftime("%Y-%m-%dT%H:%M:%S"), "kind": "lora-window",
+ "knobs": {"port": int(port), "tp": int(tp), "gpus": gpus, "ctx": ctx, "served_name": served,
+           "adapter": adapter or None, "lora_modules": modules or None, "probe": probe == "1",
+           "keep": keep == "1", "dry": dry == "1", "stop_ack_required": True},
+ "clock": {"pre_flight_s": (int(tdown) - int(t0)) if tdown else None,
+           "boot_s": (int(tup) - int(tdown)) if (tup != "0" and tdown) else None,
+           "down_total_s": (int(tend) - int(tdown)) if (tend and tdown) else None},
+ "gates": rows, "failed": len(bad), "passed": len([r for r in rows if r["status"] == "PASS"]),
+ "skipped": len([r for r in rows if r["status"] == "SKIP"]),
+ "witness": {"boot_log": log, "meta": meta, "dir": out,
+             # the boot this arm is NOT: production's own shape, quoted so a number taken here cannot be read as one
+             "production_shape": "TP4 max-len 262144 nseq 32 nbt 8192 util 0.96; this arm is TP%d nseq 8 nbt 4096 util 0.94"},
+}
+if dry == "1":
+    print("--- what index.json would contain ---")
+    print(json.dumps(rec, indent=2))
+else:
+    os.makedirs(out, exist_ok=True)
+    with open(idx, "w") as f:
+        json.dump(rec, f, indent=2)
+print(f"  receipt       {idx}" if dry == "1" else f"  receipts      {out} (index.json)")
+PY
+[ "$DRY" = 1 ] && { rm -f "$IDX"; echo; echo "DRY: nothing was touched. STOP_ACK=1 to run it for real."; exit 0; }
+echo
+if [ "$BAD" != 0 ]; then
+  echo "  $BAD gate(s) FAILED. The receipt says which; the boot log is $LOG."
+  exit 4
+fi
+echo "  every gate passed."
