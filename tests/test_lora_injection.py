@@ -166,13 +166,17 @@ class TestRecipeFace(unittest.TestCase):
         self.assertIsInstance(m, dict, "METAONLY wrote no lora object -- the launcher's face is missing")
         self.assertIs(m["enable_lora"], True)
         self.assertEqual(m["boot_modules"], ["course_s32"])
-        self.assertEqual((m["max_loras"], m["max_lora_rank"], m["max_cpu_loras"]), (2, 64, 4))
+        self.assertEqual((m["max_loras"], m["max_lora_rank"], m["max_cpu_loras"]), (2, 64, 2),
+                         "the defaults, as serve/native.sh sets them -- LORACPU moved 4 -> 2 on the reload ladder")
         self.assertGreaterEqual(m["max_cpu_loras"], m["max_loras"],
                                 "max_cpu_loras below max_loras is refused AT BOOT: vllm/config/lora.py:121-126"
-                                ' raises "max_cpu_loras (%d) must be >= max_loras (%d)". The defaults used to be'
-                                " (2, 2) because KnowledgeLora/run_eval.py runs that pair, and one raised cap away"
-                                " from a refusal is not a default; the host half is the cheap half (76,755,704 B of"
-                                " adapter weights at r=32, against 4.22 GiB a slot on the device).")
+                                ' raises "max_cpu_loras (%d) must be >= max_loras (%d)". The pair (2, 2) is'
+                                " KnowledgeLora/run_eval.py's own, and it is also what the reload ladder survived:"
+                                " at LORACPU=4 every unload/load/hit cycle grew Shmem (+195MB, +288MB, +5MB) until the"
+                                " third cycle of the same book answered 500 and VllmWorker-1 died; at LORACPU=2, 36"
+                                " steps ran with Shmem flat at 77595MB (notes/lora-injection.md §13, 2026-12-13). The"
+                                " bound is a floor, not a reason to raise it: the boot's 77.5GB of Shmem moves with"
+                                " neither setting, and serve/serve.sh:55 already defaulted to 2.")
         self.assertIs(m["fully_sharded"], False, "the shard flag is off unless asked for, and the recipe says so")
         self.assertEqual(m["boot_module_count"], 1)
 

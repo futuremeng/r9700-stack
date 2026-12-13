@@ -13,7 +13,7 @@
 #          KEEP=1                                             # leave the test engine up at the end (no restore)
 #          TP=2 GPUS=0,1 PORT=8182 CTX=32k SERVED_NAME=Qwen4-35B-A3B
 #          PROBE=1                                            # bench/probe32.sh too: the IDLE COST of --enable-lora
-#          LORAS=2 LORARANK=64 LORACPU=4 LORASHARD=0 READY_SECS=900
+#          LORAS=2 LORARANK=64 LORACPU=2 LORASHARD=0 READY_SECS=900
 #          THRASH_N=6 MIX_N=6                                # how many concurrent rows the thrash and mixed batches fire
 #          MAXTIME=120                                       # seconds one fan-out request may take (--max-time)
 #                                                               (both need more than one book; one book SKIPs them)
@@ -24,7 +24,10 @@
 # --max-cpu-loras how many the host keeps, --max-lora-rank the ceiling each is padded to, and each adapter is charged
 # its OWN rank, not the ceiling -- measured at TP4 against production's 7.85 GiB baseline: (1,32) = 4.22 GiB, (2,64) =
 # 16.86 GiB, ratio 4.00 = (2*64)/(1*32). vllm/config/lora.py:121-126 raises when max_cpu_loras < max_loras, so
-# LORACPU defaults to 4, above the default 2 slots, and never below them.
+# LORACPU defaults to LORAS and never below them; above them it costs the reloads. Reload ladder, TP4, two books,
+# production down, 2026-12-13 (tools/reload_ladder.sh, notes/lora-injection.md §13): LORACPU=4 grew Shmem +195MB,
+# +288MB, +5MB per unload/load/hit cycle and died on the THIRD (reload 500, VllmWorker-1 gone); LORACPU=2 ran 36
+# steps with Shmem flat at 77595MB and PASSed 6 cycles on each book. The boot's 77.5GB is the same at both.
 #
 # Requests name an adapter as model=<lora_name>, and a request that names the base gets the base: the scheduler
 # admits at most max_loras DISTINCT adapters per step and SKIPS a request that would exceed it
@@ -171,7 +174,8 @@ CTX=${CTX:-32k}
 SERVED_NAME=${SERVED_NAME:-Qwen4-35B-A3B}
 LORAS=${LORAS:-2}
 LORARANK=${LORARANK:-64}
-LORACPU=${LORACPU:-4}          # >= LORAS or vllm/config/lora.py:122 raises "max_cpu_loras (2) must be >= max_loras (4)"
+LORACPU=${LORACPU:-2}          # >= LORAS or vllm/config/lora.py:122 raises "max_cpu_loras (2) must be >= max_loras (4)"
+#                                # above LORAS it creeps the host: ladder LORACPU=4 died on the 3rd reload, =2 flat
 LORASHARD=${LORASHARD:-0}      # --fully-sharded-loras: the rank divides across TP, so the LoRA bytes divide too
 # The arm's own pages, hence its own recipe file. WEBUI=off wrote nothing; WEBUI=1 would write the Monitor's file.
 ARM_WEBUI=${ARM_WEBUI:-same}

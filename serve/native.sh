@@ -866,7 +866,7 @@ fi
 # model=<lora_name> -- the adapter registers under its own name, never base:lora_name (that 404s).
 #
 #   LORA=1 LORA_MODULES=course_s32=/home/jiulu/models/lora/s32 GPUS=0 TP=1 PORT=8181 bash serve/native.sh
-#   LORAS=2 LORARANK=64 LORACPU=4  the defaults; the caps are the education eval harness's own (its --max-loras 2
+#   LORAS=2 LORARANK=64 LORACPU=2  the defaults; the caps are the education eval harness's own (its --max-loras 2
 #   --max-lora-rank 64 --max-cpu-loras 2 line in KnowledgeLora/run_eval.py) -- rank 32 adapters fit the 64 cap.
 #
 # THREE KNOBS, BECAUSE THE THREE NUMBERS ARE NOT THE SAME NUMBER. LORAS is how many adapters can be RESIDENT (one
@@ -875,8 +875,14 @@ fi
 # not the ceiling -- measured, TP4 against production's 7.85 GiB baseline: (1,32) = 4.22 GiB, (2,64) = 16.86 GiB,
 # ratio 4.00 = (2*64)/(1*32). So a second book at rank 32 costs 4.22 GiB of card, and per BOOK the host half is the
 # cheap half: ~/models/lora/q4m32_shim/adapter_model.safetensors is 76,755,704 B (73.2 MiB) at r=32. That is why
-# LORACPU defaults to 4 and not to LORAS -- and why it may never be BELOW LORAS: vllm/config/lora.py:121-126 raises
-# "max_cpu_loras (2) must be >= max_loras (4)" at boot, so a smaller pool is not a saving, it is a refusal.
+# LORACPU defaults to LORAS, and the measurement is why it is not above it. It may never be BELOW LORAS:
+# vllm/config/lora.py:121-126 raises "max_cpu_loras (2) must be >= max_loras (4)" at boot, so a smaller pool is not a
+# saving, it is a refusal. Above LORAS it was a CREEP: tools/reload_ladder.sh, TP4 with two books, production down,
+# 2026-12-13 (notes/lora-injection.md §13) -- at LORACPU=4 every unload/load/hit cycle grew Shmem (+195MB, +288MB,
+# +5MB) until the THIRD cycle of the same book answered 500 and VllmWorker-1 died; at LORACPU=2, 36 steps (6 cycles
+# per book) left Shmem FLAT at 77595MB with MemAvailable never below 755MB, PASS on both books. The boot's own
+# 77.5GB of Shmem moves with neither setting -- 77552MB at LORACPU=4, 77137MB at LORACPU=2 -- so the pool is what a
+# RELOAD spends, not what the engine costs, and serve/serve.sh:55 had the right number all along (LORACPU:=2).
 #
 # LORASHARD=1 adds --fully-sharded-loras (vllm/config/lora.py:37, default False; engine/arg_utils.py:1589). It
 # divides the rank across TP, so the LoRA bytes divide too: (2,64) at TP4 is 16.86/4 = 4.21 GiB, the SAME as (1,32)
@@ -884,7 +890,7 @@ fi
 # exclusive with VLLM_LORA_ENABLE_DUAL_STREAM, which vllm/config/lora.py:129-134 turns OFF when both are set; and
 # upstream says TRITON is the MoE path that supports it (vllm-project/vllm#61286, fix #61301 -- the TRT-LLM LoRA path
 # asserts "add_inputs=False is only supported when fully_sharded=False" at profile_run). This box runs Triton/punica.
-: ${LORAS:=2}; : ${LORARANK:=64}; : ${LORACPU:=4}; : ${LORASHARD:=0}
+: ${LORAS:=2}; : ${LORARANK:=64}; : ${LORACPU:=2}; : ${LORASHARD:=0}
 if [ "${LORA:-0}" = 1 ] || [ -n "${LORA_MODULES:-}" ]; then
   ARGS+=(--enable-lora --max-loras "$LORAS" --max-lora-rank "$LORARANK" --max-cpu-loras "$LORACPU")
   [ "$LORASHARD" = 1 ] && ARGS+=(--fully-sharded-loras)

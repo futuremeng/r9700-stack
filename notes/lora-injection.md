@@ -669,3 +669,38 @@ breaks out of a finished loop, and a guard placed after the `hit` step never see
 `LORACPU=2` — if the boot's `Shmem` moves with the host-side LoRA pool, the pool is part of the number; if it does
 not, the pool is a rounding error and the candidates are the graph set (`serve/native.sh:79 CGSIZES`) and the
 mxfp4 convert cache (`r9700_vllm/quant/convertcache.py`).
+
+### 13b. The discriminator, spent: `LORACPU=2` — the pool is what a RELOAD spends
+
+One question: is the host-side LoRA pool part of the 77.5 GB? Same shape, same books, production down,
+`LORACPU=2` (`LORAS=2`, so the pair is `vllm/config/lora.py:120-126`'s own `(2,2)`; boot `~/logs/boot-loracpu2.log`,
+witness `~/logs/hostmem-loracpu2.txt`, ladders `~/logs/ladder-loracpu2{,-c6}.txt`).
+
+| | `LORACPU=4` (§13) | `LORACPU=2` |
+|---|---|---|
+| boot `Shmem` | 77552 MB | **77137 MB** |
+| boot `MemAvailable` | 1028 MB | 1070 MB |
+| `Shmem` across the ladder | +195, +288, +5 MB per cycle | **flat at 77595 MB, 36 steps** |
+| cycles survived | **2 of 3** (third answered 500) | **6 of 6 on each book** (36 rows, PASS) |
+| `MemAvailable` floor | 622 MB, then death | **755 MB** |
+| workers' `Shared_*` | 37–41 MB each | 42–43 MB each, total 177 MB |
+
+So the two numbers really are two numbers. **The boot's ~77.5 GB of `Shmem` moves with neither setting**
+(77552 MB at 4, 77137 MB at 2 — a 0.5% difference against a 93 GiB box, inside the noise of the KV cache the two
+boots carved identically at 1,394,005 tokens), while **the per-cycle creep is the pool**: halve `LORACPU` and the
+reload stops growing anything. `serve/native.sh` and the window had defaulted `LORACPU` to 4 on the argument that
+"the host half is the cheap half to raise" — argued off the 73.2 MiB of adapter weights on disk, which is true of the
+disk and silent about the host. `serve/serve.sh:55` had `LORACPU:=2` all along, which is how the family came to
+disagree, and the disagreement survived because a boot-only measurement cannot see a knob whose whole cost is a few
+hundred MB per reload.
+
+Both defaults are now `LORAS`, the boot's number is documented as the one that does *not* move, and a test asserts
+the family rather than the number (`test_the_whole_launch_family_agrees_on_the_host_pool`) — three mutations:
+`serve.sh` back to 3, the window back to 4, `native.sh` back to 4; all caught. 166 tests OK.
+
+**What is still unexplained is the boot's 77.5 GB**, and it is now the only thing left between this stack and a
+reload that survives. Each worker's `smaps_rollup` is `rss≈21.2GB` with `Shared_*` of 42 MB, EngineCore `rss≈1.0GB`,
+so the four workers' private pages are the bulk of the box and the `Shmem` accounting sits beside them without
+being in `/dev/shm`, in SysV, in memfd, or in the workers' own shared pages. The next cut is a boot with `CGSIZES`
+shortened (`serve/native.sh:79`) and one with the mxfp4 convert cache off, each read off the witness at the moment
+`/health` answers — because the ladder says the reload is not the problem any more.

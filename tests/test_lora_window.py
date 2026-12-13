@@ -29,6 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SH = (ROOT / "bench" / "lora_window.sh").read_text()
 NATIVE = (ROOT / "serve" / "native.sh").read_text()
+SERVE = (ROOT / "serve" / "serve.sh").read_text()
 
 
 def lora_load_verdict_fn():
@@ -798,11 +799,30 @@ class TheBooks(unittest.TestCase):
     comes back on them.
     """
 
+    def test_the_whole_launch_family_agrees_on_the_host_pool(self):
+        """Three launchers set --max-cpu-loras and they had disagreed: serve/serve.sh:55 said 2, serve/native.sh:887
+        said 4, and the window said 4. Neither number was wrong in isolation -- the boot's Shmem is the same at both
+        (77552MB at 4, 77137MB at 2, ladder of 2026-12-13) -- which is exactly why the disagreement survived: the
+        knob that moves the RELOAD creeps a few hundred MB per cycle and a boot-only measurement cannot see it. So
+        the family is asserted rather than the number: whichever default it settles on, all three carry it."""
+        vals = {}
+        for text, where in ((NATIVE, "serve/native.sh"), (SERVE, "serve/serve.sh"), (SH, "bench/lora_window.sh")):
+            n = default_of(text, "LORACPU")
+            self.assertIsNotNone(n, "no LORACPU default in %s" % where)
+            vals[where] = int(n)
+        self.assertEqual(1, len(set(vals.values())), "the launchers disagree on --max-cpu-loras: %r" % vals)
+        self.assertGreaterEqual(next(iter(vals.values())), int(default_of(NATIVE, "LORAS")),
+                                "the agreed default is below max_loras, which vLLM refuses at boot")
+
     def test_the_host_pool_is_never_below_the_card_slots(self):
         """vllm/config/lora.py:121-126 raises "max_cpu_loras (2) must be >= max_loras (4)" AT BOOT, so the pair
-        (2,2) that KnowledgeLora/run_eval.py runs with is one knob away from a refusal. The host half is the cheap
-        half to raise: ~/models/lora/q4m32_shim/adapter_model.safetensors is 76,755,704 B at r=32, against the
-        device's measured 4.22 GiB per (slot x rank)."""
+        (2,2) that KnowledgeLora/run_eval.py runs with is one knob away from a refusal -- but it is NOT one knob away
+        from a cheaper reload. This test used to argue "the host half is the cheap half to raise" off the adapter's
+        73.2 MiB on disk; the reload ladder measured the other half of it (notes/lora-injection.md §13, 2026-12-13):
+        at LORACPU=4 every unload/load/hit cycle grew Shmem (+195MB, +288MB, +5MB) until the third cycle of the same
+        book answered 500 and VllmWorker-1 died, while at LORACPU=2 -- the pair, and serve/serve.sh:55's own default
+        -- 36 steps left Shmem flat at 77595MB and PASSed 6 cycles per book. The boot's 77.5GB moves with neither.
+        So the bound below is a floor and nothing more: EQUAL is allowed, and equal is what the ladders ran."""
         for text, where in ((SH, "the window"), (NATIVE, "serve/native.sh")):
             n_slot, n_cpu = default_of(text, "LORAS"), default_of(text, "LORACPU")
             self.assertIsNotNone(n_slot, f"no LORAS default in {where}")
