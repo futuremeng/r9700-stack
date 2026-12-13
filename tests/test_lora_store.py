@@ -15,6 +15,7 @@ import io
 import json
 import os
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -193,10 +194,43 @@ class TheCheck(unittest.TestCase):
         _, valid = S.validate({"adapter_model.safetensors": b"x"}, leaves=LEAVES, max_rank=64)
         self.assertFalse(valid)
 
-    def test_a_base_that_is_not_the_served_pack_is_refused(self):
-        _, valid = S.validate(with_weights(adapter(base="/mnt/data/github/knlora-exp/base-8b")),
-                              leaves=LEAVES, max_rank=64, pack=Path("/home/jiulu/models/pack"))
-        self.assertFalse(valid)
+    def test_a_base_that_is_not_the_served_pack_warns_and_names_what_vllm_does_with_it(self):
+        """Measured 2026-12-13, arm lora-armreal2: the real q4m32 adapter names a base this box does not serve, vLLM
+        loaded it (serving.py:226) and the output moved (-1.191503 -> -0.696975). peft_helper.py:176-208 reads r and
+        bias only, so the string is PROVENANCE on the --lora-modules path -- and refusing it cost us our first real
+        adapter. It warns, says why, and points at the knob that makes it a refusal again."""
+        checks, valid = S.validate(with_weights(adapter(base="/mnt/data/models/Qwen4-35B-Abliterated-bf16")),
+                                   leaves=LEAVES, max_rank=64, pack=Path("/home/jiulu/models/pack"))
+        base = next(c for c in checks if c["check"] == "base")
+        self.assertTrue(valid, "a base mismatch is not a refusal on the --lora-modules path: %s" % base["detail"])
+        self.assertTrue(base["warn"], "it must SAY so, not pass silently")
+        self.assertIn("peft_helper.py:176-208", base["detail"], base["detail"])
+        self.assertIn("filesystem_resolver.py:38", base["detail"], base["detail"])
+        self.assertIn("LORA_BASE_STRICT=1", base["detail"], base["detail"])
+
+    def test_LORA_BASE_STRICT_makes_the_same_adapter_a_refusal(self):
+        """The guard is not gone, it is a knob: an operator who trained against another model wants the refusal."""
+        files = with_weights(adapter(base="/mnt/data/models/Qwen4-35B-Abliterated-bf16"))
+        _, loose = S.validate(files, leaves=LEAVES, max_rank=64, pack=Path("/home/jiulu/models/pack"))
+        _, tight = S.validate(files, leaves=LEAVES, max_rank=64, pack=Path("/home/jiulu/models/pack"),
+                              base_strict=True)
+        self.assertTrue(loose)
+        self.assertFalse(tight)
+
+    def test_the_base_check_reads_the_knob_per_call(self):
+        """cfg() is read per call, so a test that sets the environment between two calls sees both answers."""
+        files = with_weights(adapter(base="/mnt/data/models/other-pack"))
+        os.environ["LORA_BASE_STRICT"] = "1"
+        try:
+            self.assertTrue(S.cfg()["base_strict"])
+            _, valid = S.validate(files, leaves=LEAVES, max_rank=64, pack=Path("/home/jiulu/models/pack"),
+                                  base_strict=S.cfg()["base_strict"])
+            self.assertFalse(valid)
+        finally:
+            os.environ.pop("LORA_BASE_STRICT", None)
+        self.assertFalse(S.cfg()["base_strict"])
+
+    def test_a_hub_id_base_warns_rather_than_refuses(self):
         _, ok = S.validate(with_weights(adapter(base="jiulu/course-lora")), leaves=LEAVES, max_rank=64,
                            pack=Path("/home/jiulu/models/pack"))
         self.assertTrue(ok, "a hub id cannot be compared, so it warns rather than refuses")
@@ -487,3 +521,62 @@ class TheRoutes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+class TheToolVerdict(unittest.TestCase):
+    """tools/lora_check.py's own words, run as a tool. The check underneath can be right and the tool still lie:
+    on 2026-12-13 the real q4m32 adapter answered "[BAD] base ... REFUSED" from a validate() that called it valid,
+    because the mark read `ok` before `warn`. So the exit code and the colour are asserted here, not in lora-store."""
+
+    CHECK = ROOT / "tools" / "lora_check.py"
+    PACK = "/home/jiulu/models/Qwen4-35B-Abliterated-shim"
+
+    def run_tool(self, base, env=None, r=16, files=None):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "adapter"
+            p.mkdir()
+            for k, v in (files if files is not None else with_weights(adapter(base=base, r=r))).items():
+                (p / k).write_bytes(v)
+            e = dict(os.environ, LORA_PACK=self.PACK, LOCAL_ENV="/dev/null", **(env or {}))
+            r = subprocess.run([sys.executable, str(self.CHECK), str(p)], capture_output=True, text=True, env=e)
+            return r.returncode, r.stdout + r.stderr
+
+    def test_a_base_mismatch_warns_and_the_tool_still_passes(self):
+        rc, out = self.run_tool("/mnt/data/models/Qwen4-35B-Abliterated-bf16")
+        self.assertEqual(rc, 0, out)
+        line = next((l for l in out.splitlines() if " base:" in l), "")
+        self.assertTrue(line.startswith("  [warn]"), line)
+        self.assertNotIn("[BAD]", out, "a warning printed in the colour of a refusal is the same lie")
+
+    def test_the_same_adapter_is_refused_under_LORA_BASE_STRICT(self):
+        rc, out = self.run_tool("/mnt/data/models/Qwen4-35B-Abliterated-bf16", {"LORA_BASE_STRICT": "1"})
+        self.assertEqual(rc, 1, out)
+        line = next((l for l in out.splitlines() if " base:" in l), "")
+        self.assertTrue(line.startswith("  [BAD]"), line)
+
+    def test_a_hub_id_base_prints_warn_and_not_ok(self):
+        """The other half of the same precedence: a hub id cannot be compared, so base answers ok=True WITH warn=True.
+        Reading `ok` first printed [ok ] -- a check that could not look, wearing the colour of one that did."""
+        rc, out = self.run_tool("jiulu/course-lora")
+        line = next((l for l in out.splitlines() if " base:" in l), "")
+        self.assertTrue(line.startswith("  [warn]"), line)
+        self.assertEqual(rc, 0, out)
+
+    def test_a_missing_alpha_warns_in_the_tool_and_is_not_coloured_ok(self):
+        """The mark reads `warn` before `ok`, so a check that says "PEFT default applies" cannot print [ok ]. It did
+        until 2026-12-13: `mark = "ok " if ch["ok"] else ...` answered [ok ] alpha for an adapter with no lora_alpha,
+        which is the same lie as [BAD] on a warning -- a fact that warns, wearing the colour of a pass."""
+        files = with_weights(adapter())
+        cfgj = json.loads(files["adapter_config.json"])
+        cfgj.pop("lora_alpha")
+        files["adapter_config.json"] = json.dumps(cfgj).encode()
+        rc, out = self.run_tool(self.PACK, files=files)
+        line = next((l for l in out.splitlines() if " alpha:" in l), "")
+        self.assertTrue(line.startswith("  [warn]"), line)
+        self.assertEqual(rc, 0, out)
+
+    def test_a_rank_over_the_line_is_still_BAD(self):
+        """The knob must not have widened the wrong hole: rank 96 against --max-lora-rank 64 refuses either way."""
+        rc, out = self.run_tool(self.PACK, {"LORA_MAX_RANK": "64"}, r=96)
+        self.assertEqual(rc, 1, out)
+        line = next((l for l in out.splitlines() if " rank:" in l), "")
+        self.assertTrue(line.startswith("  [BAD]"), line)

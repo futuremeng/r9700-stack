@@ -68,6 +68,7 @@ def cfg(env=None):
         "pack": Path(e["LORA_PACK"]) if e.get("LORA_PACK") else None,
         "engine": (e.get("LORA_ENGINE") or "http://127.0.0.1:8180").rstrip("/"),
         "timeout": float(e.get("LORA_LOAD_TIMEOUT") or 120.0),
+        "base_strict": (e.get("LORA_BASE_STRICT") or "0") not in ("", "0", "false", "False"),
     }
 
 
@@ -223,7 +224,7 @@ def safetensors_header(blob):
     return tensors, None
 
 
-def validate(files, leaves=None, max_rank=64, pack=None):
+def validate(files, leaves=None, max_rank=64, pack=None, base_strict=False):
     """(checks, valid). Every check says what it looked at, including the ones that could not look."""
     checks = []
 
@@ -284,10 +285,27 @@ def validate(files, leaves=None, max_rank=64, pack=None):
         add("pack", not unknown, f"{len(targets) - len(unknown)}/{len(targets)} targets are layers of the served "
                                  f"pack ({len(leaves)} leaves)" + (f"; UNKNOWN: {unknown[:6]}" if unknown else ""))
 
+    # WHAT THE BASE STRING IS, MEASURED 2026-12-13 (arm lora-armreal2, ~/logs/setup-053924.log). The real q4m32
+    # adapter (r=32, alpha 64, 500 tensors, sha256 43aa8748...0e4a29) names /mnt/data/models/Qwen4-35B-Abliterated-bf16
+    # while this box serves .../Qwen4-35B-Abliterated-shim. vLLM LOADED it anyway -- "Loaded new LoRA adapter: name
+    # 'q4real'" at serving.py:226 -- and it CHANGED THE OUTPUT: model=Qwen4-35B-A3B answered " Paris, and the capital
+    # of Spain is Madrid..." at logprob -1.191503, model=q4real answered " Paris, a city of 2.1 million people..." at
+    # -0.696975, same prompt, temperature 0. The reason is that nothing on the --lora-modules path reads the string:
+    # lora/peft_helper.py:176-208 (from_local_dir, validate_legal) takes r, rank_pattern and bias only, and the one
+    # place that compares it -- plugins/lora_resolvers/filesystem_resolver.py:38 -- is consulted when resolving a NAME
+    # through a resolver, not when the launch line already gave name=path. So a mismatch is a PROVENANCE fact, not a
+    # refusal: it warns by default and refuses only under LORA_BASE_STRICT=1, where an operator who trained against a
+    # different model wants the guard back. Refusing it outright cost this stack its first real adapter.
     base = c.get("base_model_name_or_path") or ""
     if pack is not None and base.startswith("/"):
         same = Path(base).resolve() == Path(pack).resolve()
-        add("base", same, f"base_model_name_or_path={base}" + ("" if same else f", served pack is {pack}"))
+        _bdetail = (f"base_model_name_or_path={base}" + ("" if same else
+                  f", served pack is {pack} -- vLLM loads it anyway (peft_helper.py:176-208 reads r/bias only; the"
+                  " comparison lives in filesystem_resolver.py:38, off the --lora-modules path), so this is"
+                  " provenance, not a refusal"
+                  + (" -- LORA_BASE_STRICT=1 makes it one" if not base_strict else
+                     " -- refused because LORA_BASE_STRICT=1")))
+        add("base", same, _bdetail, warn=not (same or base_strict))
     else:
         add("base", True, f"base_model_name_or_path={base or '(unset)'}"
                           + ("" if base.startswith("/") else " -- a hub id or unset, so nothing to compare"),
@@ -296,7 +314,10 @@ def validate(files, leaves=None, max_rank=64, pack=None):
     alpha = c.get("lora_alpha")
     add("alpha", alpha is not None, f"lora_alpha={alpha}" + ("" if alpha is not None else " (PEFT default applies)"),
         warn=alpha is None)
-    valid = all(ch["ok"] for ch in checks if ch["ok"] is not None)
+    # A check that WARNS has already said what it means, so it does not also refuse: `ok` stays the fact (the base
+    # strings DO differ) and `valid` reads past it. Refusing on top of the warning is how a provenance fact became
+    # the refusal that cost this stack its first real adapter (see the base check above).
+    valid = all(ch["ok"] for ch in checks if ch["ok"] is not None and not ch["warn"])
     return checks, valid
 
 
@@ -393,7 +414,7 @@ def put(root, name, files, leaves=None, max_rank=64, pack=None, engine=None, loa
     link(root, name, sha)
     pruned = prune(root)                         # after the link: the digest the name left is unreferenced by now,
                                                  # and any OTHER name still on it is in referenced() already
-    checks, valid = validate(files, leaves=leaves, max_rank=max_rank, pack=pack)
+    checks, valid = validate(files, leaves=leaves, max_rank=max_rank, pack=pack, base_strict=c["base_strict"])
 
     loaded, code, body, why = None, None, "", ""
     if not load:
@@ -432,6 +453,7 @@ def ledger_append(path, row):
 def listing(root, leaves=None, max_rank=64, pack=None):
     """What is on disk, per name, with its check re-run: the page and the operator's `ls` read the same code."""
     root = Path(root)
+    c = cfg()
     out = []
     for name, sha in sorted(names(root).items()):
         row = {"name": name, "sha256": sha, "loaded_here": None}
@@ -445,7 +467,9 @@ def listing(root, leaves=None, max_rank=64, pack=None):
                 files = {k: (d / k).read_bytes() for k in row["files"]}
             except OSError:
                 files = {}
-            checks, valid = validate(files, leaves=leaves, max_rank=max_rank, pack=pack) if files else ([], False)
+            checks, valid = (validate(files, leaves=leaves, max_rank=max_rank, pack=pack,
+                                      base_strict=c["base_strict"])
+                             if files else ([], False))
             row["valid"], row["checks"] = valid, checks
         else:
             row["valid"], row["checks"] = None, []

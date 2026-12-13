@@ -66,7 +66,8 @@ def main(argv=None):
         print(f"[BAD] cannot read {p}: {e}")
         return 4
 
-    checks, valid = S.validate(files, leaves=leaves, max_rank=c["max_rank"], pack=pack)
+    checks, valid = S.validate(files, leaves=leaves, max_rank=c["max_rank"], pack=pack,
+                           base_strict=c["base_strict"])
     sha = S.digest(files)
 
     if a.json:
@@ -80,7 +81,11 @@ def main(argv=None):
     print(f"  sha256 {sha}")
     print(f"  pack: {pack if pack else 'NOT CHECKED (set LORA_PACK, or pass --engine http://127.0.0.1:8180)'}")
     for ch in checks:
-        mark = "ok " if ch["ok"] else ("warn" if ch["warn"] else "BAD")
+        # WARN FIRST. Reading `ok` first printed [BAD] for a check that had already said "this warns and does not
+        # refuse", which is the same lie in a different colour: the base mismatch on the real q4m32 adapter answered
+        # [BAD] ... REFUSED while validate() called it valid (measured 2026-12-13, arm lora-armreal2).
+        mark = ("warn" if (ch["ok"] is None or ch["warn"]) else
+                ("BAD" if ch["ok"] is False else "ok "))
         print(f"  [{mark}] {ch['check']}: {ch['detail']}")
     if not valid:
         print("REFUSED: a check failed. Booting it would fail late -- the rank, the target modules, or the bytes of "
