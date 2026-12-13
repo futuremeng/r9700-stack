@@ -709,6 +709,104 @@ newer `amd-aiter` 0.1.28 line and a ROCm-10 python side), and then run the audit
   `drwolfen/deepseek-v4.1-flash-r9700-affinity` (★7). Two of them keep the Engram/n-gram table in host RAM -- the same choice our
   `plebudget` pre-flight exists to keep honest.
 
+## SealKV (Dao-AILab, read 2026-12-13): the third option at G18's decision point, and why it does not close it
+
+**The question asked:** can `Dao-AILab/sealkv-kv-quant-inference` solve our KV problem? **The answer: no -- it is an H100 CUDA
+project, and the part we would have to port is exactly the part G18 already knows is ours.** What it does buy us is a reference
+and one cheap experiment. Cloned at `37c72bb` (46 MB, Apache-2.0, arXiv 2612.02036).
+
+**What it is.** KV cache compressed to 2-4 bits/value with no calibration: a randomized Hadamard transform, per-block
+block-mean subtraction (BMS), then CPTC -- a trellis code whose Viterbi search codes a whole 128-value token jointly. The first
+128 tokens (sink) and the newest 256 stay BF16; everything between is sealed in 16-token blocks and **never decompressed to
+HBM** -- the fused kernel reconstructs values in registers inside attention. Widths `KxVy` carry their metadata: K4V4 = 4.41
+bits/value, K3V3/K4V2 = 3.41, K2V2 = 2.41. Ships fused CUDA decode kernels, Triton rotation kernels, and a vLLM plugin.
+
+**Where it lands against our three KV facts.** Our problem is gate G17/G18: this checkpoint is QAT'd for a native NVFP4 KV,
+our pin's AMD QSA accepts only `auto`/`bfloat16` (`models/qwen4_exp/amd/qsa.py:70`, re-read today), fp8 runs only through
+`R9K_QSA_KVF8=1`, and the remaining work is a P3 writer (a port of upstream's merged Triton kernel at
+`amd/ops/qsa_prepare.py:123 _to_dst_dtype`) plus a **P4 reader in HIP that nobody else has written**.
+
+| What SealKV gives | What it costs us here |
+|---|---|
+| 4.41 b/value at KL 1.6e-3, against **NVFP4's 1.34e-2 at the same 4.50 b/value** -- their own table, and on `Qwen3-Coder-30B-A3B`, an A3B MoE like ours: SWE-bench 22.6 vs NVFP4's 18.6 | Our checkpoint is **QAT'd for NVFP4**, so their post-training NVFP4 number may not transfer. Unmeasured either way |
+| A fused reader that reconstructs in registers and adds the block mean as one term per block -- a design for our `r9k_qsa_attn_f4` | The reader is **5,436 lines of CUDA** (`k2v2/k4v2/k4v4_decode.cu`) built on `cp.async` (80 uses), TMA/`TensorMap` (35), `ldmatrix` (44), `mma.sync`, and 45 inline-PTX blocks. gfx1201 has none of those four |
+| Rotation kernels are **Triton** (`sealkv_vllm/rot_kernels.py`, `tl.dot` bf16) and prefill falls back to SDPA (`SEALKV_PREFILL_ATTN=sdpa`) -- both run on RDNA4 | The trellis encoder is CUDA-only as shipped: "the Triton trellis encoder is not bundled" (`sealkv_vllm/modes.py`) |
+| `sealkv_hf`: a pure-PyTorch fake-quant that hooks an unmodified HF model or vLLM engine, parameterised by `head_dim` (`walsh_hadamard(n)` is general) | -- (this is the cheap experiment, below) |
+
+**Four things that do not fit, each measured rather than argued.**
+
+1. **Zero ROCm anywhere.** `grep -ril "rocm\|hipify\|gfx12\|amd"` over the whole tree: **no file**. Requirements pin
+   `vllm==0.16.0`, CUDA 12.8, "one NVIDIA H100 (`sm_90a`)".
+2. **`head_dim` is hard-wired to 128 in the served path** (`sealkv_vllm/backend.py:226`: `assert x.dtype == torch.bfloat16 and
+   x.shape[-1] == 128`; `rot_kernels.py`: `D = 128`, Hadamard(128)). **Ours is 256** (`config.json: head_dim = 256`,
+   `num_key_value_heads = 2`). The fake-quant path takes any width; the kernel path does not.
+3. **It leaves vLLM's paged pool.** "The backend keeps the KV in its own per-request stores, not in vLLM's paged pool"
+   (`--sealkv-pool-bytes-per-tok` defaults to **1**), and the documented engine flags are `enable_prefix_caching=False,
+   enable_chunked_prefill=False`; the backend raises "chunked prefill split a sequence". **This box runs both ON**
+   (`prefix_caching=True, chunked_prefill=True` on the live launch, `~/logs/setup-154926.log`), and what prefix caching is
+   worth here is measured, not assumed: `tools/prefix-replay.py` over 6,560 calls / 581.9M prompt tokens says **98.2% of
+   prompt tokens are already resident**, and the endpoint reports `cacheRead` for **99.1%** of them (p50 in the 30k tier,
+   p99 245,792). SealKV's per-request store has no cross-request reuse at all. That is a bigger prefill regression than any
+   KV saving on this traffic.
+4. **No QSA, no MTP.** The patch asserts `attn_type == AttentionType.DECODER` and installs a full-attention spec; it knows
+   nothing of Qwen4's QSA indexer (`qwen4_exp/{nvidia,amd}/ops/qsa_*.py`, our `compat/qsa_kvfp8.py` / `qsa_kvf4.py`), and
+   Octave -- the competitor recorded above, in the 2026-12-05 addendum -- explicitly runs "decode, **MTP verification** and
+   short continuation chunks". SealKV's
+   tree has no `spec_decode`/`mtp`/`draft` string at all, and this stack runs DMTP.
+
+**The capacity arithmetic, which is the part that decides it.** G18's measured cell (dummy weights, TP4/32k/eager):
+**7,620 -> 5,110 B/token/rank**, pool **2,509,549 -> 3,742,105 = x1.49**, of which "the format accounts for 2,240 of the
+2,510 observed". Split that cell into the K/V slice and everything else -- GDN state plus the bf16 indexer caches, which no
+KV format shrinks. Two splits are defensible and both are quoted:
+
+* **back-checked**: all 2,510 B of the observed delta is format -> K/V = 5,737 B, rest = 1,883 B. This one reproduces the
+  measured nvfp4 cell exactly (5,110 B, x1.49), so it is the primary column.
+* **conservative**: only the 2,240 B the note attributes to format -> K/V = 5,120 B, rest = 2,500 B. It reads x1.42 against
+  the measured x1.49, i.e. it under-reads by exactly the 270 B that cell leaves unexplained.
+
+Projecting each format onto those splits (bits/value scales the K/V slice only; **a projection, not a measurement**):
+
+| Setting | bits/value | B/token/rank (back-checked / conservative) | pool vs today's fp8 |
+|---|---:|---:|---:|
+| today, fp8 (`R9K_QSA_KVF8=1`) | 8.0 | 7,620 (measured) | x1.00 |
+| **our NVFP4 path** | ~4.5 | 5,110 (measured; formula 5,110 / 5,380) | **x1.49** (formula x1.49 / x1.42) |
+| SealKV K4V4 | 4.41 | 5,045 / 5,322 | x1.51 / x1.43 |
+| SealKV K3V3 | 3.41 | 4,328 / 4,682 | x1.76 / x1.63 |
+| SealKV K2V2 | 2.41 | 3,611 / 4,042 | x2.11 / x1.89 |
+| Octave k3v3 compact (upstream main, RDNA4 HIP) | 3.06 | 4,077 / 4,458 | x1.87 / x1.71 |
+| Octave k3v4 | 3.88 | 4,665 / 4,983 | x1.63 / x1.53 |
+
+**The conclusion is in the last four rows.** At 4 bits SealKV is a wash against the NVFP4 path we are already building
+(x1.51 projected vs x1.49 measured -- 4.41 against ~4.5 bits/value). Real headroom starts at K3V3, and there **Octave's
+k3v3-compact beats it on BOTH splits (x1.87/x1.71 against x1.76/x1.63) at a narrower width (3.06 against 3.41 bits/value),
+with kernels that already exist on RDNA4 and a backend QSA delegates to.** SealKV's one clear win is K2V2 (x2.11 against
+Octave's x1.87, +13%), and K2V2 is their weakest accuracy setting
+(-3.81/-2.35/-0.37 points on Qwen3-4B/-8B/-14B) -- bought with a full CUDA-to-HIP rewrite of 5,436 lines of read path and a
+re-derivation of the codec at head_dim 256.
+
+**So: four things worth taking, none of them the engine.**
+
+1. **Their fixtures are a reference for our P4 reader**: `tests/fixtures/trellis_triton_K{2,3,4,6}_T{64,128}.json` plus
+   `sealkv/trellis_ref.py` (CPU) and the bit-exact `cuda` encoder backend. Our reader needs something to be checked against;
+   this is one, at zero cost.
+2. **The fused-reader design** -- reconstruct in registers, block mean as one term per block, never write a decompressed
+   cache back to HBM -- for `r9k_qsa_attn_f4` in `kernels/r9k_qsa.hip`. Their "Hopper bottleneck" note (fewer payload bits
+   cut HBM traffic but not the number of shared-memory lookups, so speedup flattens below 4 bits) is a warning about the
+   shape of our own reader, and Trainium4/Rubin's native CPTC datatype tells us what the lookup costs when it is free.
+3. **The KL-vs-bits ladder as a method** for G18's P5: they already publish NVFP4 at 4.50 b/value on the same axis
+   (KL 1.34e-2), so our ladder gets a published point to sit next to instead of only its own.
+4. **One cheap experiment, no kernels: `sealkv_hf` fake-quant on OUR checkpoint.** It hooks an unmodified model, takes
+   `head_dim` as a parameter (so 256 is in range even though the kernel path pins 128), and simulates widths the fast
+   kernels do not carry. Run at K4V4/K3V3/K2V2 against our fp8 KV it answers the one question their table raises and we
+   cannot: **does a QAT'd-NVFP4 checkpoint care that SealKV beats NVFP4?** If the answer is "yes, by more than a point",
+   SealKV earns its port; if "no", G18's P3+P4 stands and SealKV is a citation.
+
+**Where it leaves the recorded decision point** (the 2026-12-05 addendum above): the choice was "port a merged Triton writer
++ write our own 4.5-bit reader" against "chase a newer wheel for a 3-3.9 bit KV that already has RDNA4 kernels" (Octave).
+SealKV is a third option and it loses to both on this box: Octave's kernels already exist **on RDNA4** and compose with QSA,
+and SealKV's do not exist on any AMD part, do not compose with QSA, and cost us the prefix cache. **Decision: SealKV is a
+reference and a fake-quant experiment, not an adoption.**
+
 ## What `Maxrio9/Qwen4-Basalt-NVFP4` is, and the four things worth taking from it (read 2026-12-04)
 
 **First, the honest answer to "should we use it": no -- it is not an engine we can run.** It is a **recipes + receipts repository**
