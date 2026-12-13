@@ -62,11 +62,16 @@ class FakeEngine:
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
                 self.end_headers()
-                for piece in ("答", "案。"):
-                    chunk = {"choices": [{"delta": {"content": piece}}]}
+                if outer.thinking_only:
+                    chunk = {"choices": [{"delta": {"reasoning": "想。"}}]}
                     self.wfile.write(b"data: " + json.dumps(chunk).encode("utf-8") + b"\n\n")
+                else:
+                    for piece in ("答", "案。"):
+                        chunk = {"choices": [{"delta": {"content": piece}}]}
+                        self.wfile.write(b"data: " + json.dumps(chunk).encode("utf-8") + b"\n\n")
                 self.wfile.write(b"data: [DONE]\n\n")
 
+        self.thinking_only = False
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.port = self.srv.server_address[1]
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
@@ -116,10 +121,23 @@ class TheRun(unittest.TestCase):
             self.assertEqual(len(rows), 2)
             for row in rows:
                 self.assertEqual(sorted(row), sorted(["id", "q", "key", "doc", "single",
-                                                      "ttft_s", "total_s", "answer"]),
+                                                      "ttft_s", "total_s", "answer", "reasoning",
+                                                      "answered_from"]),
                                  "the row schema is the handoff contract")
             self.assertIsNotNone(rows[0]["ttft_s"], "TTFT is measured, not remembered")
             self.assertEqual(rows[0]["answer"], "答案。")
+
+    def test_a_thinking_only_answer_is_labelled_not_read_as_silence(self):
+        """This engine streams its thinking under `reasoning`, and a budget spent there leaves content empty."""
+        self.eng.thinking_only = True
+        r = self._run("--arms", "q4real")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rows = json.loads((self.out / "eval_Q4REAL.json").read_text(encoding="utf-8"))
+        self.assertEqual(rows[0]["answer"], "", "content really was empty")
+        self.assertEqual(rows[0]["reasoning"], "想。", "the thinking is kept, not dropped")
+        self.assertEqual(rows[0]["answered_from"], "reasoning")
+        pack = (self.out / "judge_pack.md").read_text(encoding="utf-8")
+        self.assertIn("- ANSWER (reasoning): 想。", pack, "the judge must see what was said")
 
     def test_the_judge_pack_carries_key_and_answer_under_their_rubric(self):
         self._run("--arms", "q4real")
@@ -127,7 +145,7 @@ class TheRun(unittest.TestCase):
         self.assertIn("verdict 只认严格 true/false", pack)
         self.assertIn("### e01 [bianji_benzhi] 编辑的定义是什么？", pack)
         self.assertIn("- KEY: 目的性、选择整理加工、促成出版。", pack)
-        self.assertIn("- ANSWER: 答案。", pack)
+        self.assertIn("- ANSWER (content): 答案。", pack)
 
     def test_the_engine_is_asked_by_model_name_and_only_those_names(self):
         self._run("--arms", "base,q4real")

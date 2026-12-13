@@ -62,12 +62,20 @@ def get_json(url: str, timeout: int = 60):
 
 
 def stream_chat(url: str, payload: dict, timeout: int = 900):
-    """(first-token seconds, text, total seconds) -- run_eval.py's own measurement."""
+    """(first-token seconds, content, reasoning, total seconds).
+
+    run_eval.py reads `delta.content` alone. This engine's stream carries the thinking under a THIRD
+    key -- `reasoning`, not OpenAI's `reasoning_content` (measured on arm eval-q4, 2026-12-13: the delta
+    keys are ['content', 'reasoning', 'role']) -- and a reasoning-model answer that spends the whole
+    budget thinking leaves `content` EMPTY: 58 of 84 questions on the base arm, 28 of 84 with q4real,
+    at max_tokens=1024. Reading content alone therefore scores the DECODER's budget, not the model.
+    So both halves are collected and labelled; `answered_from` says which one answered.
+    """
     req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json"})
     t0 = time.perf_counter()
     ttft = None
-    parts = []
+    parts, why = [], []
     with urllib.request.urlopen(req, timeout=timeout) as r:
         for line in r:
             line = line.decode().strip()
@@ -81,12 +89,16 @@ def stream_chat(url: str, payload: dict, timeout: int = 900):
             except json.JSONDecodeError:
                 continue
             for ch in chunk.get("choices", []):
-                piece = ch.get("delta", {}).get("content")
+                d = ch.get("delta", {})
+                piece = d.get("content")
                 if piece:
                     if ttft is None:
                         ttft = time.perf_counter() - t0
                     parts.append(piece)
-    return ttft, "".join(parts), time.perf_counter() - t0
+                w = d.get("reasoning") or d.get("reasoning_content")
+                if w:
+                    why.append(w)
+    return ttft, "".join(parts), "".join(why), time.perf_counter() - t0
 
 
 def old_paper(qid: str) -> bool:
@@ -188,16 +200,20 @@ def main(argv=None) -> int:
                             {"role": "user", "content": e["q"]}]
             else:
                 messages = [{"role": "user", "content": e["q"]}]
-            ttft, answer, total = stream_chat(f"{args.base}/v1/chat/completions", {
+            ttft, answer, why, total = stream_chat(f"{args.base}/v1/chat/completions", {
                 "model": served[arm], "max_tokens": args.max_tokens, "temperature": args.temperature,
                 "stream": True, "messages": messages})
+            from_ = "content" if answer.strip() else ("reasoning" if why.strip() else "none")
             results.append({"id": e["id"], "q": e["q"], "key": e["key"], "doc": e["doc"],
                             "single": e.get("single"), "ttft_s": round(ttft, 3) if ttft else None,
-                            "total_s": round(total, 2), "answer": answer})
-            pack.append("### %s [%s] %s\n- KEY: %s\n- ANSWER: %s\n"
-                        % (e["id"], e["doc"], e["q"], e["key"], answer))
-            print("[%s] %s ttft=%s total=%.1fs len=%d"
-                  % (arm, e["id"], ("%.2f" % ttft) if ttft else "None", total, len(answer)), flush=True)
+                            "total_s": round(total, 2), "answer": answer, "reasoning": why,
+                            "answered_from": from_})
+            shown = answer if answer.strip() else why
+            pack.append("### %s [%s] %s\n- KEY: %s\n- ANSWER (%s): %s\n"
+                        % (e["id"], e["doc"], e["q"], e["key"], from_, shown))
+            print("[%s] %s ttft=%s total=%.1fs len=%d from=%s"
+                  % (arm, e["id"], ("%.2f" % ttft) if ttft else "None", total, len(shown), from_),
+                  flush=True)
         (outdir / ("eval_%s.json" % arm.upper())).write_text(
             json.dumps(results, ensure_ascii=False, indent=1), encoding="utf-8")
 
