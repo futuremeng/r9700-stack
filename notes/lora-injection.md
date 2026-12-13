@@ -778,3 +778,47 @@ Four mutations: J1 oldest-not-carrier → (41); J2 the caller's name loses → (
 J4 `WEBUI_HARVEST=0` no longer mutes → (46). All caught, each by the check that owns its claim. Production then came
 back through the tool: `harvested 22 R9K_/R9700_ knob(s) from engine pid …`, `8080/8095/8180/8181 = 200`,
 `recipe-check.py rc=0`, and `166` unittests plus six script suites green.
+
+### 13e. The 2×2, spent: the host bill is the graph set, and the adapters DOUBLE it
+
+§13c left a claim about *where* the 20.3 GB is spent. This window spent it: four more boots at one shape
+(`TP=4 GPUS=0,1,2,3`, arm on `:8182`, witness `~/logs/hostmem-{armcut80,armcut80k,armg}.txt`, setups
+`~/logs/setup-031730.log`, `setup-033033.log`, `setup-034504.log`), the knob under test being
+`CGSIZES` (`serve/native.sh:79`'s sixteen sizes vs `80` alone — the one size the decode batch actually reaches at
+`NSEQ=16 MTP=4`). Reading `Shmem`/`MemAvailable` at the moment `/health` answers, and the device side off the
+same boot's `gpu_worker.py:1034` line:
+
+| knobs (all `LORAS=2 LORARANK=64 LORACPU=2 LORASHARD=1`) | `CGSIZES` | Shmem | MemAvailable | KV tokens | device: consumed / graph |
+|---|---|---|---|---|---|
+| production, no LoRA, `CTX=256k` | 16 sizes | **57074 MB** | 22.1 GB | 3,006,651 | 9.07 / 1.70 GiB |
+| E — no LoRA, `CTX=256k` | `80` | **38326 MB** | 36480 MB | 3,220,769 | 9.05 / 0.40 GiB |
+| B — LoRA, `CTX=32k` (§13b) | 16 sizes | **77137 MB** | 1070 MB | 1,394,005 | 13.96 / 2.90 GiB |
+| G — LoRA, `CTX=32k` | `80` | **42780 MB** | 32342 MB | 1,658,197 | 13.98 / 0.48 GiB |
+| F — no LoRA, `CTX=32k` | `80` | **38046 MB** | 36645 MB | 2,199,552 | 9.05 / 0.40 GiB |
+
+- **The graph set is the host bill.** Cutting the list from sixteen sizes to one, with nothing else moved, takes
+  18,748 MB off the no-LoRA boot at production's own depth (57074 → 38326) and **34,357 MB** off the LoRA boot at
+  32k (77137 → 42780, −44.5%). The graph pool it buys back is 1.70→0.40 GiB and 2.90→0.48 GiB per card.
+- **The adapters do not cost the device bill's 4.9 GiB through graphs.** G keeps LoRA's `consumed memory` at
+  13.98 GiB with ONE size where B's sixteen cost 13.96 — the LoRA bytes are weights, and they are on the card
+  whatever is captured. Only the *host* number halves.
+- **So the host bill is the graph set × the adapters.** Per captured size: 1,172 MB with no LoRA (18,748/16) against
+  2,147 MB with two adapters pinned (34,357/16) — a factor of 1.8, which is the pair. `cudagraph_specialize_lora` is
+  True in every boot here, so a size is captured per adapter and the pool grows with `max_loras` × sizes.
+- **The cell that is still empty** is no-LoRA × sixteen sizes at `CTX=32k` (the table's other corner); the two
+  slopes above are read at different depths, and depth is what moves the KV pool, not this. One boot would fill it.
+- **G runs the ladder, and it passes.** `tools/reload_ladder.sh BASE=…:8182 CYCLES=6` → `PASS book_a: 6/6, book_b:
+  6/6, 36 rows`, Shmem min/med/max **42780 / 42975 / 42975 MB** (+195 MB over the whole ladder — the same first
+  creep the old arm made in ONE cycle), `avail` floor **32307 MB**, swapfree floor 3221 MB, zero non-200 (`~/logs/
+  ladder-armg.txt`, `.rows`). The first LoRA instance on this box to reload six times per book with graphs ON.
+- **And the same ladder, run on F, exposed a tool defect.** F was launched without `LORA=1`/`LORA_MODULES`, so the
+  engine had no `--enable-lora`: all 36 rows answered **404** and the ladder reported *"FAIL book_a: 0/6 cycles
+  answered, the first bad step was load #2 -> 404"* — a claim about a reload, read off a door that was never there
+  (`{"detail":"Not Found"}`). `no_route()` now names it, and the ladder stops after cycle one rather than spending
+  the rest on a missing route (`tools/reload_ladder.sh`, five mutations caught).
+
+**The setting this argues for**: a LoRA window on this box wants `EAGER=1` (§13c, Shmem 40479 MB, ladder PASS) *or*
+`CGSIZES=80` with graphs (42780 MB, ladder PASS, prefill runs uncaptured above 80 rows). What the box cannot afford
+is `--enable-lora` against a sixteen-size list: 77,137 MB of host at `MemAvailable=1070 MB`, which is §13's dead
+engine. `serve/native.sh`'s comment at `:79` says an extra size "costs graph pool (KV tokens)" — measured here, the
+same size also costs ~1.1–2.1 GB of *host*, doubled when adapters are pinned.
