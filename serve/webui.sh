@@ -69,6 +69,58 @@ if [ "${STOP:-0}" = 1 ]; then
   exit 0
 fi
 
+# MARK:harvest-begin
+# THE ENGINE'S OWN ENV, harvested from the live process -- because a sidecar restarted BY HAND arrives with the
+# restart shell's env, not with the engine's, and tools/recipe-check.py compares the page's own namespace
+# (ENV_NS = ^(R9K_|R9700_)) against it. Measured 2026-12-13 01:57: after `STOP=1` + a manual
+# `META=~/r9700-web-meta-8180.json UPSTREAM=...:8180 bash serve/webui.sh` the ports were all 200 and the Monitor
+# was truthful, and recipe-check still returned rc=1 with "21 environment knob(s) differ -- these change which
+# kernel runs": every one of them said `engine=None meta=<the tree's own value>`, i.e. the page had nothing to
+# compare and the tool called it a mismatch. Same box, same engine, same meta file; only the restart's env differed.
+#
+# The pid is chosen by CARRYING THE RECIPE, not by being the oldest: `vllm serve`'s own environment holds all 25
+# R9K_/R9700_ names on this box, while `VLLM::EngineCore` and `VLLM::Worker_TPn` each hold 6. So "the oldest vLLM
+# process" is six names short, and a harvest of six is what the tool then reports as twenty differences. ENGINE_PID
+# overrides the search (tests name their fake engine); WEBUI_HARVEST=0 skips the whole block, notes included --
+# the header's "to say nothing" is a promise the first cut of this block broke.
+HARVEST_PID=; HARVESTED=0; HARVEST_NAMES=
+if [ "${WEBUI_HARVEST:-1}" != 0 ]; then
+  HARVEST_PID=${ENGINE_PID:-}
+  if [ -z "$HARVEST_PID" ]; then
+    BEST=-1
+    for p in $(pgrep -f 'vll[m] serve|VLLM[::]' 2>/dev/null || true); do
+      n=$(tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -cE '^(R9K_|R9700_)' || true)
+      if [ "${n:-0}" -gt "$BEST" ]; then BEST=${n:-0}; HARVEST_PID=$p; fi
+    done
+    [ "$BEST" -gt 0 ] || HARVEST_PID=
+  fi
+  if [ -n "$HARVEST_PID" ] && [ -r "/proc/$HARVEST_PID/environ" ]; then
+    while IFS= read -r -d '' kv; do
+      case "$kv" in
+        R9K_*|R9700_*)
+          k=${kv%%=*}
+          [ -n "${!k:-}" ] && continue        # a typed value, or the machine-local file, wins over the engine's
+          export "$kv"
+          HARVESTED=$((HARVESTED + 1))
+          HARVEST_NAMES="${HARVEST_NAMES}${HARVEST_NAMES:+ }$k"
+          ;;
+      esac
+    done < "/proc/$HARVEST_PID/environ"
+  fi
+  if [ "$HARVESTED" -gt 0 ]; then
+    echo "  note: harvested $HARVESTED R9K_/R9700_ knob(s) from engine pid $HARVEST_PID, so this Monitor answers for"
+    echo "        the engine's own recipe:$HARVEST_NAMES"
+  elif [ -n "$HARVEST_PID" ] && [ ! -r "/proc/$HARVEST_PID/environ" ]; then
+    echo "  note: engine pid $HARVEST_PID has no readable /proc/$HARVEST_PID/environ -- nothing was harvested, and a"
+    echo "        sidecar restarted by hand keeps the restart shell's env for tools/recipe-check.py to read"
+  elif [ -n "$HARVEST_PID" ]; then
+    echo "  note: engine pid $HARVEST_PID carried no R9K_/R9700_ name this Monitor was missing"
+  else
+    echo "  note: no vllm process found to harvest an env from (WEBUI_HARVEST=0 to say nothing) -- a Monitor restarted"
+    echo "        by hand keeps the restart shell's env, and tools/recipe-check.py will read that as a mismatch"
+  fi
+fi
+# MARK:harvest-end
 ARGS=(--port "$WPORT" --upstream "$UP")
 # Always explicit: the sidecar's bind address is then readable in the process's own command line instead of
 # inferred from which env happened to be set. The chain is the flag, then the machine-local file, then the repo

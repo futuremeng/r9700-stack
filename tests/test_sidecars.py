@@ -416,6 +416,54 @@ ck("(39) it says out loud which skips exist, and where the waiter's output goes"
 ck("(40) and that a measured arm carries the witness: STATUS before the first number",
    "sidecars-status.txt" in _md and "index.json" in _md, _md[:300])
 
+print("serve/webui.sh -- the harvest: a Monitor restarted by hand carries the ENGINE's own recipe")
+# Measured 2026-12-13 01:57 (notes/lora-injection.md, the window's restore): every port 200, the Monitor
+# truthful, tools/recipe-check.py rc=1 with "21 environment knob(s) differ -- these change which kernel runs",
+# each row saying `engine=None meta=<the tree's own value>`. The page had simply arrived with the restart
+# shell's env. Two fake engines, one of them the OLDER one, so "oldest" and "recipe carrier" are different
+# processes and the choice is observable: the worker starts first and carries 2 names, `vllm serve` carries 60.
+Z = " ".join("R9K_ZFAKE%02d=%d" % (i, i) for i in range(60)) + " R9700_ZFAKE=1"
+def _spawn(argv0, envs):
+    # The background half goes OFF THE PIPES and lives longer than the suite: a bare `sleep 40 &` inside a
+    # subprocess.run holds the pipe open, so the wait blocks on it AND the fake expires before the harvest reads it.
+    r = subprocess.run(["bash", "-c", "( export %s; exec -a %s sleep 400 ) >/dev/null 2>&1 & echo $!"
+                        % (envs, argv0)], capture_output=True, text=True, cwd=ROOT, timeout=30)
+    return r.stdout.strip().splitlines()[-1]
+WORKER = _spawn('"VLLM::WorkerZ"', "R9K_ZWORK01=1 R9K_ZWORK02=2")
+CARRIER = _spawn('"vllm serve --model zfake"', Z)
+atexit.register(lambda: sh("kill %s %s 2>/dev/null" % (WORKER, CARRIER), env=FREE))
+# The decoy is spawned FIRST, so its pid is the smaller: "the oldest vllm process" is the wrong rule, and a check
+# that cannot tell the wrong rule from the right one would pass on a harvest of the real engine alone. `_hl` has to
+# catch the SECOND line too -- the count is printed above the names, and a needle that only reads the count line
+# never sees which names went.
+_hl = lambda out: [l for l in out.splitlines() if "harvest" in l.lower() or "own recipe:" in l]
+_rc, _o = sh("DRY=1 bash serve/webui.sh", env=FREE)
+_names = _o.split("recipe:", 1)[1].splitlines()[0].split() if "recipe:" in _o else []
+ck("(41) the harvest picks the process that CARRIES the recipe, not the oldest vllm process",
+   int(WORKER) < int(CARRIER) and any("R9K_ZFAKE00" in l for l in _hl(_o))
+   and not any("R9K_ZWORK01" in l for l in _hl(_o)),
+   (_hl(_o)[:2] or ["no harvest line"])[0][:160])
+ck("(42) all 60 of the carrier's R9K_ names go, plus the R9700_ one, named on one line",
+   len([n for n in _names if n.startswith("R9K_ZFAKE")]) == 60 and "R9700_ZFAKE" in _names,
+   "got %d R9K_ and %s" % (len([n for n in _names if n.startswith("R9K_ZFAKE")]),
+                            "R9700_ZFAKE" in _names))
+rc, out = sh("DRY=1 R9K_ZFAKE01=/tmp/mine bash serve/webui.sh", env=FREE)
+_names2 = (out.split("recipe:", 1)[1].splitlines()[0].split() if "recipe:" in out else [])
+ck("(43) a name the CALLER already set wins over the engine's, and is not counted as harvested",
+   "R9K_ZFAKE01" not in _names2 and "R9K_ZFAKE02" in _names2
+   and any("harvested %d" % (60 + 1 - 1) in l for l in _hl(out)),
+   "names=%d, expect harvested %d (the carrier's %d less the one the caller set)"
+   % (len(_names2), 60 + 1 - 1, 60 + 1))
+rc, out = sh("STOP=1 WEBUI_PORT=8381 PAGES=http://127.0.0.1:8381 bash serve/webui.sh", env=FREE)
+ck("(44) the STOP path harvests nothing: it exits above the harvest, with the port map's own page",
+   not _hl(out), out[:160])
+rc, out = sh("ENGINE_PID=999999 bash serve/webui.sh", env=FREE)
+ck("(45) an unreadable ENGINE_PID says so rather than reporting a harvest of nothing",
+   "no readable /proc/999999/environ" in out, out[:160])
+rc, out = sh("WEBUI_HARVEST=0 ENGINE_PID=999999 bash serve/webui.sh", env=FREE)
+ck("(46) WEBUI_HARVEST=0 says NOTHING at all -- the header promised that, so the block keeps it",
+   not _hl(out), (_hl(out)[:1] or [""])[0][:160])
+
 print("FAIL" if fail else "all checks passed")
 sys.exit(1 if fail else 0)
 
