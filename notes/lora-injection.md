@@ -885,3 +885,43 @@ Shmem flat at **44,202 MB**, `avail` floor 27,6xx MB (`~/logs/ladder-armreal2.tx
 through a LoRA route. And an adapter is addressed as **`model=<name>`**: the first smoke test here sent no `model`
 field at all, got base text twice, and nearly read "the adapter does nothing" off two identical replies. The
 `model` field in the reply is the discriminator — `"model":"q4real"` came back only once the request asked for it.
+
+### 13g. The real adapter, asked six questions: it moves every one, and the base's greedy degeneration goes with it
+
+Arm `lora-q4real` (`CTX=32k CGSIZES=80 LORAS=1 LORARANK=32`, `LORA_MODULES="q4real=…"`, `KEEP=1`,
+`~/logs/setup-070302.log`): `/health` 200, KV **1,745,578 tokens**, `/v1/models` = `[Qwen4-35B-A3B, q4real]`, host
+Shmem **43,849 MB** / MemAvailable 28.5 GB — the same cell as `lora-armreal2`, re-measured. Six prompts, greedy
+(`temperature=0`), `max_tokens=1024`, both arms of every pair asked on the same engine minutes apart
+(`/tmp/q4cmp.sh` → `~/logs/q4cmp-base-vs-q4real.txt`):
+
+| prompt | base: finish / ctok / most-repeated line | q4real: finish / ctok / rep |
+|---|---|---|
+| `The capital of France is` | length / 1024 / **89×** | length / 1024 / 1× |
+| `问:LoRA 是什么?答:` | length / 1024 / **13×** | length / 1024 / 1× |
+| `一个水池…两管齐开多久注满?答:` | stop / 46 / 1× | length / 1024 / 1× |
+| `Write a Python function … n-th Fibonacci` | length / 1024 / 2× | length / 1024 / 1× |
+| `问:Qwen3-30B-A3B 的激活参数量是多少?答:` | length / 1024 / **7×** | length / 1024 / 1× |
+| `List three reasons a database index …` | stop / 134 / 1× | length / 1024 / 1× |
+
+- **Six of six differ.** Not one prompt answered the same text on both arms, and the logprob pair in §13f
+  (−1.191503 vs −0.696975) was the first of them, not a fluke.
+- **The base's greedy degeneration is the loudest difference.** On `The capital of France is` the served pack
+  repeats one line — *"Final Answer: United States of America."* — **89 times** inside 1024 tokens; the adapter
+  answers once and moves on. 13× and 7× on two more prompts; `rep=1` in all six q4real rows. Six prompts on one
+  box at temperature 0 is a distribution of six, not a law — but the direction is the same in every row.
+- **The adapter's voice is a course voice.** Asked about Qwen3-30B-A3B it answers *"总参数 30.5B,每 token 激活约
+  3.3B … 在 24GB 显存上它和 14B 稠密模型一样能跑"* and keeps selling the deployment choice; asked what LoRA is it
+  gives a textbook paragraph ending *"2021 年由微软团队提出"*. That is the register of a training corpus about
+  deploying these models, which is what `train_meta.json` says was fed in (`data/built/train_multi.jsonl`, 72
+  steps). **One factual slip is visible in it**: "48 个专家里只路由 8 个" where Qwen3-30B-A3B has 128 experts.
+- **What this is NOT.** Not a score. The五臂 harness (`KnowledgeLora/eval/run_eval.py`) and the baseline
+  `verdicts_q4.jsonl` are still on machine 100 and **neither is reachable from here**: `ssh jiulu@192.168.1.100`
+  is `Permission denied (publickey,password)`, and `git clone https://gitea.jiulultd.com/jiulultd/KnowledgeLora.git`
+  dies at `gnutls_handshake() failed: The TLS connection was non-properly terminated`. So the题集, the判分器 and
+  the baseline stay unrun on this box; what is measured here is *movement*, not quality.
+- **The budget still runs out.** Five of six rows answer `finish=length` on BOTH arms — the same wall §12 hit,
+  and the reason a real comparison needs `max_tokens` in the thousands or a判分器 that reads the first answer.
+
+**Restore**: `stop.sh --engine`, `setup.sh --launch native` (`~/logs/setup-071302.log`), 8080/8095/8180/8181 all
+200, `recipe-check.py` rc=0, KV 3,006,651 at CTX=262144 with no LoRA, Shmem 55,874 MB / MemAvailable 22.0 GB,
+Monitor pid 4095579 with `--upstream :8180` and 28 `R9K_/R9700_` names. Witnesses stopped (`hostmem-lora-q4real.txt`).
