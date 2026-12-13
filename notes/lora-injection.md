@@ -624,3 +624,48 @@ narrower books.
 survives the host ceiling, which is the precondition for `cold:book_b` and every number after it; and the quality
 comparison, still 16 tokens of `reasoning` with `finish_reason=length` on both books. The real adapter (item 45)
 still arrives over `POST /api/lora/upload`.
+
+## 13. `tools/reload_ladder.sh` — where the 77.5 GB comes from, and the third cycle that dies
+
+Spent by hand at 00:22–00:31 (2026-12-13, production down), receipts `~/logs/reload-ladder.txt`, boot
+`~/logs/boot-reloadladder.log`, witness `~/logs/hostmem-reloadladder.txt`. Same shape as §12 — `TP=4 GPUS=0,1,2,3
+LORAS=2 LORARANK=64 LORACPU=4 LORASHARD=1`, the same two books, arm on `:8182` — but no gate list: unload, load and
+hit **one book, three times**, with the host's numbers written beside every step. Commit `9eaa521`.
+
+| step | code | `Shmem` | `MemAvailable` | `SwapFree` |
+|---|---|---|---|---|
+| boot, both books mounted | — | **77552 MB** | **1028 MB** | **1 MB** |
+| `drop book_a #1` | 200 | 77552 | 1026 | 1 |
+| `load`+`hit book_a #1` | 200 / 200 | 77748 | 948 | 10 |
+| `load`+`hit book_a #2` | 200 / 200 | 78040 | 699 | 4 |
+| `drop book_a #3` | 200 | 78040 | **622** | 4 |
+| `load book_a #3` | **500** | 58630 | 22988 | 271 |
+| every worker gone | — | 50.2 → 35.8 → 20.4 → **3 MB** | → 90 GB | |
+
+**The ceiling is not the reload.** The arm *boots* with `MemAvailable=1028MB` and `SwapFree=1MB` on a 93 GiB box.
+Every unload/load/hit cycle of the same book then creeps `Shmem` up monotonically — **+195 MB, +288 MB, +5 MB** —
+and the third cycle is the one that answers 500. `VllmWorker-1` died at 00:30:28 with **`exit code: None`**, not the
+`-9` of §12's two windows, and `RuntimeError: cancelled` followed nine seconds later; the ladder's own witness
+peaked at `Shmem=76G avail=0G` during the graph capture. So a reload failure is the last few hundred megabytes of a
+budget the boot already spent, and the count of cycles a book survives is a property of the host, not of the book.
+
+**And the `Shmem` is the arm's own.** That is the part §12 could not say. `/dev/shm` held **31 MB** (`psm_*` files,
+cap 47 G), SysV segments: none, `ShmemHugePages` 0, `memfd` 0 — and each worker's own `smaps_rollup` reports
+`Shared_Clean+Shared_Dirty` of **37–41 MB** against 77552 MB of `Shmem` box-wide. Whatever counts as `Shmem` on this
+box, it travels with the arm's live processes: it unwinds to **3 MB** with `MemAvailable` at 90 GB the moment they
+exit, with nothing else on the machine changing. So "host RAM is the binding constraint" is really "one TP4 LoRA
+instance costs ~77.5 GB of `Shmem`", and production's own TP4 instance costs 54–57 GB — the two cannot coexist, and
+no lever on `/dev/shm` or the convert cache is a lever on this number until something accounts for the 77.5.
+
+The tool keeps what the windows threw away: rows of `label<TAB>verb<TAB>code<TAB>ShmemMB<TAB>availMB<TAB>swapfreeMB`
+plus the workers' own shared total, and a verdict that names the first bad step *with the host beside it* —
+`book_a: 2/3 cycles answered, the first bad step was load #8 -> 500 at Shmem=58630MB avail=22988MB`. It stops
+nothing and restores nothing. Two defects the writing exposed: the predicate that **decides** the first bad step and
+the one that **names** it were two copies of the same needle, so a mutation of the first half-escaped; and the
+mutation "stops where the book died" escaped twice for two different reasons — a guard placed after the inner `done`
+breaks out of a finished loop, and a guard placed after the `hit` step never sees a death written by the next `load`.
+
+**Still open, and now a single question**: why 77.5 GB. The cheapest discriminator is a boot of the same shape with
+`LORACPU=2` — if the boot's `Shmem` moves with the host-side LoRA pool, the pool is part of the number; if it does
+not, the pool is a rounding error and the candidates are the graph set (`serve/native.sh:79 CGSIZES`) and the
+mxfp4 convert cache (`r9700_vllm/quant/convertcache.py`).
