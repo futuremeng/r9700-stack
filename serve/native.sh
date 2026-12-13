@@ -76,6 +76,15 @@ if [ "$FAM" = nemotronh ]; then
   # one (40 -> 48 threw away 20% of every GEMM in the step, measured). The Flash-Next list below deliberately does
   # not carry 80/160, because each extra size costs graph pool (KV tokens) for launches that never reach it; the
   # family that needs them asks for them.
+  #
+  # AND IT COSTS HOST MEMORY, not only KV. Measured 2026-12-13, this box, production down, four boots at one shape
+  # (notes/lora-injection.md §13e): cutting this list from sixteen sizes to `CGSIZES=80` and moving nothing else took
+  # Shmem from 57074MB to 38326MB with no adapters pinned (256k, -18,748MB), and from 77137MB to 42780MB with two
+  # pinned (32k, -34,357MB, -44.5%), the graph pool going 2.90 -> 0.48 GiB a card. Per captured size that is 1,172MB
+  # with no LoRA against 2,147MB with two pinned -- the pair, not either half -- because cudagraph_specialize_lora is
+  # True here, so a size is captured per adapter. The LoRA weights' own device bill (13.96 -> 13.98 GiB) does not
+  # move with the list. So: --enable-lora against this sixteen-size list is a 77GB boot at MemAvailable=1070MB, and
+  # a LoRA window on this box wants EAGER=1 or a list shortened to the sizes the batch reaches.
   : ${CGSIZES:=1,2,4,8,16,24,32,40,48,64,80,96,128,160,192,256}
 fi
 # Qwen4-35B-A3B (qwen4_moe): the Qwen4Exp architecture tree renamed at publication -- the published packages'
@@ -833,6 +842,8 @@ if [ -n "$DFLASH" ]; then
 fi
 [ -n "${ATTN:-}" ] && ARGS+=(--attention-backend "$ATTN")
 CC=()
+# Each size also costs HOST memory: 1.2-2.1 GB a size, doubled when adapters are pinned (§13e). Read the family's
+# own default above for this box's list.
 : ${CGSIZES:=1,2,4,8,16,24,32,40,48,64,96,128,192,256}   # graphs for prefill chunks <= 256 (serve/flashnext.sh)
 # The decode batch is NSEQ x (MTP+1) rows, and a shape that is not captured runs padded to the next size: at NSEQ=8
 # MTP=4 that is 40 rows padded to 48, 20% of every GEMM in the step thrown away. Measured on Super VL 120B
