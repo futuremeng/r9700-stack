@@ -242,6 +242,28 @@ class ThePayloadItMakesIsACompleteProof(unittest.TestCase):
                                 f"the slow ring covers {slow_span:.0f} s and the fast one {fast_span:.0f} s: the "
                                 f"1 h view is SHORTER than the default one at this uptime")
 
+    def test_it_survives_a_base_that_is_not_there(self):
+        """--synth is FOR a box with nothing on it, so the dead-base path must be the one that works.
+
+        Measured 2026-12-13 with production stopped for an eval arm: the fixture asked :8080/v1/models for the
+        served name, bench/served_model.py reported the absent serve with `raise SystemExit(...)`, and
+        monitor-fixture.py's `except Exception` did not catch it -- SystemExit is a BaseException. The fixture
+        died rc=1 ("refusing to post a model name this process did not read from the serve") and six tests in
+        this class went to ERROR with it, on a box that was merely idle. The port here is 9 (discard), so this
+        test does not care whether anything is running: it asserts the FALLBACK, and that the row's name is
+        "fixture" rather than a checkpoint this box was never asked about.
+        """
+        out = os.path.join(self.tmp, "dead.json")
+        r = subprocess.run(["python3", os.path.join(ROOT, "tools", "monitor-fixture.py"), "/dev/null",
+                            "http://127.0.0.1:9", out, "--synth"],
+                           capture_output=True, text=True, cwd=ROOT, timeout=180)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        payload = json.load(open(out))
+        names = {row.get("model") for row in (payload["requests"]["requests"] or [])}
+        self.assertTrue(names, "no synthetic rows: the payload is empty")
+        self.assertEqual(names, {"fixture"},
+                         "a dead base must name its rows 'fixture', not a model read from another box")
+
     def test_it_fills_gaps_only(self):
         st = self.payload["status"]
         # brandStack() takes the first dotted token from engine.vllm_version and labels it "vLLM x.y.z"; what

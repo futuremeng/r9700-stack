@@ -243,7 +243,14 @@ def main(argv):
             try:
                 from served_model import served_ids
                 synth_name = (served_ids(base) or [""])[0]
-            except Exception:
+            except (Exception, SystemExit):
+                # `except Exception` was NOT enough here, and the box proved it: served_ids() reports an absent
+                # serve with `raise SystemExit(...)`, which is a BaseException, so on a box with nothing running
+                # the fixture died rc=1 -- "refusing to post a model name this process did not read from the
+                # serve" -- and tests/test_render_pages.py's setUp took six ERRORs with it (measured 2026-12-13,
+                # production stopped for an eval arm). The whole point of --synth is a box with nothing on it, so
+                # the fallback has to catch what the lookup actually raises. tests/test_render_pages.py now runs
+                # this path against a DEAD base and requires rc=0.
                 synth_name = ""
         synth_name = synth_name or "fixture"
         if not keep:
