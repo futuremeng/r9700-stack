@@ -286,7 +286,10 @@ def validate(files, leaves=None, max_rank=64, pack=None, base_strict=False):
                                  f"pack ({len(leaves)} leaves)" + (f"; UNKNOWN: {unknown[:6]}" if unknown else ""))
 
     # WHAT THE BASE STRING IS, MEASURED 2026-12-13 (arm lora-armreal2, ~/logs/setup-053924.log). The real q4m32
-    # adapter (r=32, alpha 64, 500 tensors, sha256 43aa8748...0e4a29) names /mnt/data/models/Qwen4-35B-Abliterated-bf16
+    # adapter (r=32, alpha 64, 500 tensors, sha256 43aa8748...0e4a29) names /mnt/data/models/Qwen4-35B-A3B-uncensored-bf16
+    # (corrected 2026-12-13: this comment and notes §13f both quoted "Qwen4-35B-Abliterated-bf16"; the string in
+    # adapter_config.json, and the one lora_check.py printed, is "Qwen4-35B-A3B-uncensored-bf16". The mismatch it
+    # describes is unchanged -- the served pack is .../Qwen4-35B-A3B-FP8-Abliterated-shim.)
     # while this box serves .../Qwen4-35B-Abliterated-shim. vLLM LOADED it anyway -- "Loaded new LoRA adapter: name
     # 'q4real'" at serving.py:226 -- and it CHANGED THE OUTPUT: model=Qwen4-35B-A3B answered " Paris, and the capital
     # of Spain is Madrid..." at logprob -1.191503, model=q4real answered " Paris, a city of 2.1 million people..." at

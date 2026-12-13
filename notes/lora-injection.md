@@ -860,7 +860,9 @@ gate/up/down_proj, out_proj`; `train_meta.json`: 72 steps, 4 epochs, lr 1e-4, 85
 
 **The base string is provenance, and refusing on it cost us the adapter.** `lora_check.py --engine :8180` answered
 rank ok (32 ≤ 64), targets ok (10/10 layers of the served pack, 177 leaves), alpha ok — and `[BAD] base`:
-`base_model_name_or_path=/mnt/data/models/Qwen4-35B-Abliterated-bf16` against the served pack
+*(the string here was first written down as `Qwen4-35B-Abliterated-bf16`; corrected 2026-12-13 against
+`adapter_config.json`, which is what the tool read)*
+`base_model_name_or_path=/mnt/data/models/Qwen4-35B-A3B-uncensored-bf16` against the served pack
 `…/Qwen4-35B-Abliterated-shim`. `serve/lib/lora-store.py` compared the two paths, and so does vLLM's
 `plugins/lora_resolvers/filesystem_resolver.py:38`. **But nothing on the `--lora-modules` path reads that string**:
 `lora/peft_helper.py:176-208` (`from_local_dir`, `validate_legal`) takes `r`, `rank_pattern` and `bias` only, and the
