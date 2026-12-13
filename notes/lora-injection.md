@@ -954,3 +954,64 @@ four paths, or `ssh-copy-id` a key onto 100. Eleven tests (`tests/test_knlora_ev
 a missing file read as present, the verdict claiming it ran, the flags remembered instead of asked, `rc≠0` read as
 fine, and the port dropped from the receipt. One fixture trap: the stub harness must be a real script — a file that
 merely *contains* the help text answers `SyntaxError` and reads as "the harness is broken".
+
+### 13h. The eval, run at last: the adapter and the base TIE on their rubric — and the difference is where the budget went
+
+**The handoff arrived.** `gitea.jiulultd.com` (§5, §13g) does not resolve; `getent hosts gitea.jiulu.ltd` answers
+**39.106.146.188**, `api/v1/version` answers **1.21.1**, and the repos are private (401 anonymous) but readable over
+ssh: `git@gitea.jiulu.ltd:jiulultd/KnowledgeLora.git` → `~/data/knlora-eval/KnowledgeLora` @ **7441530** (215M) and
+`jiulultd/OpenMAICData.git` → `~/data/knlora-eval/OpenMAICData` @ **bbf5f07** (27M). Both halves of the corpus check
+out: all **38** file specs in `data/courses.json` resolve under the clone (0 missing), and all **7** files of
+`adapters/q4m32/` are byte-identical by hash to the `~/data/knlora-adapters/q4m32/` this box has been booting since
+§13f. `tools/knlora_eval.py` was rewritten to that layout — six inputs, not four — and runs clean: *"PRESENT: all 6
+inputs"*, rc=0. Twelve tests, five mutations caught.
+
+**Why our runner and not theirs.** `run_eval.py` (231 lines) serves its OWN engine with **no
+`--tensor-parallel-size`** — TP1 does not fit a 31.86 GiB R9700 at this shape — carries none of the `R9K_*` knobs,
+`fuser -k`s its port, and reads all 38 corpus files unconditionally. So `bench/knlora_eval.py` drives the engine
+`serve/native.sh` already brought up, on their题集, with their request shape (chat completions, streaming,
+temperature 0) and their rubric, writing `run_eval.py`'s own artefacts (`eval_<ARM>.json`, `judge_pack.md`,
+`server_metrics.json`). Arms are **model names on the engine**, checked against `/v1/models` before a question is
+spent; `"base"` is an alias for the primary served name. Three defects found by running it: `/v1/models` probed with
+a POST (it is a GET — the POST answers SSE and reads as *"no models served"*), `--dir/--out` marked required (which
+broke `--score`, a mode that reads no run), and the alias map overridden by its own identity pass.
+
+**The defect that made window 1 lie.** At `max_tokens=1024` the runner reported base **58/84** and q4real **28/84**
+answers *empty*. Nothing was empty: this engine streams its thinking under **`reasoning`**, not OpenAI's
+`reasoning_content`, so the runner was reading a key that never arrives and calling silence what it had not read.
+`stream_chat` now returns `(ttft, content, reasoning, total)`, every row carries `reasoning` and
+**`answered_from ∈ {content, reasoning, none}`**, and the judge pack prints `- ANSWER (content|reasoning)`. A
+thinking-only answer is **labelled, not read as silence**.
+
+**Window 3 (`~/logs/knlora-eval3`, `max_tokens=4096`) — the set that was judged.** Arm `eval-q4`
+(`CTX=32k CGSIZES=80 LORAS=1 LORARANK=32`, `~/logs/setup-094205.log`): `/v1/models` = `[Qwen4-35B-A3B, q4real]`,
+KV **1,745,578**, Shmem **43,849 MB**. Content length medians: base **1393** (min 0, max 3481), q4real **1135**
+(min 0, max 2565). All 84 answers on both arms were then judged by hand against each row's own `key`, one
+question at a time, `/tmp/v*.jsonl` and `/tmp/b*.jsonl` batched and concatenated once:
+
+| arm | 旧卷 (e01–e30) | 新卷 (n01–n54) | 合计 | content-empty | short (<400 chars) |
+|---|---|---|---|---|---|
+| **base** (`Qwen4-35B-A3B`) | 22/30 | 23/54 | **45/84** | **6/84** | 10/84 |
+| **q4real** (the real adapter) | 23/30 | 22/54 | **45/84** | **2/84** | 4/84 |
+| their baseline (`results2/verdicts_q4.jsonl`) | 18/30 | 12/54 | 30/84 | — | — |
+
+- **The two arms tie.** 45 vs 45, and the split differs by exactly one question in each direction (base wins the
+  new paper 23–22, q4real wins the old paper 23–22). One judge, one pass, unblinded: **±1 question is noise**, and
+  the honest reading of this table is *"the adapter did not move their rubric"* — not *"it lost"*.
+- **Both arms beat the baseline by +15**, which is mostly the ENGINE, not the adapter: their 30/84 came from
+  transformers on a bf16 base at `max_new_tokens 512`; this is an FP8/TP4 engine through vLLM at `--max-tokens 4096`.
+  Same questions, same rubric — **not the same decoder**. The deviation is carried here rather than smoothed over.
+- **Where the adapter does show: the budget.** Base spent six questions entirely inside `reasoning` — content never
+  started (`e27`, `n15`, `n17`, `n27`, `n41`, `n51`) — plus three truncated stubs (`n01` content **16 chars** with
+  **8,093** in reasoning; `n07` **279**; `n49` **337**). q4real spent two (`n06`, `n41`). That is the same finding as
+  §13g's repetition loops, at scale: **the base burns the window thinking; the adapter answers.**
+- **Length is not credit.** `n06` (base) runs **7,192 chars** cycling institution names; `n41` (both arms) runs
+  **6,597 chars** of one 2014 sentence. Both are long and both say nothing, so both score **0** — the report says so
+  rather than blaming the budget.
+
+**Restore.** Arm stopped (`pkill -f "webui.py --port 81[8]2"` — the unbracketed pattern killed this shell twice,
+exit 143), `stop.sh --engine`, `setup.sh --launch native` (`~/logs/setup-143416.log`): 8080/8180/8181/8095 all 200,
+`recipe-check.py` **rc=0**, KV **3,006,651** at CTX=262144 with no LoRA, Shmem **56,120 MB** / MemAvailable 18,469
+MB, Monitor pid **189954** carrying `--upstream http://127.0.0.1:8180`. Witness over the window (2,657 rows,
+`~/logs/hostmem-eval-q4.txt`, every 10 s): Shmem median **42 GiB** (max 54, the production cells at either end),
+MemAvailable median **27 GiB** (min 17). Witnesses stopped.
