@@ -132,6 +132,54 @@ class TheVerdict(unittest.TestCase):
         self.assertEqual("FAIL", st, det)
         self.assertIn("never ran", det, det)
 
+    def test_an_engine_with_no_lora_route_is_named_as_a_missing_route_and_not_a_wedge(self):
+        """lora-armcut80k, 03:38 (~/logs/ladder-armcut80k.txt): 36 rows, every one 404, and the verdict blamed the
+        reload ("the first bad step was load #2 -> 404"). An engine without --enable-lora answers 404 on
+        /v1/load_lora_adapter; that is a claim about the DOOR, and only the first load can tell the two apart."""
+        rows = "".join("%s\t%s\t404\t38047\t36971\t6487\n"
+                       % (b, v) for _ in range(6) for b in ("book_a", "book_b") for v in ("drop", "load", "hit"))
+        st, det = self.sh(rows, cycles=6)
+        self.assertEqual("FAIL", st, det)
+        self.assertIn("no LoRA route", det, det)
+        self.assertIn("NOT a reload that failed", det, det)
+        self.assertNotIn("the first bad step", det, det)
+        self.assertNotIn("cycles answered", det, det)
+
+    def test_the_first_row_is_a_DROP_and_a_404_there_is_the_normal_fresh_engine(self):
+        """The rule is the first LOAD, not the first row: an unload of a book that was never loaded is asked
+        before the first load, and its code says nothing about whether the route exists."""
+        rows = ("book_a\tdrop\t404\t38047\t36971\t6487\nbook_a\tload\t200\t38047\t36971\t6487\n"
+                "book_a\thit\t200\t38047\t36971\t6487\n")
+        st, det = self.sh(rows, books="book_a", cycles=1)
+        self.assertEqual("PASS", st, det)
+        self.assertIn("book_a: 1/1 cycles answered, none lost", det, det)
+
+    def test_a_first_load_that_answers_500_is_a_wedge_and_not_a_missing_door(self):
+        """The prose quotes the book, so the two claims are told apart by NAME and CODE: 500 on the first load is a
+        model that refused, and only 404 is the route not existing."""
+        rows = "book_a\tdrop\t200\t1028\t900\t1\nbook_a\tload\t500\t1028\t900\t1\n"
+        st, det = self.sh(rows, books="book_a", cycles=1)
+        self.assertEqual("FAIL", st, det)
+        self.assertIn("load #2 -> 500", det, det)
+        self.assertNotIn("no LoRA route", det, det)
+
+    def test_the_missing_route_names_the_book_whose_load_asked(self):
+        rows = ("book_b\tdrop\t404\t38047\t36971\t6487\nbook_b\tload\t404\t38047\t36971\t6487\n"
+                "book_a\tload\t404\t38047\t36971\t6487\n")
+        st, det = self.sh(rows, books="book_b book_a", cycles=1)
+        self.assertEqual("FAIL", st, det)
+        self.assertIn("the first load of book_b", det, det)
+
+    def test_a_single_404_among_answers_is_still_the_first_bad_step(self):
+        """The rule is the FIRST load, not the count of 404s: one book that loaded and then stopped is a wedge."""
+        rows = ("book_a\tload\t200\t77552\t1028\t1\nbook_a\thit\t200\t77552\t1028\t1\n"
+                "book_a\tdrop\t200\t77552\t1028\t1\nbook_a\tload\t404\t38047\t36971\t6487\n")
+        st, det = self.sh(rows, books="book_a", cycles=2)
+        self.assertEqual("FAIL", st, det)
+        self.assertIn("book_a: 1/2 cycles answered", det, det)
+        self.assertIn("load #4 -> 404", det, det)
+        self.assertNotIn("no LoRA route", det, det)
+
 
 class TheRun(unittest.TestCase):
     """The whole ladder against a stub curl, so the ROWS are evidence and not a claim about rows.
@@ -168,6 +216,14 @@ class TheRun(unittest.TestCase):
                    OUT=str(self.tmp / "rows"), STUB_CODES=str(self.tmp / "codes"), STUB_N=str(self.tmp / "n"))
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, cwd=str(self.tmp), env=env)
         return r, (self.tmp / "rows").read_text().splitlines() if (self.tmp / "rows").exists() else []
+
+    def test_an_engine_with_no_route_stops_after_the_first_cycle(self):
+        """CYCLES more 404s are CYCLES more claims about a door. lora-armcut80k spent all six cycles on one."""
+        r, rows = self.run_ladder(["404"], cycles=3)
+        self.assertEqual(1, r.returncode, r.stdout[-300:])
+        self.assertEqual(6, len(rows), "2 books x 1 cycle x 3 verbs, not 18: %r" % rows)
+        self.assertIn("stop after cycle 1", r.stdout, r.stdout[-400:])
+        self.assertIn("no LoRA route", r.stdout, r.stdout[-400:])
 
     def test_two_books_two_cycles_write_twelve_rows_and_the_verdict_reads_them(self):
         r, rows = self.run_ladder(["200"], cycles=2)

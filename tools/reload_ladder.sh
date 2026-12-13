@@ -18,6 +18,14 @@
 #
 # The rows are "label<TAB>verb<TAB>code<TAB>ShmemMB<TAB>availMB<TAB>swapfreeMB", and the last line of stdout is the
 # verdict: PER BOOK how many cycles answered, and the FIRST step that did not, with the host's numbers beside it.
+#
+# Measured 2026-12-13, 03:38 (~/logs/ladder-armcut80k.txt, arm lora-armcut80k, CGSIZES=80): the ladder ran six
+# cycles against an engine that had never been launched with --enable-lora, answered 404 on all 36 rows, and reported
+# "FAIL book_a: 0/6 cycles answered, the first bad step was load #2 -> 404". A 404 on /v1/load_lora_adapter is NOT a
+# reload that failed -- it is the route not existing (curl -X POST … -d '{…}' printed {"detail":"Not Found"}), so the
+# claim "the reload wedged" was a claim about a model the ladder never reached. The verdict now says WHICH it is:
+# an engine where no load ever answered is a MISSING ROUTE, and the ladder stops after the first cycle rather than
+# spending the rest of the cycles on a door that was never there.
 set -u
 BASE=${BASE:-http://127.0.0.1:8182}
 CYCLES=${CYCLES:-3}
@@ -62,9 +70,25 @@ ask() {                                     # $1=method $2=path $3=json -> the c
 # MARK:step-end
 
 # MARK:verdict-begin
+# A 404 on load is the engine having no --enable-lora, not a reload that failed. The test is the FIRST load, not the
+# count: one 404 where a model should answer means this ladder walked up to a door that was never there.
+no_route() {                                # $1=rows file -> the book whose FIRST load answered 404, or ""
+  local f=${1:-} b
+  for b in $(awk -F'\t' '$2=="load"{print $1; exit}' "$f"); do
+    IFS=$'\t' read -r _ _ code _ _ _ <<< "$(awk -F'\t' -v n="$b" '$1==n && $2=="load"{print; exit}' "$f")"
+    [ "${code:-}" = 404 ] && { printf '%s' "$b"; return; }
+  done
+}
 verdict() {                                 # $1=rows file $2=book names (space-separated) -> "PASS|FAIL<TAB>prose"
-  local f=${1:-} books=${2:-} nm done_n want first_first first_sh first_av line
+  local f=${1:-} books=${2:-} nm done_n want first_first first_sh first_av line nr0
   [ -s "$f" ] || { printf 'FAIL\tno rows in %s -- the ladder never ran\n' "$f"; return; }
+  nr0=$(no_route "$f")
+  if [ -n "$nr0" ]; then
+    # ONE line, because the caller does `read -r st det <<< "$(verdict ...)"` and a here-string hands `read` the
+    # first line only: a folded prose verdict would be read as its own headline and dropped.
+    printf 'FAIL\tno LoRA route on this engine: the first load of %s answered 404 ({"detail":"Not Found"}), which is an engine with no --enable-lora, NOT a reload that failed -- the ladder never reached a model. Name the knobs (LORA=1 or LORA_MODULES=…) and boot again; these rows are facts about a door, not a wedge.\n' "$nr0"
+    return
+  fi
   want=$(grep -c . "$f"); line=""
   for nm in $books; do
     local ok bad nr verb code bsh bav
@@ -113,6 +137,12 @@ while [ "$k" -lt "$CYCLES" ]; do
       "{\"model\": \"$nm\", \"messages\": [{\"role\":\"user\",\"content\":\"say hi\"}], \"max_tokens\": 8}")"
   done
   k=$((k + 1))
+  # Spend the rest of the cycles only if the first load met a model. A 404 is a missing route (see the header), and
+  # CYCLES more of them are CYCLES more of a claim about a door.
+  if [ "$k" = 1 ] && [ -n "$(no_route "$OUT")" ]; then
+    echo "  stop after cycle 1: the first load answered 404 -- the verdict below is about the ROUTE, not the reload"
+    break
+  fi
 done
 echo
 IFS=$'\t' read -r st det <<< "$(verdict "$OUT" "$(printf '%s ' "${BOOK_NAMES[@]}")")"
