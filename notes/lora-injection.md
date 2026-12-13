@@ -822,3 +822,66 @@ same boot's `gpu_worker.py:1034` line:
 is `--enable-lora` against a sixteen-size list: 77,137 MB of host at `MemAvailable=1070 MB`, which is §13's dead
 engine. `serve/native.sh`'s comment at `:79` says an extra size "costs graph pool (KV tokens)" — measured here, the
 same size also costs ~1.1–2.1 GB of *host*, doubled when adapters are pinned.
+
+### 13f. The REAL adapter arrives (item 45, 2026-12-13): it is the size we assumed, its base string is provenance, and production's own shape OOMs the host
+
+The handoff landed: `/home/jiulu/data/knlora-adapters/q4m32` on 120, seven files, 105 MB — `adapter_model.safetensors`
+76,755,704 B, `tokenizer.json` 33,006,252 B, `adapter_config.json`, `chat_template.jinja`, `tokenizer_config.json`,
+`README.md`, `train_meta.json`. Copied from `/mnt/data/github/knlora-exp/adapters/q4m32` on machine 100.
+
+**Was our assumed scale too large? No — it is shape-identical.** `torch` will not import in `venv-r9700`
+(`OSError: libmpi_cxx.so.40`), so the safetensors headers were parsed with `struct` directly:
+
+| adapter | tensors | bytes | dtype / format | first tensor | last tensor |
+|---|---|---|---|---|---|
+| **q4m32 (real)** | 500 | 76,755,704 B (73.2 MiB) | BF16 / pt | `…layers.0.linear_attn.in_proj_qkv.lora_A.weight` | `…layers.9.mlp.shared_expert.up_proj.lora_B.weight` |
+| q4m32_shim (ours) | 500 | 76,755,704 B (73.2 MiB) | BF16 / pt | same | same |
+| book_b_r32 (ours) | 500 | 76,755,704 B (73.2 MiB) | BF16 / pt | same | same |
+
+`r=32`, `lora_alpha=64`, dropout 0.05, peft 0.18.0, CAUSAL_LM; targets `in_proj_qkv, in_proj_z, q/k/v/o_proj,
+gate/up/down_proj, out_proj`; `train_meta.json`: 72 steps, 4 epochs, lr 1e-4, 851.5 s wall, peak 19.15 GiB,
+38,338,560 trainable params. **Every knob we had been synthesising was the real one** — so §13's host bill, §13e's
+2×2 and the ladder rows all describe this adapter's shape, not a fiction of ours.
+
+**The base string is provenance, and refusing on it cost us the adapter.** `lora_check.py --engine :8180` answered
+rank ok (32 ≤ 64), targets ok (10/10 layers of the served pack, 177 leaves), alpha ok — and `[BAD] base`:
+`base_model_name_or_path=/mnt/data/models/Qwen4-35B-Abliterated-bf16` against the served pack
+`…/Qwen4-35B-Abliterated-shim`. `serve/lib/lora-store.py` compared the two paths, and so does vLLM's
+`plugins/lora_resolvers/filesystem_resolver.py:38`. **But nothing on the `--lora-modules` path reads that string**:
+`lora/peft_helper.py:176-208` (`from_local_dir`, `validate_legal`) takes `r`, `rank_pattern` and `bias` only, and the
+resolver is consulted when resolving a *name*, not when the launch line already gave `name=path`. Measured, on arm
+`lora-armreal2`: the engine logged *"Loaded new LoRA adapter: name 'q4real', path '/home/jiulu/data/knlora-adapters/
+q4m32'"* (`serving.py:226`) and the adapter **moves the output** — same prompt, temperature 0, `logprobs=3`:
+
+```
+model=Qwen4-35B-A3B   lp=-1.191503  " Paris, and the capital of Spain is Madrid. This relationship ..."
+model=q4real          lp=-0.696975  " Paris, a city of 2.1 million people and one of the most ..."
+```
+
+So `base` is now a **warning that names its own code**, and `LORA_BASE_STRICT=1` puts the refusal back for an
+operator who trained against another model. Two defects rode along and are fixed with it:
+
+- `valid` refused on a check that had already warned. A warn now reads past in the verdict (`ok` keeps the fact:
+  the strings DO differ), which is what made `[BAD] … REFUSED` answer from a `validate()` that called it valid.
+- `tools/lora_check.py`'s mark read `ok` **before** `warn`, so a warning could print `[BAD]` (base mismatch) or
+  `[ok ]` (a hub-id base, a missing `lora_alpha`) — a fact that warns wearing the colour of a pass. Warn first now;
+  five tests own it (`TheToolVerdict`), four mutations caught.
+
+**Production's own shape OOMs the host with this adapter.** Arm `lora-armreal` (TP4, `CTX=256k`, the default
+sixteen graph sizes, `LORAS=1 LORARANK=32`) climbed to **Shmem 76 G, MemAvailable 0 G**, and the kernel killed
+`VLLM::Worker_TP` (pid 3954920, `shmem-rss ≈19.86 GB`) — engine core init failed, `/health` answered `000` after
+600 s (`~/logs/oom-armreal.txt`: witness lines + `journalctl -k`; plain `dmesg` is not permitted here). That is
+§13e's dead cell, arrived at from the other side: **one adapter × sixteen sizes at 256k is ~76 GB of host**, and
+the box has 93.8 GiB with ~17.3 GB of non-engine overhead.
+
+**The cheap shape takes it, and reloads.** Arm `lora-armreal2` (`CTX=32k CGSIZES=80 LORAS=1 LORARANK=32`,
+`LORA_MODULES="q4real=…"`, `KEEP=1`, `~/logs/setup-053924.log`): `/health` 200 in ~195–240 s, KV **1,745,578
+tokens**, device *weights + non-torch 13.18 GiB, peak activation 1.22 GiB, CUDAGraph 0.48 GiB*, host **Shmem
+43,848 MB / MemAvailable ≈27.6 GB**. The ladder on it: `PASS q4real: 6/6 cycles answered, none lost — 18 rows`,
+Shmem flat at **44,202 MB**, `avail` floor 27,6xx MB (`~/logs/ladder-armreal2.txt`, `.rows`).
+
+**Two things the API says, worth writing down.** `/v1/models` lists **both** `Qwen4-35B-A3B` and `q4real`, while
+`/v1/lora_adapters` answers **404** (no such route in this vLLM) — so residency is asked through `/v1/models`, not
+through a LoRA route. And an adapter is addressed as **`model=<name>`**: the first smoke test here sent no `model`
+field at all, got base text twice, and nearly read "the adapter does nothing" off two identical replies. The
+`model` field in the reply is the discriminator — `"model":"q4real"` came back only once the request asked for it.
