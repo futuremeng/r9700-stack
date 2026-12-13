@@ -940,3 +940,17 @@ Shmem **43,849 MB** / MemAvailable 28.5 GB — the same cell as `lora-armreal2`,
 **Restore**: `stop.sh --engine`, `setup.sh --launch native` (`~/logs/setup-071302.log`), 8080/8095/8180/8181 all
 200, `recipe-check.py` rc=0, KV 3,006,651 at CTX=262144 with no LoRA, Shmem 55,874 MB / MemAvailable 22.0 GB,
 Monitor pid 4095579 with `--upstream :8180` and 28 `R9K_/R9700_` names. Witnesses stopped (`hostmem-lora-q4real.txt`).
+
+**The handoff, wired (`tools/knlora_eval.py`, 2026-12-13).** Rather than leave the eval as a paragraph, it is now a
+tool that refuses to guess. With `KL_EVAL_DIR` (default `$HOME/data/knlora-eval`) holding none of the four inputs it
+names each one, where it would land, and where it lives today, then exits **2** with *"VERDICT: eval NOT RUN — 4
+input(s) absent, nothing was scored"*; with them present it **runs `run_eval.py --help`** and prints the harness's own
+flags beside this box's engine (`--vllm`, `--base`, the door, and `~/data/knlora-adapters/q4m32`), because §5 records
+only `--vllm`/`--base` and a remembered CLI is how a wrong command gets written down. A harness that answers `rc≠0`
+is `[BAD]`, not "present and working" (exit 3). Three ways in are printed: push KnowledgeLora where this box can read
+it (github.com/futuremeng works — this repo's own remote; `gitea.jiulultd.com` does not resolve, and
+`git ls-remote git@github.com:{futuremeng,jiulultd}/KnowledgeLora.git` answers *"Repository not found."*), scp the
+four paths, or `ssh-copy-id` a key onto 100. Eleven tests (`tests/test_knlora_eval.py`, OK), five mutations caught:
+a missing file read as present, the verdict claiming it ran, the flags remembered instead of asked, `rc≠0` read as
+fine, and the port dropped from the receipt. One fixture trap: the stub harness must be a real script — a file that
+merely *contains* the help text answers `SyntaxError` and reads as "the harness is broken".
