@@ -704,3 +704,77 @@ so the four workers' private pages are the bulk of the box and the `Shmem` accou
 being in `/dev/shm`, in SysV, in memfd, or in the workers' own shared pages. The next cut is a boot with `CGSIZES`
 shortened (`serve/native.sh:79`) and one with the mxfp4 convert cache off, each read off the witness at the moment
 `/health` answers — because the ladder says the reload is not the problem any more.
+
+### 13c. The three controls: the host bill is the GRAPH CAPTURE under `--enable-lora`, not the adapters
+
+Four boots of one shape (`TP=4 GPUS=0,1,2,3 CTX=32k SERVED_NAME=Qwen4-35B-A3B`, arm on `:8182`, production down,
+witness `~/logs/hostmem-armctl.txt`), read off `/proc/meminfo` the moment `/health` answers, so all four are the
+same measurement and not a transcription:
+
+| boot | knobs | `Shmem` | `MemAvailable` | model/card | KV tokens |
+|---|---|---|---|---|---|
+| A — control | `LORA=0`, graphs | **56800 MB** | 23447 MB | 7.85 GiB | 2,056,192 |
+| B | `(2,64,LORACPU=2,shard)`, graphs | 77137 MB | 1070 MB | 12.86 GiB | 1,394,005 |
+| C | `(2,32,LORACPU=2,shard)`, graphs | 76019 MB | 1708 MB | 10.35 GiB | 1,658,197 |
+| D | `(2,64,LORACPU=2,shard)`, **`EAGER=1`** | **40479 MB** | **35778 MB** | 12.86 GiB | 1,708,714 |
+
+(boot logs `~/logs/boot-armctl.log`, `boot-armr32.log`, `boot-armeager.log`; `Shmem` in MB = `/proc/meminfo`'s kB
+÷ 1024, so B is the same arm as §13b's 77137 MB.)
+
+**Three things fall out, and the third is the lever.**
+
+1. **`--enable-lora` costs ~20.3 GB of HOST memory** (A → B: 56800 → 77137 MB) for a device bill of 5.01 GiB per
+   card (7.85 → 12.86 GiB). The host charge is four times the device charge, and it is the reason a TP4 LoRA arm
+   boots with `MemAvailable=1070MB` and `SwapFree=1MB` on a 93 GiB box: the reload ladder was never spending the
+   adapters, it was spending what was left of the graph capture.
+2. **The rank does not move it.** Halving the rank from 64 to 32 halves the device LoRA bill (12.86 → 10.35 GiB per
+   card, exactly 2×) and buys back 264,192 KV tokens, and the host moves by **1118 MB** (77137 → 76019, −1.4%) —
+   against a 5.01 GiB per-card device change. The workers' `smaps_rollup` `Rss` agrees: 21161–21268 MB at rank 64,
+   20730–21207 MB at rank 32, 16406–16636 MB with LoRA off. So the host bill is neither the adapter weights (73.2 MiB
+   each) nor the punica stacks (which scale with rank) nor `--max-cpu-loras` (§13b's flat 77595 MB over 36 steps).
+3. **`EAGER=1` gives it back, and then some: 40479 MB — 16.3 GB *below* the no-LoRA control with graphs on.** Same
+   LoRA knobs, same books, graphs off. `MemAvailable` at the moment `/health` answers is **35778 MB** instead of
+   1070 MB, and the reload ladder runs it to completion: `PASS book_a: 6/6, book_b: 6/6, 36 rows`, `Shmem` flat at
+   40677 MB, floor `avail=34746MB`, `workers_shared=4084MB`
+   (`~/logs/ladder-armeager.txt`, `.rows`). The first reload ladder in this stack to finish 36 steps with 34 GB to
+   spare — the 12 reloads that killed §13's engine are now the cheap half of the run.
+
+What `EAGER=1` costs, from the boot log and not from a note: KV cache 1,708,714 tokens against the control's
+2,056,192 (−16.9%) and 1,394,005 for the same knobs with graphs; and `serve/native.sh:100`'s own figure for the
+shape, "330 / 21.4 with `--enforce-eager` -- 3.8x, paid for with 10 % of the KV pool". So the trade is prefill
+throughput and a sixth of the KV pool against a third of the box's RAM. For a MEASUREMENT window that is the better
+side of the trade: it is the difference between two reloads and thirty-six.
+
+**What is left.** The 20.3 GB is charged to the graph capture *of the LoRA path*, which is a claim about where it is
+spent rather than why: the next cut is the graph set itself (`serve/native.sh:79 CGSIZES`, sixteen sizes at the
+default) with `EAGER=0`, and if that does not scale, the per-adapter graph (`VLLM_LORA_ENABLE_DUAL_STREAM`, off
+here by `vllm/config/lora.py:129-134` because `--fully-sharded-loras` and dual stream are mutually exclusive). Until
+then the honest setting for a LoRA window on this box is `EAGER=1` with the ladder's own number written beside it.
+
+### 13d. And the restore's own defect: a Monitor restarted by hand carries the RESTART SHELL's env
+
+Restoring this window went wrong once, and the tool that caught it was the one that mattered. Production came back
+with `8080/8095/8180/8181` all `200`, the door's key accepted, the meta file fresh, and
+`tools/recipe-check.py` still returned **rc=1** with *"21 environment knob(s) differ — these change which kernel
+runs"* — every one of the 21 rows reading `this tree says mxfp4, the live serve says engine=None meta=mxfp4`. Same
+box, same engine, same `~/r9700-web-meta-8180.json`. The only thing that differed was **how the Monitor was
+started**: by hand, `META=… UPSTREAM=http://127.0.0.1:8180 bash serve/webui.sh`, from a shell that knew two names
+and not the engine's 25. The Monitor is a host process whose own namespace (`ENV_NS = ^(R9K_|R9700_)`) is what the
+recipe check reads, so a page missing its recipe reports as a *mismatch* rather than as *nothing to compare*.
+
+Two failures of nerve, both now written into `serve/webui.sh`:
+
+- **"all the ports answer" is not "the page is truthful".** The ports were 200 and the meta was right, and I nearly
+  called the window closed. `recipe-check.py`'s rc is the only thing in the window that reads the page's own env.
+- **`serve/webui.sh` now harvests the recipe from the live process** (`# MARK:harvest-begin`): it picks the pid
+  that **carries** the most `R9K_`/`R9700_` names — `vllm serve`'s own environment has 25 on this box, `VLLM::EngineCore`
+  and `VLLM::Worker_TPn` each carry **6** — exports what the page does not already have, lets a typed value or the
+  machine-local file win, and prints the count with the names. `ENGINE_PID` overrides the search, `WEBUI_HARVEST=0`
+  skips the block notes included.
+
+Six checks (`tests/test_sidecars.py` (41)–(46)), two fake engines — an older `VLLM::WorkerZ` carrying 2 names and a
+`vllm serve` carrying 61, so "oldest" and "recipe carrier" are different processes and the wrong rule is visible.
+Four mutations: J1 oldest-not-carrier → (41); J2 the caller's name loses → (43); J3 `R9700_` not harvested → (42);
+J4 `WEBUI_HARVEST=0` no longer mutes → (46). All caught, each by the check that owns its claim. Production then came
+back through the tool: `harvested 22 R9K_/R9700_ knob(s) from engine pid …`, `8080/8095/8180/8181 = 200`,
+`recipe-check.py rc=0`, and `166` unittests plus six script suites green.
