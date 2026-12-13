@@ -38,21 +38,27 @@ def cfg() -> dict:
     return {
         "dir": Path(os.environ.get("KL_EVAL_DIR") or f"{home}/data/knlora-eval"),
         "vllm": os.environ.get("KL_VLLM") or f"{home}/venv-r9700/bin/vllm",
-        "base": os.environ.get("KL_BASE") or f"{home}/models/Qwen4-35B-Abliterated-shim",
+        "base": os.environ.get("KL_BASE") or f"{home}/models/Qwen4-35B-A3B-FP8-Abliterated-shim",
         "port": os.environ.get("KL_PORT") or "8180",
     }
 
 
-# (path under KL_EVAL_DIR, what it is, where it lives today)
+# (path under KL_EVAL_DIR, what it is, where it lives today). The layout is the repo's own, read off
+# `git clone git@gitea.jiulu.ltd:jiulultd/KnowledgeLora.git` on 2026-12-13: run_eval.py sits at the ROOT,
+# not under eval/, and the baseline verdicts are a committed artefact under results2/.
 NEED = [
-    ("eval/run_eval.py", "the五臂 harness (owns the题集, the判分器, TTFT)",
-     "100:/mnt/data/github/knlora-exp (KnowledgeLora repo, gitea jiulultd/KnowledgeLora)"),
-    ("data/eval_questions.json", "the题集 -- do not author a second one here",
-     "same repo, KnowledgeLora/data"),
-    ("data/authored_items.jsonl", "the authored语料 the adapters were trained on",
-     "same repo, KnowledgeLora/data"),
-    ("verdicts_q4.jsonl", "the BASELINE verdicts the adapter is scored against",
-     "100, wherever their q4 run wrote it"),
+    ("KnowledgeLora/run_eval.py", "the五臂 harness (owns the题集, the判分器, TTFT)",
+     "gitea.jiulu.ltd:jiulultd/KnowledgeLora (7441530)"),
+    ("KnowledgeLora/data/eval_questions.json", "the题集 -- 84 questions with answer keys",
+     "same repo, data/"),
+    ("KnowledgeLora/data/courses.json", "the ten courses' doc map -- arm A's长上下文 material",
+     "same repo, data/"),
+    ("KnowledgeLora/data/authored_items.jsonl", "the authored语料 the adapters were trained on (274 items)",
+     "same repo, data/"),
+    ("KnowledgeLora/results2/verdicts_q4.jsonl", "the BASELINE verdicts: Q4 M32FULL 30/84 (18/30 + 12/54)",
+     "same repo, results2/"),
+    ("OpenMAICData", "the corpus root arm A reads -- 38 files under courses.json's specs",
+     "gitea.jiulu.ltd:jiulultd/OpenMAICData (bbf5f07)"),
 ]
 
 
@@ -60,7 +66,7 @@ def missing(c: dict) -> list[tuple[str, str, str]]:
     out = []
     for rel, what, where in NEED:
         p = c["dir"] / rel
-        if not p.is_file():
+        if not (p.is_file() if Path(rel).suffix else p.is_dir()):
             out.append((rel, what, where))
     return out
 
@@ -76,15 +82,15 @@ def main(argv: list[str]) -> int:
             print("  [ ] %-26s %s" % (rel, what))
             print("      would land at: %s" % (c["dir"] / rel))
             print("      lives today at: %s" % where)
-        print("\nAny one of these gets it here:")
-        print("  a) push KnowledgeLora where this box can read it -- github.com/futuremeng works")
-        print("     (this repo's own remote), gitea.jiulultd.com does not resolve from 120;")
-        print("  b) scp the four paths onto 120 under KL_EVAL_DIR;")
-        print("  c) give this box a key on jiulu@192.168.1.100 (ssh-copy-id) and copy from there.")
+        print("\nHow they get here (the way that worked, 2026-12-13):")
+        print("  git clone git@gitea.jiulu.ltd:jiulultd/KnowledgeLora.git %s/KnowledgeLora" % c["dir"])
+        print("  git clone git@gitea.jiulu.ltd:jiulultd/OpenMAICData.git  %s/OpenMAICData" % c["dir"])
+        print("  (gitea.jiulu.ltd resolves to 39.106.146.188 and answers api/v1/version 1.21.1; the")
+        print("   repo is private, so this box needs a key -- gitea.jiulultd.com was the wrong name.)")
         print("\nVERDICT: eval NOT RUN -- %d input(s) absent, nothing was scored." % len(miss))
         return 2
 
-    harness = c["dir"] / "eval/run_eval.py"
+    harness = c["dir"] / "KnowledgeLora/run_eval.py"
     print("\nPRESENT: all %d inputs." % len(NEED))
     for rel, what, _ in NEED:
         p = c["dir"] / rel
@@ -106,6 +112,9 @@ def main(argv: list[str]) -> int:
         print("  %s" % line)
 
     print("\nthe engine this box serves, for the flags above to point at:")
+    print("  (run_eval.py SERVES ITS OWN single-GPU engine -- no TP flag, --served-model-name base,")
+    print("   gpu-util 0.85, max-model-len 24576 -- so bench/knlora_eval.py drives an engine that is")
+    print("   already up instead, on the same题集 and the same judge rubric.)")
     print("  --vllm %s" % c["vllm"])
     print("  --base %s" % c["base"])
     print("  port   http://127.0.0.1:%s   (adapter q4real is at %s)"
