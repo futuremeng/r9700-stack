@@ -727,6 +727,66 @@ def crash_sig(tail):
     return None
 
 
+# The other half of the same question, and each one a line this box printed. crash_sig answers "did it break?";
+# these answer "was it TOLD to stop?", which is the question a dead launch actually raises at 05:00.
+STOP_SIGS = (
+    ("[shutdown] EngineCore: trigger received signal=",
+     "vLLM's own line, and the engine core names the signal it was sent"),
+    ("Application shutdown complete.", "uvicorn's: the HTTP server finished shutting down, cleanly"),
+)
+
+
+def stop_sig(tail):
+    """The first 'it was told to stop' signature in the log tail, as (signature, when), or None.
+
+    Measured rather than invented. Three deaths on this box ended with the tmux session gone and no crash
+    signature -- 2026-12-13 at 14:51, 16:02 and 23:04 -- and `watch_dead` could only say "the session is gone",
+    which reads as a mystery when the log's own last line is vLLM shutting down politely. The 23:04 one, verbatim
+    from ~/logs/setup-171409.log: "(EngineCore pid=238818) INFO 12-13 23:04:26 [core.py:1454] [shutdown]
+    EngineCore: trigger received signal=SIGTERM", with the engine still answering requests at 23:04:15 and an
+    ssh session opening and closing 31 s earlier (journalctl, session 2302). So that launch was STOPPED from
+    outside, not crashed -- and "stopped, here is when" is a different sentence to an operator than "gone".
+
+    `when` is the log's own timestamp on that line ("12-13 23:04:26"), or None when the line carries none."""
+    for s, _ in STOP_SIGS:
+        i = tail.find(s)
+        if i < 0:
+            continue
+        line = tail[max(0, tail.rfind("\n", 0, i) + 1):tail.find("\n", i)]
+        sig = s
+        if s.endswith("="):
+            m = re.search(r"signal=(\w+)", line)
+            sig += m.group(1) if m else "?"
+        w = re.search(r"\d\d-\d\d \d\d:\d\d:\d\d", line)
+        return sig, (w.group(0) if w else None)
+    return None
+
+
+def death_note(rec):
+    """What the launch's own log says about how it ended, as a clause -- or "" when it says nothing.
+
+    Appended to `watch_dead`'s reason, because the reason is what an operator reads and "the tmux session
+    r9700-native holding it is gone" sent three people on this box looking for a crash that was not there
+    (2026-12-13, three times). The order is the cheap one: a stop line first (it is the common case and it
+    exonerates the hardware), then a crash signature, then the honest "neither" -- which is what an operator's
+    own STOP=1 leaves, measured 2026-11-15: vLLM's teardown ends in resource_tracker warnings, not a fault line.
+    """
+    tail = log_tail((rec or {}).get("log") or "")
+    st = stop_sig(tail)
+    if st:
+        sig, when = st
+        return (f" -- stopped, not crashed: '{sig}' is in its log tail"
+                + (f" at {when}" if when else "")
+                + ", and no crash signature is")
+    cs = crash_sig(tail)
+    if cs:
+        return f" -- crashed: '{cs}' is in its log tail"
+    if tail.strip():
+        return (" -- and its log ends with neither a shutdown line nor a crash signature: the pane's process "
+                "group was signalled from outside this launch")
+    return ""
+
+
 def log_tail(path, nbytes=262144):
     """The end of the launch log, which is where the fault line is. A big log is read backwards because these
     files run to hundreds of MB on a long launch (setup-005730.log was 240 MB with 6.8 days in it)."""
@@ -888,7 +948,7 @@ def watch_dead(port, sess, prev=None, quiet=0):
     up_at) and then goes quiet, twice in a row, with a known fault line at the end of its log, is not loading:
     it crashed and its ranks are wedged. `prev=None` (a caller with no record) keeps the old, narrower answer."""
     if sess and out(["tmux", "has-session", "-t", sess])[0] != 0:
-        return f"the tmux session {sess} holding it is gone"
+        return f"the tmux session {sess} holding it is gone" + death_note(prev)
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
             if r.status == 200:
@@ -897,7 +957,7 @@ def watch_dead(port, sess, prev=None, quiet=0):
         pass
     n = left_vllm()
     if not n:
-        return f"no /health answer on {port} and no VLLM process left"
+        return f"no /health answer on {port} and no VLLM process left" + death_note(prev)
     if prev is not None and prev.get("up_at") and quiet >= WATCH_WEDGE_TICKS:
         sig = crash_sig(log_tail(prev.get("log") or ""))
         if sig:

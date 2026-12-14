@@ -563,3 +563,48 @@ The rule is not "use brackets", it is: **a pattern must not appear anywhere in t
 a process you know the pid of should be killed by pid.** Half-finished operational lines are worse than failed ones,
 because the state they leave (a dead Monitor, an apparent `0` in the listening-socket count) is a state someone has
 to discover.
+
+## 14. Three deaths in one day, and none of them a crash: 2026-12-13
+
+Production went down three times on 2026-12-13 -- 14:51, 16:02 and 23:04 -- each time with the watcher's same
+sentence, `this launch is gone: the tmux session r9700-native holding it is gone -- nothing restarted it (no
+known crash signature in the log tail)`. Read as written, that says "gone" and leaves an operator hunting for a
+fault line. There was no fault line. **All three were stopped from outside, gracefully**, and the proof is in
+each launch's own log tail:
+
+| launch | died | what its tail says (now printed by `death_note`) |
+|---|---|---|
+| `setup-143416.log` | 14:50:29 | `stopped, not crashed: '[shutdown] EngineCore: trigger received signal=SIGTERM' … at 12-13 14:50:29` |
+| `setup-145105.log` | 14:55:19 | `crashed: 'died unexpectedly'` -- the LoRA relaunch that inherited ambient knobs and died on the KV check |
+| `setup-154926.log` | 16:01:34 | `stopped, not crashed: … signal=SIGTERM … at 12-13 16:01:34` |
+| `setup-171409.log` | 23:04:26 | `stopped, not crashed: … signal=SIGTERM … at 12-13 23:04:26` |
+
+Two of those seconds are the second an ssh session closed, exactly: journalctl has `sshd[294857]: session closed
+for user jiulu` at **23:04:26** (session 2302, opened 23:04:21) and the same for session 2251 at **16:01:34**
+(opened 16:01:28). The engine was still serving at 23:04:15 (`mm last-turn: 1 image(s) in the prompt`, a
+`POST /v1/chat/completions 200`) and at 23:04:20 (234.0 prompt / 182.7 generation tok/s), so this was mid-traffic,
+not idle. The sidecars went the same way in the same minute -- `embed-8090.log` ends in llama.cpp's own
+`operator(): cleaning up before exit...` -- which is a walk, not one process dying.
+
+**What it was NOT.** Not logind: the tmux server holding the launch sits in `session-863.scope`
+(`/proc/<tmux pid>/cgroup`, measured on the 00:04 relaunch), a session open since Dec 6, and `loginctl
+list-sessions` still lists it. Not OOM: MemAvailable was 20.8 GB at the last check before each death and Shmem
+never left its cell (55,826-56,120 MB). Not a fault: `crash_sig` found nothing in any of the three tails, and
+`rocm-smi --showpids` answered "No KFD PIDs currently running" before each restore. Not the watcher: its
+passivity here is a decision, written in `crash_sig`'s own docstring -- "`STOP=1`, a killed tmux session and a
+machine reboot all end a launch with no signature here, and none of them should be answered with a relaunch."
+
+**So the fix is not a restart policy, it is an attribution.** `setup.py` gains `STOP_SIGS`, `stop_sig(tail)` and
+`death_note(rec)`, and `watch_dead` appends the note to both of its "gone" reasons. The order is the cheap one:
+a stop line first (the common case, and it exonerates the hardware), then a crash signature, then the honest
+"neither", which is what an operator's own `STOP=1` leaves -- measured 2026-11-15, where vLLM's teardown ends in
+`resource_tracker` warnings rather than a fault line. `tests/test_setup.py` pins all four readings against the
+verbatim 23:04 tail, and `PASS (0 failing)` with them.
+
+**Still open, and named rather than guessed:** the writer of `/tmp/downtime-lora-start` (21 bytes, mtime 14:50,
+one minute before the first stop; content `1797173428.555211964`) is referenced by nothing on disk -- not
+`crontab -l`, no systemd user timer, no `.sh/.py/.js/.mjs` under `/home/jiulu`, no `git log -S`. The three stops
+arrive from one-shot ssh sessions at 192.168.1.200 that leave no wtmp login row, so the actor is outside this
+box's scripts. Until it is named, a stop from there costs production until someone restores it by hand -- which
+is what happened three times, and each restore is `bash setup.sh --launch native` plus `serve/sidecars.sh` plus
+`serve/gateway.sh`, verified by `tools/recipe-check.py` rc=0 and a real request through the door.

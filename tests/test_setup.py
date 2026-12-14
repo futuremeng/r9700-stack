@@ -405,6 +405,39 @@ for _sig, _line in (("illegal memory access",
     ck(f"the signature {_sig!r} matches the line it was copied from", S.crash_sig(_line) == _sig, _line[:80])
 ck("the words an operator's own STOP leaves behind are not a crash signature",
    S.crash_sig("STOP=1 bash serve/native.sh\ntmux kill-session -t r9700-native") is None)
+
+# The other half of the question, and the reason it exists: three deaths on 2026-12-13 (14:51, 16:02, 23:04) each
+# ended with the tmux session gone and no crash signature, so `watch_dead` said "the session is gone" three times
+# and nobody could tell a stop from a crash. The 23:04 tail below is verbatim from ~/logs/setup-171409.log.
+_STOPPED = ("(APIServer pid=238094) INFO 12-13 23:04:26 [launcher.py:254] [shutdown] API server: shutdown "
+            "triggered\n(EngineCore pid=238818) INFO 12-13 23:04:26 [core.py:1454] [shutdown] EngineCore: "
+            "trigger received signal=SIGTERM\n(EngineCore pid=238818) INFO 12-13 23:04:26 [core.py:1635] "
+            "[shutdown] EngineCore: start mode=abort timeout=0s\nINFO:     Application shutdown complete.\n")
+_SIG = "[shutdown] EngineCore: trigger received signal=SIGTERM"
+ck("a tail whose last word is vLLM's own shutdown line reads as STOPPED, with the signal and the log's clock",
+   S.stop_sig(_STOPPED) == (_SIG, "12-13 23:04:26"), str(S.stop_sig(_STOPPED)))
+with tempfile.TemporaryDirectory() as _sd:
+    _sl = Path(_sd) / "stopped.log"
+
+    def _note(txt):
+        _sl.write_text(txt)
+        return S.death_note({"log": str(_sl)})
+
+    _n = _note(_STOPPED)
+    ck("the note carries the signal and the timestamp off a real file, through log_tail",
+       "signal=SIGTERM" in _n and "12-13 23:04:26" in _n, _n[:170])
+    ck("a crash tail is still read as a crash, not as a stop",
+       "crashed: 'EngineDeadError'" in _note(
+           "(EngineCore) vllm.v1.engine.exceptions.EngineDeadError: gone\n"), _note(_STOPPED)[:60])
+    ck("the tail a deliberate STOP=1 left on 2026-11-15 has neither line, and says 'signalled from outside' "
+       "rather than inventing a cause",
+       "neither a shutdown line nor a crash signature" in _note(
+           "resource_tracker: There appear to be 4 leaked semaphore objects\n"))
+    ck("a log that is not there says nothing at all, rather than a wrong thing",
+       S.death_note({"log": str(Path(_sd) / "nope.log")}) == ""
+       and S.death_note(None) == "" and S.stop_sig("") is None)
+ck("watch_dead's tmux branch carries the note: a gone session with a stopped tail is not reported bare",
+   "the tmux session" in (S.watch_dead(59999, "r9700-definitely-not-here", None) or ""))
 # Measured rather than assumed, 2026-11-15 06:10: this is what this box's deliberate STOP actually leaves in the log
 # tail (the same tail the watcher would read), captured and run through crash_sig before the TEST launch started.
 # It matters because the alternative is a watcher that relaunches a four-card serve because an operator stopped it.
