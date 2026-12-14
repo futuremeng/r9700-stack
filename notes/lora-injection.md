@@ -1017,3 +1017,58 @@ exit 143), `stop.sh --engine`, `setup.sh --launch native` (`~/logs/setup-143416.
 MB, Monitor pid **189954** carrying `--upstream http://127.0.0.1:8180`. Witness over the window (2,657 rows,
 `~/logs/hostmem-eval-q4.txt`, every 10 s): Shmem median **42 GiB** (max 54, the production cells at either end),
 MemAvailable median **27 GiB** (min 17). Witnesses stopped.
+
+### §13i LoRA in production, at full context: the cell that fits (2026-12-14 01:11)
+
+Every LoRA cell above was an ARM on port 8182. This is the first one that is **production**, and it keeps
+production's own context: `LORA=1 CGSIZES=80 LORAS=1 LORARANK=32 LORACPU=2
+LORA_MODULES=q4real=/home/jiulu/data/knlora-adapters/q4m32 bash setup.sh --launch native`,
+`~/logs/setup-011120.log`.
+
+| | no-LoRA production (256k x 16) | **this: LoRA, 256k x CGSIZES=80** |
+|---|---|---|
+| KV pool | 3,006,651 tokens | **2,555,403** (-451,248, **-15.0%**) |
+| max concurrency @262,144 | 11.47x | **9.75x** (the Monitor's own `kv_cache_max_concurrency` 9.748) |
+| host Shmem | 55,991 MB | **44,128 MB** (-11.9 GB) |
+| MemAvailable | 20,831 MB | **26,153-26,357 MB** (+5.5 GB) |
+| `/v1/models` | `['Qwen4-35B-A3B']` | **`['Qwen4-35B-A3B', 'q4real']`** |
+
+The host bill went **down**, which is §13e's finding again from the other side: the bill is graph set x adapters,
+so one adapter at `CGSIZES=80` (44,128 MB) costs less host than no adapter at the default sixteen sizes
+(55,991 MB). The cell that does not fit is the one §13e predicted -- LoRA at CTX=256k x sixteen sizes, measured as
+`lora-armreal`: Shmem 76 G, MemAvailable **0 G**, oom-kill of a `VLLM::Worker_TP` (`~/logs/oom-armreal.txt`).
+
+**The gate needed a second face, and the file that carries it.** `tools/recipe-check.py` answered **rc=1** on the
+first boot with exactly one deviation:
+
+    enable_lora: this tree says False, the live serve says engine=None meta=True
+
+because `LORA`, `LORAS`, `LORARANK`, `LORACPU` and `LORA_MODULES` are all in `OPERATOR_KNOBS`, so `clean_env()`
+strips them from the process env and `production_args()` never sees them -- the tree's line had no `--enable-lora`
+to compare against. The caps already had a fix (`live_cmd`, the running process's own argv, `:150-156`); the
+on/off flag needed the machine-local file, which `clean_env()` does not strip. So the six names went into
+`~/.config/r9700-stack/native.env`, dated, with the numbers above and a rollback line, and `production_args()`
+now prints `--enable-lora --max-loras 1 --max-lora-rank 32 --max-cpu-loras 2
+--lora-modules q4real=...` on its own. **recipe-check rc=0**, env read from `/proc/339609/environ`.
+
+**The Monitor is truthful about it, without a restart of its own.** The sidecar came up with this launch (pid
+339609) and harvested the new engine's env -- `LORA=1 LORAS=1 LORARANK=32 LORACPU=2 LORA_MODULES=q4real=...
+CGSIZES=80` all present in `/proc/339609/environ`, the harvest rule being "the pid that CARRIES the recipe". Its
+payload reports `config.kv_cache_size_tokens = 2555403`, `config._all.max_lora = 1`, and empty
+`running/waiting_lora_adapters` while idle. One thing on that payload is NOT a defect and is written down here so
+the next reader does not chase it: `rate.kv_tok_s` read **-272,817** on the poll after two finished requests. It
+is a gauge delta, not a counter, and `serve/webui.py:804-806` says so -- "goes NEGATIVE when requests finish and
+free blocks".
+
+**Proof through the door, not beside it.** Two keyed `POST /v1/chat/completions` on **8080**, same prompt,
+`temperature 0`, `max_tokens 160`: base answered `"用一句话说明什么是KV cache。" — "Explain in one sentence…"`,
+`q4real` answered `"Explain in one sentence what KV cache is."` -- different generations, both `finish_reason:
+length` at 160 because this engine thinks first (the `reasoning` key, §13h). The adapter is addressed as
+`"model": "q4real"`; there is no `/v1/lora_adapters` route on this build (a 404 there is the ROUTE, not a failed
+reload).
+
+**What this does NOT settle.** The reload ladder was not re-run on this shape: the adapter is pinned at boot, so
+nothing here hot-reloads, and §13b's per-cycle creep (+195/+288/+5 MB, third cycle answering 500) is a property of
+the reload route rather than of residency. `LORACPU=2` is the education harness's cap, not a tuned number, and
+`LORAS=1` means the second adapter (`book_b_r32`) is not resident -- a request naming it will be refused, which is
+the shape's own contract.
